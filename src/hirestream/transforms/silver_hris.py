@@ -40,14 +40,14 @@ from __future__ import annotations
 
 import csv
 import re
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from functools import reduce
 from typing import Any, Final
 
-from pyspark import StorageLevel
-from pyspark.sql import DataFrame, Window
+from pyspark.sql import DataFrame, Observation, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import (
     DateType,
@@ -108,7 +108,6 @@ _KEY = re.compile(
 # A quoted field (doubled quotes inside) between separators; what is left after removing them
 # must hold no quote at all, and its commas count the fields.
 _QUOTED: Final = r'(^|,)"(?:[^"]|"")*"(?=,|$)'
-_SPILL = StorageLevel.MEMORY_AND_DISK
 _DAY: Final = "_file_day"  # the date the row's file is filed under
 _GROUP: Final = "_header"  # which distinct header the row's file has
 _CODE: Final = "_reason_code"
@@ -286,41 +285,63 @@ def _empty_counts() -> dict[str, Any]:
 def _rebuild(
     lake: Lake, key: PiiKey, run_context: RunContext, read: Sequence[SnapshotFile]
 ) -> tuple[dict[str, Any], dict[str, Header]]:
-    lines = lake.read_lines([f.info.key for f in read]).persist(_SPILL)
-    try:
-        headers = _headers(lines, read)
-        rows, rejected = build(lines, headers, {f.info.key: f.day for f in read}, key, run_context)
-        rows, rejected = rows.persist(_SPILL), rejected.persist(_SPILL)
-        try:
-            for day in sorted({f.day for f in read}):  # a date may end up with no rows at all
-                lake.delete_tree(f"{lake.paths.silver(TABLE)}/{PARTITION}={day}")
-                lake.delete_tree(f"{lake.paths.quarantine(SOURCE)}/{PARTITION}={day}")
-            lake.write_partitioned(rows, lake.paths.silver(TABLE), [PARTITION], [EMPLOYEE_ID])
-            lake.write_partitioned(
-                rejected, lake.paths.quarantine(SOURCE), [PARTITION], [SOURCE_FILE, SOURCE_LINE]
-            )
-            data_lines = lines.where(F.col(SOURCE_LINE) > 1).count()
-            written = rows.count()
-            reasons = {r[0]: int(r[1]) for r in rejected.groupBy("reason_code").count().collect()}
-        finally:
-            rows.unpersist()
-            rejected.unpersist()
-    finally:
-        lines.unpersist()
-    quarantined = {code.value: reasons[code.value] for code in ReasonCode if code.value in reasons}
+    # Nothing is cached: caching the raw lines, or the rows built from them, ran a 1 GB heap
+    # out of memory at dev (ADR-0023). The lines are read twice (headers, then rows), and the
+    # rows and rejects are counted by the writes themselves, as observed metrics.
+    lines = lake.read_lines([f.info.key for f in read])
+    headers, data_lines = _headers(lines, read)
+    rows, rejected = build(lines, headers, {f.info.key: f.day for f in read}, key, run_context)
+    written = Observation(f"hris-rows-{uuid.uuid4().hex}")
+    reasons = Observation(f"hris-rejects-{uuid.uuid4().hex}")
+    by_reason = [F.count_if(F.col("reason_code") == c.value).alias(c.value) for c in ReasonCode]
+    for day in sorted({f.day for f in read}):  # a date may end up with no rows at all
+        lake.delete_tree(f"{lake.paths.silver(TABLE)}/{PARTITION}={day}")
+        lake.delete_tree(f"{lake.paths.quarantine(SOURCE)}/{PARTITION}={day}")
+    lake.write_partitioned(
+        rows.observe(written, F.count(F.lit(1)).alias("rows")),
+        lake.paths.silver(TABLE),
+        [PARTITION],
+        [EMPLOYEE_ID],
+    )
+    lake.write_partitioned(
+        rejected.observe(reasons, *by_reason),
+        lake.paths.quarantine(SOURCE),
+        [PARTITION],
+        [SOURCE_FILE, SOURCE_LINE],
+    )
+    rows_written = _observed(written, ["rows"])["rows"]
+    quarantined = {c: n for c, n in _observed(reasons, [c.value for c in ReasonCode]).items() if n}
     counts = {
         "lines": data_lines,
-        "written": written,
-        "collapsed": data_lines - written - sum(quarantined.values()),
+        "written": rows_written,
+        "collapsed": data_lines - rows_written - sum(quarantined.values()),
         "quarantined": quarantined,
     }
     return counts, headers
 
 
-def _headers(lines: DataFrame, read: Sequence[SnapshotFile]) -> dict[str, Header]:
-    """Each file's header (its first line), checked: one small collect, a row per file."""
-    first = lines.where(F.col(SOURCE_LINE) == 1).select(SOURCE_FILE, "value").collect()
-    headers = {row[SOURCE_FILE]: Header.parse(row["value"]) for row in first if row["value"]}
+def _observed(observation: Observation, names: Sequence[str]) -> dict[str, int]:
+    """An observation's counts after its write, zeros when the write saw no rows. For some
+    plans with no input rows, Spark 4.1.1 reports an empty metrics row with no schema, and
+    `Observation.get` then fails an assertion instead of returning zeros (ADR-0023)."""
+    metrics = observation._jo  # set by `observe`; the public API has no emptiness check
+    if metrics is not None and metrics.getRow().length() == 0:
+        return dict.fromkeys(names, 0)
+    return {name: int(observation.get[name] or 0) for name in names}
+
+
+def _headers(lines: DataFrame, read: Sequence[SnapshotFile]) -> tuple[dict[str, Header], int]:
+    """Each file's header (its first line), checked, and the number of data lines in all: one
+    aggregate, collected as a row per file."""
+    per_file = (
+        lines.groupBy(SOURCE_FILE)
+        .agg(
+            F.max_by("value", F.col(SOURCE_LINE) == 1).alias("header"),
+            F.max(SOURCE_LINE).alias("lines"),
+        )
+        .collect()
+    )
+    headers = {r[SOURCE_FILE]: Header.parse(r["header"]) for r in per_file if r["header"]}
     for f in read:
         header = headers.get(f.info.key)
         why = "it has no header" if header is None else header.problem()
@@ -329,7 +350,7 @@ def _headers(lines: DataFrame, read: Sequence[SnapshotFile]) -> dict[str, Header
                 f"{f.info.key}: {why}. It is the latest revision for {f.day}, so silver can't "
                 "build that date; land a corrected revision (RUNBOOK: HRIS silver)"
             )
-    return headers
+    return headers, sum(int(r["lines"]) - 1 for r in per_file)
 
 
 def build(
@@ -449,7 +470,11 @@ def _duplicates(passed: DataFrame) -> tuple[DataFrame, DataFrame]:
     copies collapse into the first line; differing ones are all returned for quarantine."""
     version = F.xxhash64(F.to_json(F.struct(*COLUMNS)))
     employee = Window.partitionBy(SOURCE_FILE, EMPLOYEE_ID)
-    marked = passed.withColumns(
+    # Without its own exchange, this window reuses read_lines' partitioning by file, and its
+    # sort runs in the same task as the line-numbering sort. At dev the two starved each other:
+    # the sort spilled into many small files, and merging them back (a read-ahead buffer each)
+    # ran a 1 GB heap out of memory (ADR-0023). A shuffle on the window's own key ends the stage.
+    marked = passed.repartition(SOURCE_FILE, EMPLOYEE_ID).withColumns(
         {
             "_copies": F.count(F.lit(1)).over(employee),
             "_versions": F.size(F.collect_set(version).over(employee)),
