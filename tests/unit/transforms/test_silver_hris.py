@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from pyspark.sql import Row, SparkSession
+from pyspark.sql import functions as F
 
 from hirestream.generator.hris import COLUMNS as GENERATOR_COLUMNS
 from hirestream.transforms import silver_hris
@@ -165,7 +166,7 @@ def test_quarantine_keeps_no_raw_line_and_names_the_employee(history: History) -
     assert rows[6].employee_id == "E4" and rows[11].employee_id is None
     assert rows[8].reason_detail == "15 fields; the header has 16"
     assert rows[9].reason_detail == "17 fields; the header has 16"
-    assert rows[10].reason_detail == "a quote outside a quoted field"
+    assert rows[10].reason_detail == "a quote outside a quoted field, or never closed"
     assert rows[12].reason_detail == "employment_status=retired"
     assert rows[13].reason_detail == "not yyyy-MM-dd: hire_date=2020-02-30"
     assert rows[14].reason_detail == "snapshot_date=2025-03-02 in a file filed under 2025-03-03"
@@ -378,3 +379,26 @@ def test_a_run_with_nothing_new_writes_nothing(lake: Lake) -> None:
 def test_an_unknown_mode_is_refused(lake: Lake) -> None:
     with pytest.raises(ValueError, match="mode must be one of"):
         silver_hris.run(lake, TEST_KEY, RunContext("m", STARTED), mode="full", as_of=AS_OF)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("line", "fields", "well_formed"),
+    [
+        ("a,b,c", ["a", "b", "c"], True),
+        ('a,"x,y",c', ["a", "x,y", "c"], True),
+        ('a,"O""Brien",c', ["a", 'O"Brien', "c"], True),
+        ('"",b,', [None, "b", None], True),  # empty fields, quoted or not, are nulls
+        ("a,,c", ["a", None, "c"], True),
+        ("", [None], True),  # one empty field: the header check calls it short
+        ('a,"unclosed,c', None, False),
+        ('a,b"c,d', None, False),
+        ('a,"x"y,c', None, False),  # text after a closing quote
+    ],
+)
+def test_split_fields(spark: SparkSession, line: str, fields: list[str | None] | None,
+                      well_formed: bool) -> None:  # fmt: skip
+    split, ok = silver_hris.split_fields(F.col("v"))
+    got = spark.createDataFrame([(line,)], "v string").select(split, ok).first()
+    assert got is not None and got[1] is well_formed
+    if fields is not None:
+        assert got[0] == fields

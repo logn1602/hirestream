@@ -47,7 +47,7 @@ from datetime import date, datetime
 from functools import reduce
 from typing import Any, Final
 
-from pyspark.sql import DataFrame, Observation, Window
+from pyspark.sql import Column, DataFrame, Observation, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import (
     DateType,
@@ -105,11 +105,10 @@ _KEY = re.compile(
     r"^bronze/hris/snapshot_date=(?P<day>[0-9]{4}-[0-9]{2}-[0-9]{2})"
     r"/employees_(?P<stamp>[0-9]{8})(?:_r(?P<revision>[0-9]+))?\.csv\.gz$"
 )
-# A quoted field (doubled quotes inside) between separators; what is left after removing them
-# must hold no quote at all, and its commas count the fields.
-_QUOTED: Final = r'(^|,)"(?:[^"]|"")*"(?=,|$)'
+# One CSV field after the start or a comma: quoted (doubled quotes inside) or bare.
+_FIELD: Final = r'(?:^|,)("(?:[^"]|"")*"|[^,"]*)'
+_FOLDER: Final = r"^bronze/hris/snapshot_date=([0-9]{4}-[0-9]{2}-[0-9]{2})/"
 _DAY: Final = "_file_day"  # the date the row's file is filed under
-_GROUP: Final = "_header"  # which distinct header the row's file has
 _CODE: Final = "_reason_code"
 _DETAIL: Final = "_reason_detail"
 
@@ -290,18 +289,20 @@ def _rebuild(
     # rows and rejects are counted by the writes themselves, as observed metrics.
     lines = lake.read_lines([f.info.key for f in read])
     headers, data_lines = _headers(lines, read)
-    rows, rejected = build(lines, headers, {f.info.key: f.day for f in read}, key, run_context)
+    rows, rejected = build(lines, headers, key, run_context)
     written = Observation(f"hris-rows-{uuid.uuid4().hex}")
     reasons = Observation(f"hris-rejects-{uuid.uuid4().hex}")
     by_reason = [F.count_if(F.col("reason_code") == c.value).alias(c.value) for c in ReasonCode]
     for day in sorted({f.day for f in read}):  # a date may end up with no rows at all
         lake.delete_tree(f"{lake.paths.silver(TABLE)}/{PARTITION}={day}")
         lake.delete_tree(f"{lake.paths.quarantine(SOURCE)}/{PARTITION}={day}")
+    tasks = max(len(read), lake.spark.sparkContext.defaultParallelism)  # about one per date
     lake.write_partitioned(
         rows.observe(written, F.count(F.lit(1)).alias("rows")),
         lake.paths.silver(TABLE),
         [PARTITION],
         [EMPLOYEE_ID],
+        tasks=tasks,
     )
     lake.write_partitioned(
         rejected.observe(reasons, *by_reason),
@@ -356,73 +357,104 @@ def _headers(lines: DataFrame, read: Sequence[SnapshotFile]) -> tuple[dict[str, 
 def build(
     lines: DataFrame,
     headers: Mapping[str, Header],
-    days: Mapping[str, date],
     key: PiiKey,
     run_context: RunContext,
 ) -> tuple[DataFrame, DataFrame]:
     """(silver rows, quarantine rows) from `Lake.read_lines` output of whole files, given each
-    file's header and the date it is filed under. Files must be one per date."""
-    spark = lines.sparkSession
+    file's header. Files must be one per date."""
     distinct = sorted(set(headers.values()), key=lambda h: h.names)
-    files = spark.createDataFrame(
-        [(k, days[k], distinct.index(h)) for k, h in sorted(headers.items())],
-        StructType(
-            [
-                StructField(SOURCE_FILE, StringType(), False),
-                StructField(_DAY, DateType(), False),
-                StructField(_GROUP, IntegerType(), False),
-            ]
-        ),
-    )
-    data = lines.where(F.col(SOURCE_LINE) > 1).join(F.broadcast(files), SOURCE_FILE)
-    # Per-file facts arrive by a broadcast join of one row per file; each header's rows are
-    # parsed with that header's own field count and order.
+    data = lines.where(F.col(SOURCE_LINE) > 1).withColumn(_DAY, _filed_under(F.col(SOURCE_FILE)))
+    # Each header's rows are parsed with that header's own field count and order. The groups
+    # are an `isin` on file keys and the date comes from the key, not a join: a join gave the
+    # optimizer a condition to push the row checks into, where they ran interpreted (ADR-0023).
+    groups = [sorted(k for k, h in headers.items() if h == header) for header in distinct]
     parsed = reduce(
         DataFrame.unionByName,
-        (_parse(data.where(F.col(_GROUP) == i), header) for i, header in enumerate(distinct)),
+        (
+            _parse(data.where(F.col(SOURCE_FILE).isin(*keys)), header)
+            for keys, header in zip(groups, distinct, strict=True)
+        ),
     )
     code, detail = first_reason(_checks(), HRIS_PRECEDENCE)
     classified = parsed.withColumns({_CODE: code, _DETAIL: detail})
-    passed = classified.where(F.col(_CODE).isNull())
-    rows, conflicting = _duplicates(passed)
-    rejected = classified.where(F.col(_CODE).isNotNull()).unionByName(
-        conflicting.withColumns(
-            {
-                _CODE: F.lit(ReasonCode.CONFLICTING_DUPLICATE.value),
-                _DETAIL: F.concat(
-                    F.lit("copies of this employee differ in this file: "),
-                    F.col("_copies").cast("string"),
-                    F.lit(" rows, "),
-                    F.col("_versions").cast("string"),
-                    F.lit(" versions"),
-                ),
-            }
-        ).drop("_copies", "_versions")
+    marked = _duplicates(classified, partitions=len(headers))
+    # Every filter sits above the window. Spark pushes a filter below a projection by
+    # substituting its expressions, and the field split then ran once per column that a check
+    # used (41 times per row in the plan) instead of once; a filter can't pass a window.
+    passed = F.col(_CODE).isNull()
+    rows = marked.where(passed & (F.col("_versions") == 1) & (F.col("_first") == 1))
+    conflict = F.concat(
+        F.lit("copies of this employee differ in this file: "),
+        F.col("_copies").cast("string"),
+        F.lit(" rows, "),
+        F.col("_versions").cast("string"),
+        F.lit(" versions"),
+    )
+    rejected = marked.where(~passed | (F.col("_versions") > 1)).withColumns(
+        {
+            _CODE: F.coalesce(F.col(_CODE), F.lit(ReasonCode.CONFLICTING_DUPLICATE.value)),
+            _DETAIL: F.when(passed, conflict).otherwise(F.col(_DETAIL)),
+        }
     )
     return _to_silver(rows, key, run_context), _to_quarantine(rejected, run_context)
 
 
+def _filed_under(key: Column) -> Column:
+    """The snapshot date a file is filed under, from its key (`SnapshotFile` checked the key)."""
+    return F.to_date(F.regexp_extract(key, _FOLDER, 1))
+
+
+def split_fields(line: Column) -> tuple[Column, Column]:
+    """(fields, well_formed) of a CSV line as the export writes it: Python's `csv`, minimal
+    quoting, doubled quotes inside a quoted field. A line is well formed exactly when its fields,
+    joined back with commas, are the line: a quote outside a quoted field, or one never closed,
+    leaves characters no field matched. Fields are unquoted; an empty one is null.
+
+    A regular expression rather than `from_csv`: the optimizer prunes `from_csv` to one field
+    per use, so a row was parsed once per column, each parse allocating a 1 M-character buffer,
+    and permissive parsing hides short and long rows anyway (ADR-0023)."""
+    raw = F.regexp_extract_all(line, F.lit(_FIELD), 1)
+    well_formed = F.array_join(raw, ",") == line
+    unquoted = F.transform(
+        raw,
+        lambda f: F.nullif(
+            F.when(
+                f.startswith('"'),
+                F.replace(F.substring(f, F.lit(2), F.length(f) - 2), F.lit('""'), F.lit('"')),
+            ).otherwise(f),
+            F.lit(""),
+        ),
+    )
+    return unquoted, well_formed
+
+
 def _parse(data: DataFrame, header: Header) -> DataFrame:
     """One header's rows: the raw strings of each export column (null for a column the header
-    lacks), the date ones typed, plus the field count and whether a quote is out of place."""
-    width = len(header.names)
-    schema = ", ".join(f"c{i} STRING" for i in range(width))
-    fields = F.from_csv("value", schema, {"escape": '"'})  # "" inside quotes is one quote
+    lacks), the date ones typed, plus the field count and whether the line is well formed."""
+    fields, well_formed = split_fields(F.col("value"))
     position = {c: i for i, c in enumerate(header.columns) if c is not None}
-    raw = {
-        c: (fields[f"c{position[c]}"] if c in position else F.lit(None).cast("string"))
-        for c in COLUMNS
-    }
-    bare = F.regexp_replace("value", _QUOTED, "$1")
-    return data.select(
-        "value",
+    split = data.select(
         SOURCE_FILE,
         SOURCE_LINE,
         ARRIVAL_TS,
         _DAY,
-        F.size(F.split(bare, ",", -1)).alias("_fields"),
-        bare.contains('"').alias("_stray_quote"),
-        F.lit(width).alias("_width"),
+        fields.alias("_f"),
+        well_formed.alias("_well_formed"),
+    )
+    # `get`, not `[]`: a short row has fewer fields than its header, and ANSI mode raises on an
+    # index past the end. MALFORMED_ROW quarantines it; its missing fields are just null here.
+    raw = {
+        c: (F.get("_f", position[c]) if c in position else F.lit(None).cast("string"))
+        for c in COLUMNS
+    }
+    return split.select(
+        SOURCE_FILE,
+        SOURCE_LINE,
+        ARRIVAL_TS,
+        _DAY,
+        F.size("_f").alias("_fields"),
+        (~F.col("_well_formed")).alias("_stray_quote"),
+        F.lit(len(header.names)).alias("_width"),
         *(raw[c].alias(c) for c in COLUMNS),
         *(F.try_to_date(raw[c], DATE_FORMAT).alias(f"_{c}") for c in DATES),
     )
@@ -437,7 +469,9 @@ def _checks() -> dict[ReasonCode, Check]:
     return {
         ReasonCode.MALFORMED_ROW: (
             F.col("_stray_quote") | (F.col("_fields") != F.col("_width")),
-            F.when(F.col("_stray_quote"), F.lit("a quote outside a quoted field")).otherwise(
+            F.when(
+                F.col("_stray_quote"), F.lit("a quote outside a quoted field, or never closed")
+            ).otherwise(
                 F.format_string("%d fields; the header has %d", F.col("_fields"), F.col("_width"))
             ),
         ),
@@ -465,25 +499,26 @@ def _checks() -> dict[ReasonCode, Check]:
     }
 
 
-def _duplicates(passed: DataFrame) -> tuple[DataFrame, DataFrame]:
-    """(one row per employee and file, every copy of an employee whose copies differ). Identical
-    copies collapse into the first line; differing ones are all returned for quarantine."""
-    version = F.xxhash64(F.to_json(F.struct(*COLUMNS)))
+def _duplicates(classified: DataFrame, partitions: int) -> DataFrame:
+    """Marks each row with, among the rows of its employee and file that passed every check:
+    `_copies` (how many), `_versions` (how many distinct ones) and `_first` (1 on the first line
+    of them). Identical copies keep only `_first`; when copies differ, all go to quarantine."""
+    passed = F.col(_CODE).isNull()
+    version = F.when(passed, F.xxhash64(F.to_json(F.struct(*COLUMNS))))
     employee = Window.partitionBy(SOURCE_FILE, EMPLOYEE_ID)
-    # Without its own exchange, this window reuses read_lines' partitioning by file, and its
-    # sort runs in the same task as the line-numbering sort. At dev the two starved each other:
-    # the sort spilled into many small files, and merging them back (a read-ahead buffer each)
-    # ran a 1 GB heap out of memory (ADR-0023). A shuffle on the window's own key ends the stage.
-    marked = passed.repartition(SOURCE_FILE, EMPLOYEE_ID).withColumns(
+    # The window gets its own exchange, about one partition per file, so each task sorts about
+    # one day's employees in memory. Reusing read_lines' partitioning put the window's sort in
+    # one task with other work, and 8 partitions of 1.8 M rows at full spilled into so many files
+    # that the buffers for merging them ran a 1 GB heap out of memory (ADR-0023).
+    spread = max(partitions, classified.sparkSession.sparkContext.defaultParallelism)
+    return classified.repartition(spread, SOURCE_FILE, EMPLOYEE_ID).withColumns(
         {
-            "_copies": F.count(F.lit(1)).over(employee),
+            "_copies": F.count(version).over(employee),
             "_versions": F.size(F.collect_set(version).over(employee)),
-            "_first": F.row_number().over(employee.orderBy(SOURCE_LINE)),
+            # Rows that passed sort first, so the first of them by line is number 1.
+            "_first": F.row_number().over(employee.orderBy(~passed, SOURCE_LINE)),
         }
     )
-    rows = marked.where((F.col("_versions") == 1) & (F.col("_first") == 1))
-    conflicting = marked.where(F.col("_versions") > 1)
-    return rows.drop("_copies", "_versions", "_first"), conflicting.drop("_first")
 
 
 def _to_silver(rows: DataFrame, key: PiiKey, run_context: RunContext) -> DataFrame:
