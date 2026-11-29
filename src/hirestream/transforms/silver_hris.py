@@ -1,0 +1,498 @@
+"""HRIS silver: `silver.hris_snapshots`, one row per (`snapshot_date`, `employee_id`)
+(SPEC §9.2, ADR-0023).
+
+The HRIS lands one CSV per snapshot date (SPEC §7.5): `bronze/hris/snapshot_date=D/
+employees_YYYYMMDD.csv.gz`. A correction for the same date lands beside it as a new revision,
+`employees_YYYYMMDD_r2.csv.gz` and so on, and replaces the earlier file entirely for that date.
+The file that was replaced stays in bronze, which is append-only, and the run record lists it.
+
+Each data row is checked on its own, and the first failure in `HRIS_PRECEDENCE` sends it to
+quarantine:
+- MALFORMED_ROW: its fields don't line up with the header (too few, too many, or a stray quote).
+  Checked explicitly: Spark's CSV parser fills missing fields with nulls and drops extra ones
+  without a word.
+- MISSING_REQUIRED_FIELD: no `snapshot_date`, `employee_id` or `employment_status`.
+- INVALID_ENUM: `employment_status` isn't active, leave or terminated.
+- UNPARSEABLE_TIMESTAMP: a date that is present but isn't `yyyy-MM-dd`.
+- SNAPSHOT_DATE_MISMATCH: the row's `snapshot_date` isn't the date its file is filed under.
+Then, among the rows that pass, within one file: identical copies of an employee collapse into
+the first, and copies that differ are all quarantined as CONFLICTING_DUPLICATE. Silver never
+guesses which copy is right, so that employee is missing from that date (S-HR-03 reports it).
+
+Headers are read per file: the alias map turns `mgr_id` back into `manager_id`, and columns it
+doesn't know are left out of the table and named in the run record (S-HR-05). Names are dropped
+and `work_email` becomes `email_hash` (ADR-0022). Quarantined rows keep no raw line, since it
+holds names and an email: `_source_file` and `_source_line` point at it in bronze.
+
+A run, in order:
+1. If its record exists, it already finished: make sure its touched file exists, and stop.
+2. Check the salt, then (bulk only) delete the table, quarantine and records.
+3. List all of bronze/hris (a few hundred files at most) and stop if a file a record lists has
+   changed in place. New files are those no record lists; their dates are the touched dates.
+4. For each touched date, read only its latest revision, and rebuild that date's partitions of
+   the table and quarantine from it.
+5. Commit the record (files, superseded files, counts, headers), then the touched file.
+Each partition is a function of one file, so a retry after a crash rebuilds the same partitions,
+and incremental runs agree with a bulk one.
+"""
+
+from __future__ import annotations
+
+import csv
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+from functools import reduce
+from typing import Any, Final
+
+from pyspark import StorageLevel
+from pyspark.sql import DataFrame, Window
+from pyspark.sql import functions as F
+from pyspark.sql.types import (
+    DateType,
+    IntegerType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampType,
+)
+
+from hirestream.transforms.common import manifest, pii
+from hirestream.transforms.common.lake import FileInfo, Lake
+from hirestream.transforms.common.lineage import (
+    ARRIVAL_TS,
+    INGESTED_AT,
+    RUN_ID,
+    SOURCE_FILE,
+    SOURCE_LINE,
+    RunContext,
+    with_run_lineage,
+)
+from hirestream.transforms.common.manifest import (
+    MODES,
+    BronzeChangedError,
+    Mode,
+    RunRecord,
+    record_key,
+)
+from hirestream.transforms.common.pii import PiiKey
+from hirestream.transforms.common.quarantine import (
+    HRIS_PRECEDENCE,
+    QUARANTINE_SCHEMA,
+    ReasonCode,
+)
+from hirestream.transforms.common.stream import Check, first_reason, flagged
+
+SOURCE: Final = "hris"
+TABLE: Final = "hris_snapshots"
+PARTITION: Final = "snapshot_date"
+COLUMNS: Final = (  # SPEC §7.5, in the export's order; a test keeps it equal to the generator's
+    "snapshot_date", "employee_id", "first_name", "last_name", "work_email", "hire_date", "org",
+    "team", "role_family", "job_level", "manager_id", "location_city", "employment_status",
+    "termination_date", "job_effective_date", "ats_candidate_id",
+)  # fmt: skip
+ALIASES: Final[Mapping[str, str]] = {"mgr_id": "manager_id"}  # header name -> column (ADR-0005)
+STATUSES: Final = ("active", "leave", "terminated")
+DATES: Final = ("snapshot_date", "hire_date", "termination_date", "job_effective_date")
+REQUIRED: Final = ("snapshot_date", "employee_id", "employment_status")
+DROPPED: Final = ("first_name", "last_name", "work_email")  # SPEC §9.1; the email is hashed
+EMAIL_HASH: Final = "email_hash"
+EMPLOYEE_ID: Final = "employee_id"
+DATE_FORMAT: Final = "yyyy-MM-dd"
+RECORD_VERSION: Final = 1
+_KEY = re.compile(
+    r"^bronze/hris/snapshot_date=(?P<day>[0-9]{4}-[0-9]{2}-[0-9]{2})"
+    r"/employees_(?P<stamp>[0-9]{8})(?:_r(?P<revision>[0-9]+))?\.csv\.gz$"
+)
+# A quoted field (doubled quotes inside) between separators; what is left after removing them
+# must hold no quote at all, and its commas count the fields.
+_QUOTED: Final = r'(^|,)"(?:[^"]|"")*"(?=,|$)'
+_SPILL = StorageLevel.MEMORY_AND_DISK
+_DAY: Final = "_file_day"  # the date the row's file is filed under
+_GROUP: Final = "_header"  # which distinct header the row's file has
+_CODE: Final = "_reason_code"
+_DETAIL: Final = "_reason_detail"
+
+SCHEMA: Final = StructType(
+    [
+        StructField(EMPLOYEE_ID, StringType(), False),
+        StructField(EMAIL_HASH, StringType(), True),  # null when the email is blank
+        StructField("hire_date", DateType(), True),
+        StructField("org", StringType(), True),
+        StructField("team", StringType(), True),
+        StructField("role_family", StringType(), True),
+        StructField("job_level", StringType(), True),
+        StructField("manager_id", StringType(), True),
+        StructField("location_city", StringType(), True),
+        StructField("employment_status", StringType(), False),
+        StructField("termination_date", DateType(), True),
+        StructField("job_effective_date", DateType(), True),
+        StructField("ats_candidate_id", StringType(), True),
+        StructField(SOURCE_FILE, StringType(), False),
+        StructField(SOURCE_LINE, IntegerType(), False),
+        StructField(ARRIVAL_TS, TimestampType(), False),
+        StructField(RUN_ID, StringType(), False),
+        StructField(INGESTED_AT, TimestampType(), False),
+        StructField(PARTITION, DateType(), False),
+    ]
+)
+QUARANTINE: Final = StructType(
+    [
+        *QUARANTINE_SCHEMA.fields,  # raw_line stays null: it holds names and an email
+        StructField(EMPLOYEE_ID, StringType()),  # as written, when the row has one
+        StructField(PARTITION, DateType(), False),  # the file's date, never the row's
+    ]
+)
+
+
+class HrisSilverError(RuntimeError):
+    """HRIS silver can't run: a file outside the layout, or a latest revision that has no usable
+    header. Land a corrected revision for that date, which supersedes it."""
+
+
+@dataclass(frozen=True)
+class SnapshotFile:
+    """One bronze HRIS file: the date it is filed under and its revision (1 for the original)."""
+
+    info: FileInfo
+    day: date
+    revision: int
+
+    @classmethod
+    def parse(cls, info: FileInfo) -> SnapshotFile:
+        match = _KEY.match(info.key)
+        if match is None:
+            raise HrisSilverError(
+                f"unexpected HRIS file {info.key!r}: want bronze/hris/snapshot_date=YYYY-MM-DD/"
+                "employees_YYYYMMDD.csv.gz, or employees_YYYYMMDD_rN.csv.gz (N >= 2) for a "
+                "correction"
+            )
+        day = date.fromisoformat(match["day"])
+        if match["stamp"] != f"{day:%Y%m%d}":
+            raise HrisSilverError(f"{info.key!r}: the file name's date isn't its folder's")
+        revision = int(match["revision"]) if match["revision"] else 1
+        if match["revision"] is not None and (revision < 2 or match["revision"].startswith("0")):
+            raise HrisSilverError(f"{info.key!r}: a correction's revision is 2 or more")
+        return cls(info, day, revision)
+
+
+@dataclass(frozen=True)
+class Header:
+    """A file's header, mapped to the export's columns."""
+
+    names: tuple[str, ...]  # as written
+
+    @classmethod
+    def parse(cls, line: str) -> Header:
+        return cls(tuple(name.strip() for name in next(csv.reader([line]))))
+
+    @property
+    def columns(self) -> tuple[str | None, ...]:
+        """Each position's column after the alias map, or None for a name silver doesn't know."""
+        mapped = tuple(ALIASES.get(name, name) for name in self.names)
+        return tuple(name if name in COLUMNS else None for name in mapped)
+
+    @property
+    def unknown(self) -> tuple[str, ...]:
+        return tuple(n for n, c in zip(self.names, self.columns, strict=True) if c is None)
+
+    @property
+    def missing(self) -> tuple[str, ...]:
+        return tuple(c for c in COLUMNS if c not in self.columns)
+
+    @property
+    def renamed(self) -> dict[str, str]:
+        return {n: ALIASES[n] for n in self.names if n in ALIASES}
+
+    def problem(self) -> str | None:
+        """Why no row of this file can be read, or None."""
+        found = [c for c in self.columns if c is not None]
+        if repeated := sorted({c for c in found if found.count(c) > 1}):
+            return f"the header names {', '.join(repeated)} more than once (after the alias map)"
+        return None
+
+    def to_json(self) -> dict[str, Any]:
+        return {"unknown": list(self.unknown), "missing": list(self.missing),
+                "renamed": self.renamed}  # fmt: skip
+
+
+@dataclass(frozen=True)
+class HrisSilverRun:
+    record: RunRecord
+    superseded: tuple[str, ...]  # files of the touched dates a later revision replaced
+    skipped: bool  # the run had already finished: nothing was done
+
+
+def run(
+    lake: Lake, key: PiiKey, run_context: RunContext, *, mode: Mode, as_of: datetime
+) -> HrisSilverRun:
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    committed = record_key(lake, SOURCE, run_context.run_id)
+    if lake.exists(committed):
+        data = lake.read_json(committed)
+        record = RunRecord.from_json(data)
+        _write_touched(lake, record)
+        return HrisSilverRun(record, tuple(data["superseded"]), skipped=True)
+    pii.register(lake, key)  # before anything is deleted or written
+    if mode == "bulk":
+        for target in (
+            lake.paths.silver(TABLE),
+            lake.paths.quarantine(SOURCE),
+            lake.paths.state("bronze_manifest", SOURCE),
+        ):
+            lake.delete_tree(target)
+    files = [SnapshotFile.parse(f) for f in lake.list_files(lake.paths.bronze(SOURCE))]
+    seen = manifest.processed(lake, SOURCE)
+    if changed := [f.info.key for f in files if f.info.key in seen and seen[f.info.key] != f.info]:
+        raise BronzeChangedError(
+            f"{len(changed)} processed HRIS file(s) changed in place, e.g. {changed[0]!r}: "
+            "bronze is append-only, and a correction is a new revision; rebuild with --mode bulk"
+        )
+    new = [f for f in files if f.info.key not in seen]
+    touched = sorted({f.day for f in new})
+    latest = {f.day: f for f in sorted(files, key=lambda f: f.revision) if f.day in touched}
+    read = [latest[day] for day in touched]
+    superseded = tuple(sorted(f.info.key for f in files if f.day in touched and f not in read))
+    counts, headers = _rebuild(lake, key, run_context, read) if read else (_empty_counts(), {})
+    record = RunRecord(
+        run_id=run_context.run_id,
+        source=SOURCE,
+        mode=mode,
+        as_of=as_of,
+        objects=tuple(f.info for f in new),
+        counts={"files": len(new), "files_read": len(read), **counts},
+        touched=tuple(touched),
+    )
+    lake.write_new_json(  # the commit point
+        committed,
+        {
+            **record.to_json(),
+            "version": RECORD_VERSION,
+            "read": [f.info.key for f in read],
+            "superseded": list(superseded),
+            "headers": {k: h.to_json() for k, h in headers.items()},
+        },
+    )
+    _write_touched(lake, record)
+    return HrisSilverRun(record, superseded, skipped=False)
+
+
+def _empty_counts() -> dict[str, Any]:
+    return {"lines": 0, "written": 0, "collapsed": 0, "quarantined": {}}
+
+
+def _rebuild(
+    lake: Lake, key: PiiKey, run_context: RunContext, read: Sequence[SnapshotFile]
+) -> tuple[dict[str, Any], dict[str, Header]]:
+    lines = lake.read_lines([f.info.key for f in read]).persist(_SPILL)
+    try:
+        headers = _headers(lines, read)
+        rows, rejected = build(lines, headers, {f.info.key: f.day for f in read}, key, run_context)
+        rows, rejected = rows.persist(_SPILL), rejected.persist(_SPILL)
+        try:
+            for day in sorted({f.day for f in read}):  # a date may end up with no rows at all
+                lake.delete_tree(f"{lake.paths.silver(TABLE)}/{PARTITION}={day}")
+                lake.delete_tree(f"{lake.paths.quarantine(SOURCE)}/{PARTITION}={day}")
+            lake.write_partitioned(rows, lake.paths.silver(TABLE), [PARTITION], [EMPLOYEE_ID])
+            lake.write_partitioned(
+                rejected, lake.paths.quarantine(SOURCE), [PARTITION], [SOURCE_FILE, SOURCE_LINE]
+            )
+            data_lines = lines.where(F.col(SOURCE_LINE) > 1).count()
+            written = rows.count()
+            reasons = {r[0]: int(r[1]) for r in rejected.groupBy("reason_code").count().collect()}
+        finally:
+            rows.unpersist()
+            rejected.unpersist()
+    finally:
+        lines.unpersist()
+    quarantined = {code.value: reasons[code.value] for code in ReasonCode if code.value in reasons}
+    counts = {
+        "lines": data_lines,
+        "written": written,
+        "collapsed": data_lines - written - sum(quarantined.values()),
+        "quarantined": quarantined,
+    }
+    return counts, headers
+
+
+def _headers(lines: DataFrame, read: Sequence[SnapshotFile]) -> dict[str, Header]:
+    """Each file's header (its first line), checked: one small collect, a row per file."""
+    first = lines.where(F.col(SOURCE_LINE) == 1).select(SOURCE_FILE, "value").collect()
+    headers = {row[SOURCE_FILE]: Header.parse(row["value"]) for row in first if row["value"]}
+    for f in read:
+        header = headers.get(f.info.key)
+        why = "it has no header" if header is None else header.problem()
+        if why is not None:
+            raise HrisSilverError(
+                f"{f.info.key}: {why}. It is the latest revision for {f.day}, so silver can't "
+                "build that date; land a corrected revision (RUNBOOK: HRIS silver)"
+            )
+    return headers
+
+
+def build(
+    lines: DataFrame,
+    headers: Mapping[str, Header],
+    days: Mapping[str, date],
+    key: PiiKey,
+    run_context: RunContext,
+) -> tuple[DataFrame, DataFrame]:
+    """(silver rows, quarantine rows) from `Lake.read_lines` output of whole files, given each
+    file's header and the date it is filed under. Files must be one per date."""
+    spark = lines.sparkSession
+    distinct = sorted(set(headers.values()), key=lambda h: h.names)
+    files = spark.createDataFrame(
+        [(k, days[k], distinct.index(h)) for k, h in sorted(headers.items())],
+        StructType(
+            [
+                StructField(SOURCE_FILE, StringType(), False),
+                StructField(_DAY, DateType(), False),
+                StructField(_GROUP, IntegerType(), False),
+            ]
+        ),
+    )
+    data = lines.where(F.col(SOURCE_LINE) > 1).join(F.broadcast(files), SOURCE_FILE)
+    # Per-file facts arrive by a broadcast join of one row per file; each header's rows are
+    # parsed with that header's own field count and order.
+    parsed = reduce(
+        DataFrame.unionByName,
+        (_parse(data.where(F.col(_GROUP) == i), header) for i, header in enumerate(distinct)),
+    )
+    code, detail = first_reason(_checks(), HRIS_PRECEDENCE)
+    classified = parsed.withColumns({_CODE: code, _DETAIL: detail})
+    passed = classified.where(F.col(_CODE).isNull())
+    rows, conflicting = _duplicates(passed)
+    rejected = classified.where(F.col(_CODE).isNotNull()).unionByName(
+        conflicting.withColumns(
+            {
+                _CODE: F.lit(ReasonCode.CONFLICTING_DUPLICATE.value),
+                _DETAIL: F.concat(
+                    F.lit("copies of this employee differ in this file: "),
+                    F.col("_copies").cast("string"),
+                    F.lit(" rows, "),
+                    F.col("_versions").cast("string"),
+                    F.lit(" versions"),
+                ),
+            }
+        ).drop("_copies", "_versions")
+    )
+    return _to_silver(rows, key, run_context), _to_quarantine(rejected, run_context)
+
+
+def _parse(data: DataFrame, header: Header) -> DataFrame:
+    """One header's rows: the raw strings of each export column (null for a column the header
+    lacks), the date ones typed, plus the field count and whether a quote is out of place."""
+    width = len(header.names)
+    schema = ", ".join(f"c{i} STRING" for i in range(width))
+    fields = F.from_csv("value", schema, {"escape": '"'})  # "" inside quotes is one quote
+    position = {c: i for i, c in enumerate(header.columns) if c is not None}
+    raw = {
+        c: (fields[f"c{position[c]}"] if c in position else F.lit(None).cast("string"))
+        for c in COLUMNS
+    }
+    bare = F.regexp_replace("value", _QUOTED, "$1")
+    return data.select(
+        "value",
+        SOURCE_FILE,
+        SOURCE_LINE,
+        ARRIVAL_TS,
+        _DAY,
+        F.size(F.split(bare, ",", -1)).alias("_fields"),
+        bare.contains('"').alias("_stray_quote"),
+        F.lit(width).alias("_width"),
+        *(raw[c].alias(c) for c in COLUMNS),
+        *(F.try_to_date(raw[c], DATE_FORMAT).alias(f"_{c}") for c in DATES),
+    )
+
+
+def _checks() -> dict[ReasonCode, Check]:
+    missing = flagged((F.col(c).isNull(), F.lit(c)) for c in REQUIRED)
+    bad_dates = flagged(
+        (F.col(c).isNotNull() & F.col(f"_{c}").isNull(), F.concat(F.lit(f"{c}="), F.col(c)))
+        for c in DATES
+    )
+    return {
+        ReasonCode.MALFORMED_ROW: (
+            F.col("_stray_quote") | (F.col("_fields") != F.col("_width")),
+            F.when(F.col("_stray_quote"), F.lit("a quote outside a quoted field")).otherwise(
+                F.format_string("%d fields; the header has %d", F.col("_fields"), F.col("_width"))
+            ),
+        ),
+        ReasonCode.MISSING_REQUIRED_FIELD: (
+            F.size(missing) > 0,
+            F.concat(F.lit("missing: "), F.array_join(missing, ", ")),
+        ),
+        ReasonCode.INVALID_ENUM: (
+            ~F.col("employment_status").isin(*STATUSES),
+            F.concat(F.lit("employment_status="), F.col("employment_status")),
+        ),
+        ReasonCode.UNPARSEABLE_TIMESTAMP: (
+            F.size(bad_dates) > 0,
+            F.concat(F.lit(f"not {DATE_FORMAT}: "), F.array_join(bad_dates, ", ")),
+        ),
+        ReasonCode.SNAPSHOT_DATE_MISMATCH: (
+            F.col(f"_{PARTITION}") != F.col(_DAY),
+            F.concat(
+                F.lit("snapshot_date="),
+                F.col(PARTITION),
+                F.lit(" in a file filed under "),
+                F.col(_DAY).cast("string"),
+            ),
+        ),
+    }
+
+
+def _duplicates(passed: DataFrame) -> tuple[DataFrame, DataFrame]:
+    """(one row per employee and file, every copy of an employee whose copies differ). Identical
+    copies collapse into the first line; differing ones are all returned for quarantine."""
+    version = F.xxhash64(F.to_json(F.struct(*COLUMNS)))
+    employee = Window.partitionBy(SOURCE_FILE, EMPLOYEE_ID)
+    marked = passed.withColumns(
+        {
+            "_copies": F.count(F.lit(1)).over(employee),
+            "_versions": F.size(F.collect_set(version).over(employee)),
+            "_first": F.row_number().over(employee.orderBy(SOURCE_LINE)),
+        }
+    )
+    rows = marked.where((F.col("_versions") == 1) & (F.col("_first") == 1))
+    conflicting = marked.where(F.col("_versions") > 1)
+    return rows.drop("_copies", "_versions", "_first"), conflicting.drop("_first")
+
+
+def _to_silver(rows: DataFrame, key: PiiKey, run_context: RunContext) -> DataFrame:
+    typed = rows.withColumns({c: F.col(f"_{c}") for c in DATES}).withColumn(
+        EMAIL_HASH, key.email_hash(F.col("work_email"))
+    )
+    return with_run_lineage(typed, run_context).select(*SCHEMA.fieldNames())
+
+
+def _to_quarantine(rejected: DataFrame, run_context: RunContext) -> DataFrame:
+    out = rejected.select(
+        F.lit(None).cast("string").alias("raw_line"),
+        F.col(_CODE).alias("reason_code"),
+        F.col(_DETAIL).alias("reason_detail"),
+        SOURCE_FILE,
+        SOURCE_LINE,
+        ARRIVAL_TS,
+        F.lit(run_context.run_id).alias(RUN_ID),
+        EMPLOYEE_ID,
+        F.col(_DAY).alias(PARTITION),
+    )
+    return out.select(*QUARANTINE.fieldNames())
+
+
+def _write_touched(lake: Lake, record: RunRecord) -> None:
+    """SPEC §9.1's record for gold, in the stream sources' shape (ADR-0019 §9): the snapshot
+    dates whose partitions this run rebuilt."""
+    lake.write_once_json(
+        lake.paths.state("touched_partitions", record.run_id, f"{SOURCE}.json"),
+        {
+            "run_id": record.run_id,
+            "source": SOURCE,
+            "table": lake.paths.silver(TABLE),
+            "mode": record.mode,
+            "snapshot_dates": [d.isoformat() for d in record.touched],
+        },
+    )
