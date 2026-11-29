@@ -77,6 +77,15 @@ Checked on 2026-11-28 against PySpark 4.1.1:
     file add their row counts. Both come from a small aggregate per split, joined back by
     broadcast. The window it replaces shuffled and sorted every raw line, and failed at full.
     Line numbers are unchanged: the split-file test and both stream tiny reconciliations hold.
+    A second test makes each risk certain: 64-byte splits packed many to a task, splits inside
+    one long line that read no line, a line starting on a boundary, an empty line, a character
+    cut by a boundary, and no final newline. It fails if the earlier splits' rows are left out,
+    or if ids are taken from the file's start instead of each split's.
+  - **Which bronze gets split:** none today. Every stream object (26,314 at full) and every
+    HRIS file is gzip, which Spark never splits, and SPEC §16's Firehose writes GZIP. Plain
+    text would be split far below `maxPartitionBytes`: Spark's split size is
+    `min(maxPartitionBytes, max(openCostInBytes, input bytes ÷ cores))`, so a 10 MB plain
+    object read alone on 10 cores is three 4 MB splits. Numbering handles that, tested above.
 
 ### 2. Corrections supersede; they never conflict
 - **A second file for a date replaces the first entirely for that date.** Silver doesn't merge
