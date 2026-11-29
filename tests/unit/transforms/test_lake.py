@@ -221,6 +221,20 @@ def test_write_partitioned_replaces_only_the_partitions_it_writes(
     assert [r.event_id for r in part.collect()] == ["b", "c"]  # one file, rows sorted
 
 
+def test_write_partitioned_over_more_tasks_keeps_the_layout(
+    spark: SparkSession, lake: Lake
+) -> None:
+    key = lake.paths.silver("events")
+    days = [date(2026, 1, d) for d in range(1, 8)]
+    rows = [(f"e{d.day}{n}", n, d) for d in days for n in (2, 1)]
+    df = spark.createDataFrame(rows, TABLE)
+    lake.write_partitioned(df, key, ["event_date"], ["event_id"], tasks=20)
+    files = [f.key for f in lake.list_files(key)]
+    assert [k.split("/")[2] for k in files] == [f"event_date={d}" for d in days]  # one file each
+    part = spark.read.parquet(lake.paths.uri(files[0]))
+    assert [r.event_id for r in part.collect()] == ["e11", "e12"]  # sorted within the file
+
+
 def test_write_partitioned_needs_partition_columns(spark: SparkSession, lake: Lake) -> None:
     df = spark.createDataFrame([], TABLE)
     with pytest.raises(ValueError, match="replace the whole table"):
