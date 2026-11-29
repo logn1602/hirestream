@@ -11,8 +11,8 @@ Sources of truth, in order:
 If the spec is wrong, ambiguous, or out of date (library versions, AWS APIs), stop and propose an ADR in `docs/decisions/` instead of silently deviating. Verify versions against official docs at build time rather than trusting memory.
 
 ## Environment
-- WSL2 Ubuntu. The repo lives at `~/code/hirestream` on the Linux filesystem. Use bash, never Windows paths. LF line endings only.
-- Python 3.11 managed by `uv`. Java 17. Docker Desktop with WSL integration.
+- macOS on Apple silicon (arm64, the same architecture as the EMR release in ADR-0002). The repo lives at `~/code/projects/hirestream`. LF line endings only.
+- Python 3.11 managed by `uv`. Java 17. Docker Desktop for Mac.
 - PySpark is pinned to the exact Spark version of the chosen EMR Serverless release: `emr-spark-8.1.0` → `pyspark==4.1.1` (ADR-0002, `hirestream.versions`).
 - Local services run via `docker compose` (see `docker/`).
 
