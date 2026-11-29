@@ -261,6 +261,45 @@ Needs at least one committed extract (`ingest ats`) and the PII salt (below).
   writing stage changes' 548 `change_date` partitions. A run with nothing new takes about
   20 s, mostly Spark starting.
 
+### HRIS silver (T2.5; ADR-0023)
+Needs HRIS bronze (`make generate`) and the PII salt (below).
+
+- **Build or bring up to date:**
+
+  ```bash
+  uv run --env-file .env hirestream run silver --source hris
+  ```
+
+  Each snapshot date with a new file is rebuilt from that date's latest revision, in both
+  `silver/hris_snapshots` and `quarantine/hris`. Dates with nothing new are left alone. `--mode bulk`
+  deletes the table, the quarantine and the records, and rebuilds every date. `--as-of` is
+  recorded but doesn't change what is read.
+- **What a run prints:** new, read and superseded files; data lines; rows written; identical
+  copies collapsed; rows quarantined, by reason. Lines always equal written + collapsed +
+  quarantined.
+- **A correction:** land it beside the original as `employees_YYYYMMDD_r2.csv.gz` (then `_r3`,
+  …) and run again. It replaces that date entirely; the original stays in bronze and the run
+  record lists it under `superseded`. Never rewrite a file in place.
+- **"changed in place":** a file a run already processed has a new size or mtime (usually `make
+  generate` replaced bronze). Rebuild with `--mode bulk`.
+- **"it has no header" / "names … more than once":** the latest revision for that date can't be
+  read. Land a corrected revision for the date; it supersedes the broken file, and the next run
+  builds from it.
+- **"unexpected HRIS file":** something other than `employees_YYYYMMDD[_rN].csv.gz` is under
+  `bronze/hris/snapshot_date=…/`. Find what wrote it.
+- **Reading the quarantine:** `quarantine/hris/snapshot_date=…/` holds no raw line (it would hold
+  names and an email). `_source_file` and `_source_line` locate it in bronze; `employee_id` says
+  whom it concerns. CONFLICTING_DUPLICATE means that employee is missing from that date in
+  silver.
+- **Retrying:** the same command with the same `--run-id`. A finished run says "already finished:
+  nothing to do"; a crashed one rebuilds the same dates.
+- **State on disk:** `state/bronze_manifest/hris/<run_id>.json` (the commit record: files,
+  superseded files, counts, each file's unknown and missing columns) and
+  `state/touched_partitions/<run_id>/hris.json` (the rebuilt `snapshot_date`s, for gold).
+- **Speed (a 10-core Mac, 1 GB heap):** a bulk rebuild takes about 9 s at tiny, 24 s at dev and
+  163 s at full (14.3 M rows). A run with nothing new takes 3 to 5 s. Silver at full is 1.1 GB,
+  most of it email hashes, which don't compress.
+
 ### PII salt (ADR-0022)
 `HIRESTREAM_PII_SALT` keys every `email_hash`. Set it once per lake and never change it.
 
@@ -283,7 +322,7 @@ Needs at least one committed extract (`ingest ats`) and the PII salt (below).
   while it still holds what silver was built from.
   1. Set the new salt in `.env`.
   2. Delete `state/pii/salt.json`.
-  3. Rebuild every hashed silver table with `--mode bulk` (`--source ats`; `hris` from T2.5),
+  3. Rebuild every hashed silver table with `--mode bulk` (`--source ats` and `--source hris`),
      then gold.
 
 ## DQ alerts

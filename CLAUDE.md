@@ -11,8 +11,8 @@ Sources of truth, in order:
 If the spec is wrong, ambiguous, or out of date (library versions, AWS APIs), stop and propose an ADR in `docs/decisions/` instead of silently deviating. Verify versions against official docs at build time rather than trusting memory.
 
 ## Environment
-- WSL2 Ubuntu. The repo lives at `~/code/hirestream` on the Linux filesystem. Use bash, never Windows paths. LF line endings only.
-- Python 3.11 managed by `uv`. Java 17. Docker Desktop with WSL integration.
+- macOS on Apple silicon (arm64, the same architecture as the EMR release in ADR-0002). The repo lives at `~/code/projects/hirestream`. LF line endings only.
+- Python 3.11 managed by `uv`. Java 17. Docker Desktop for Mac.
 - PySpark is pinned to the exact Spark version of the chosen EMR Serverless release: `emr-spark-8.1.0` → `pyspark==4.1.1` (ADR-0002, `hirestream.versions`).
 - Local services run via `docker compose` (see `docker/`).
 
@@ -27,6 +27,7 @@ Created in T0.2; keep this list current as targets are added.
 - `HIRESTREAM_FULL_LAKE=<lake root> uv run pytest -m full` — contracts checked on a full backfill's bronze lines (ADR-0017); ~11 min
 - `uv run hirestream run silver --source scheduling|jobboard --mode bulk` — rebuild `silver.scheduling_events` or `silver.jobboard_events` (+ quarantine, manifest) from all of that source's bronze; without `--mode bulk`, process objects new in the 48 h before `--as-of` (ADR-0019, ADR-0020; RUNBOOK "Silver from stream bronze")
 - `uv run --env-file .env hirestream run silver --source ats [--mode bulk]` — rebuild the five `silver.ats_*` tables from the current extract baseline (incremental: only when a new extract has arrived); needs `HIRESTREAM_PII_SALT` (ADR-0022; RUNBOOK "ATS silver", "PII salt")
+- `uv run --env-file .env hirestream run silver --source hris [--mode bulk]`: rebuild `silver.hris_snapshots` (+ quarantine) for each snapshot date with a new file, from that date's latest revision (`employees_YYYYMMDD_rN.csv.gz` supersedes); needs `HIRESTREAM_PII_SALT` (ADR-0023; RUNBOOK "HRIS silver")
 - `uv run --env-file .env hirestream ingest ats [--full]` — extract the ats-db into `bronze/ats/` by watermark; one write-once record per extract in `state/ats_watermarks/`; after `make generate` replaces the ats-db, `--full` starts a new baseline (ADR-0021; RUNBOOK "ATS extract")
 - `make pipeline PRESET=dev`
 - `make cloud-*` — billable; see guardrails below

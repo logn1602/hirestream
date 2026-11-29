@@ -1,6 +1,6 @@
 import re
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
@@ -18,6 +18,7 @@ from tests.cli import cli_runner, plain
 from tests.pii import TEST_SALT
 from tests.unit.transforms.ats_bronze import candidate, land
 from tests.unit.transforms.bronze import event_at, put_object, view_at
+from tests.unit.transforms.hris_bronze import employee, put_snapshot
 
 REPO = Path(__file__).parents[2]
 CONFIG = REPO / "config" / "generator" / "base.yaml"
@@ -378,9 +379,46 @@ def test_run_silver_ats_without_an_extract(
     assert "run `hirestream ingest ats` first" in plain(result.output)
 
 
-def test_run_silver_for_later_sources_is_not_implemented_yet() -> None:
-    result = runner.invoke(app, ["run", "silver", "--source", "hris"])
-    assert result.exit_code == 1 and "not implemented yet (T2.5)" in plain(result.output)
+HRIS = ["run", "silver", "--source", "hris", "--as-of", "2025-03-05T00:00:00Z"]
+
+
+def test_run_silver_builds_hris_snapshots(
+    silver_lake: Lake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HIRESTREAM_PII_SALT", TEST_SALT)
+    day = date(2025, 3, 3)
+    row = employee(day, "E1")
+    put_snapshot(silver_lake, day, [row, row, employee(day, "E2", employment_status="gone")])
+    result = runner.invoke(app, [*HRIS, "--run-id", "hris-1"])
+    assert result.exit_code == 0, result.output
+    out = plain(result.output)
+    assert "run_id=hris-1 source=hris mode=incremental as_of=2025-03-05T00:00:00Z" in out
+    assert (
+        "files: 1 new, 1 read, 0 superseded · lines: 3 · written: 1 · collapsed: 1 · "
+        "quarantined: 1 (INVALID_ENUM 1)"
+    ) in out
+    assert "touched: 1 snapshot_date partition (2025-03-03 .. 2025-03-03)" in out
+    put_snapshot(silver_lake, day, [row], revision=2)
+    fixed = plain(runner.invoke(app, [*HRIS, "--run-id", "hris-2"]).output)
+    assert "files: 1 new, 1 read, 1 superseded · lines: 1 · written: 1" in fixed
+    again = plain(runner.invoke(app, [*HRIS, "--run-id", "hris-1"]).output)
+    assert "(already finished: nothing to do)" in again
+    assert silver_lake.exists("state/touched_partitions/hris-1/hris.json")
+
+
+def test_run_silver_hris_needs_the_salt(silver_lake: Lake, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HIRESTREAM_PII_SALT", raising=False)
+    result = runner.invoke(app, HRIS)
+    assert result.exit_code == 2 and "HIRESTREAM_PII_SALT is not set" in plain(result.output)
+
+
+def test_run_silver_hris_reports_a_bad_file(
+    silver_lake: Lake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HIRESTREAM_PII_SALT", TEST_SALT)
+    put_snapshot(silver_lake, date(2025, 3, 3), [], raw_header="")
+    result = runner.invoke(app, HRIS)
+    assert result.exit_code == 1 and "it has no header" in plain(result.output)
 
 
 @pytest.mark.parametrize(

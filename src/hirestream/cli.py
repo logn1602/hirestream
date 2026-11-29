@@ -35,8 +35,8 @@ run_app = typer.Typer(no_args_is_help=True, help="Run pipeline jobs.")
 app.add_typer(run_app, name="run")
 ingest_app = typer.Typer(no_args_is_help=True, help="Land source data in bronze.")
 app.add_typer(ingest_app, name="ingest")
-SILVER_SOURCES = ("scheduling", "jobboard", "ats")  # SPEC §9.2
-SILVER_LATER = {"hris": "T2.5"}
+SILVER_SOURCES = ("scheduling", "jobboard", "ats", "hris")  # SPEC §9.2
+HASHED_SOURCES = ("ats", "hris")  # silver hashes their emails: they need the PII salt
 SILVER_MODES = ("incremental", "bulk")
 
 
@@ -281,9 +281,7 @@ def _wm(value: object) -> str:
 
 @run_app.command("silver")
 def run_silver(
-    source: Annotated[
-        str, typer.Option(help="scheduling, jobboard or ats (hris arrives in T2.5).")
-    ],
+    source: Annotated[str, typer.Option(help="scheduling, jobboard, ats or hris.")],
     mode: Annotated[
         str,
         typer.Option(help="incremental: what is new since the last run; bulk: rebuild all."),
@@ -297,15 +295,8 @@ def run_silver(
     ] = None,
 ) -> None:
     """Build a silver table from bronze (SPEC §9). Settings come from config/pipeline/."""
-    if source in SILVER_LATER:
-        typer.echo(
-            f"run silver --source {source}: not implemented yet ({SILVER_LATER[source]})", err=True
-        )
-        raise typer.Exit(code=1)
     if source not in SILVER_SOURCES:
-        raise typer.BadParameter(
-            f"choose from {', '.join((*SILVER_SOURCES, *SILVER_LATER))}", param_hint="--source"
-        )
+        raise typer.BadParameter(f"choose from {', '.join(SILVER_SOURCES)}", param_hint="--source")
     if mode not in SILVER_MODES:
         raise typer.BadParameter(f"choose from {', '.join(SILVER_MODES)}", param_hint="--mode")
     moment = _as_of(as_of)
@@ -323,7 +314,7 @@ def run_silver(
     except PipelineConfigError as exc:
         raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
     try:
-        key = load_pii_key() if source == "ats" else None  # before Spark: fail in milliseconds
+        key = load_pii_key() if source in HASHED_SOURCES else None  # before Spark: fail fast
     except PipelineConfigError as exc:
         raise typer.BadParameter(str(exc), param_hint="the environment") from exc
     started = datetime.now(UTC)
@@ -333,7 +324,8 @@ def run_silver(
     spark = build_spark_session(config.spark_settings(app_name=f"silver-{source}"))
     lake = Lake(spark, config.lake_paths())
     if key is not None:
-        _run_silver_ats(lake, key, context, cast("Mode", mode), moment)
+        hashed = _run_silver_ats if source == "ats" else _run_silver_hris
+        hashed(lake, key, context, cast("Mode", mode), moment)
         return
     sources = {
         "scheduling": silver_scheduling.stream_source,
@@ -392,6 +384,38 @@ def _run_silver_ats(
     days = sorted({d for dates in record.touched.values() for d in dates})
     span = f" ({days[0]} .. {days[-1]})" if days else ""
     typer.echo(f"touched: {len(days)} date{'' if len(days) == 1 else 's'}{span}")
+
+
+def _run_silver_hris(
+    lake: Lake, key: PiiKey, context: RunContext, mode: Mode, moment: datetime
+) -> None:
+    """HRIS silver: each new snapshot date rebuilt from its latest revision (ADR-0023)."""
+    from hirestream.transforms import silver_hris
+    from hirestream.transforms.common.manifest import BronzeChangedError
+    from hirestream.transforms.common.pii import PiiKeyError
+
+    try:
+        result = silver_hris.run(lake, key, context, mode=mode, as_of=moment)
+    except (silver_hris.HrisSilverError, BronzeChangedError, PiiKeyError, ValueError) as exc:
+        typer.echo(f"run silver --source hris: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    record = result.record
+    c = record.counts
+    note = " (already finished: nothing to do)" if result.skipped else ""
+    typer.echo(
+        f"run_id={record.run_id} source=hris mode={record.mode} as_of={_iso(record.as_of)}{note}"
+    )
+    quarantined = c["quarantined"]
+    reasons = ", ".join(f"{code} {n:,}" for code, n in quarantined.items())
+    typer.echo(
+        f"files: {c['files']:,} new, {c['files_read']:,} read, {len(result.superseded):,} "
+        f"superseded · lines: {c['lines']:,} · written: {c['written']:,} · collapsed: "
+        f"{c['collapsed']:,} · quarantined: {sum(quarantined.values()):,}"
+        f"{f' ({reasons})' if reasons else ''}"
+    )
+    days = record.touched
+    span = f" ({days[0]} .. {days[-1]})" if days else ""
+    typer.echo(f"touched: {len(days)} snapshot_date partition{'' if len(days) == 1 else 's'}{span}")
 
 
 def _as_of(text: str | None) -> datetime:

@@ -5,7 +5,7 @@ from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
 from hirestream.transforms.common.event_rules import SourceRules
-from hirestream.transforms.common.quarantine import PRECEDENCE, ReasonCode
+from hirestream.transforms.common.quarantine import HRIS_PRECEDENCE, PRECEDENCE, ReasonCode
 from hirestream.transforms.common.stream import (
     contract_field,
     first_reason,
@@ -20,6 +20,19 @@ def test_first_reason_needs_a_check_for_every_code(spark: SparkSession) -> None:
     checks = {code: (F.lit(False), F.lit("")) for code in PRECEDENCE[1:]}  # F.lit needs a session
     with pytest.raises(ValueError, match="MALFORMED_JSON"):
         first_reason(checks)
+
+
+def test_first_reason_refuses_checks_outside_its_precedence(spark: SparkSession) -> None:
+    checks = {code: (F.lit(False), F.lit("")) for code in PRECEDENCE}
+    checks[ReasonCode.MALFORMED_ROW] = (F.lit(True), F.lit("never read"))
+    with pytest.raises(ValueError, match="MALFORMED_ROW"):
+        first_reason(checks)
+
+
+def test_first_reason_takes_another_precedence(spark: SparkSession) -> None:
+    checks = {code: (F.lit(True), F.lit(code.value)) for code in HRIS_PRECEDENCE}
+    code, _ = first_reason(checks, HRIS_PRECEDENCE)
+    assert spark.range(1).select(code).first() == ("MALFORMED_ROW",)
 
 
 def test_first_reason_follows_precedence_and_treats_null_as_passed(spark: SparkSession) -> None:

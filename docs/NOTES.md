@@ -626,3 +626,72 @@ Entry template:
 - **Lesson:** CLI tests that assert on rendered output depend on the terminal unless the runner
   pins it. Collapsing whitespace hides wrapping only when the renderer adds nothing but
   whitespace.
+
+## 2026-11-28: Spark's CSV parsing hides bad rows (T2.5)
+- **Symptom:** while planning HRIS silver, a probe of `from_csv` on hand-made rows returned
+  `{a, b, NULL}` for a two-field row against a three-field schema and `{a, b, c}` for a
+  four-field row. A doubled quote inside a quoted field came back with both quotes.
+- **Root cause:** PERMISSIVE parsing (the default) pads missing fields with nulls and drops extra
+  ones. Spark's CSV `escape` defaults to backslash, while Python's `csv` (the HRIS export)
+  doubles quotes.
+- **Fix:** silver checks structure itself and quarantines a mismatch as MALFORMED_ROW. (Later the
+  same day `from_csv` went entirely, for memory: see the next entry but one. Fields now come from
+  a regular expression, and a line is well formed when its fields rejoined are the line.) Tests
+  cover a short row, a long row, an unclosed quote, and `O"Brien` round-tripping.
+- **Lesson:** a lenient parser turns structural errors into plausible nulls. Check structure
+  before trusting the parse.
+
+## 2026-11-28: adding reason codes broke two "every code has a case" tests (T2.5)
+- **Symptom:** after adding the three HRIS codes to `ReasonCode`, the scheduling and job board
+  suites failed `test_every_reason_code_has_a_case`.
+- **Root cause:** those tests compared their cases to the whole enum, which stood in for "the
+  codes a stream source checks" only while the two were the same set. `first_reason` had the same
+  hidden assumption: it required a check for every code in one global `PRECEDENCE`.
+- **Fix:** `first_reason` takes a precedence and refuses checks outside it; the stream tests
+  compare against `PRECEDENCE` (the stream sources' seven), and HRIS has `HRIS_PRECEDENCE`. The
+  sync test between `ReasonCode` and the generator's `REASONS` stays as strict as before.
+- **Lesson:** when a test compares to "everything", ask which set it means.
+
+## 2026-11-28: HRIS silver ran out of memory at dev, twice (T2.5)
+- **Symptom:** every hand-made and tiny test passed, then `run silver --source hris --mode bulk`
+  at dev (364 files, 1.13 M rows) died with `java.lang.OutOfMemoryError: Java heap space` on
+  Spark's default 1 GB driver heap.
+- **First cause:** the runner cached the raw lines (`persist(MEMORY_AND_DISK)`), as stream
+  silver does. A probe on the dev lake: the header aggregate took 1.5 s uncached and failed
+  cached. Removing that cache only moved the failure later, to caching the built rows.
+- **Fix 1:** cache nothing. The lines are read twice (headers, then rows), and the writes count
+  their rows and rejects as observed metrics. That exposed a Spark 4.1.1 edge: for some plans
+  with no input rows (an empty quarantine), the metrics row comes back empty, with no schema,
+  and `Observation.get` fails an assertion. That case is read as zeros.
+- **Second cause, from the stack trace:** with no cache, the write still failed, now with
+  `ReadAheadInputStream.<init>` under `UnsafeSorterSpillReader`. Bisecting showed the dedup
+  window (partitioned by file and employee) plus the email hash failing, though each alone
+  passed. The window reused `read_lines`' partitioning by file, so no exchange separated them,
+  and its sort ran in the same task as the line-numbering sort. Starved of memory, it spilled
+  into many small files. Merging them back allocates a read-ahead buffer per file, and that
+  exhausted the heap. Disabling codegen, dropping the raw line and disabling AQE coalescing
+  each changed nothing.
+- **Fix 2:** `repartition(_source_file, employee_id)` before the dedup window ends the stage.
+  Even at 8 partitions it passes; dev builds in 34 s.
+- **Then full (14.3 M rows) failed three more times**, each stack pointing somewhere new:
+  - **Univocity's `DefaultCharInputReader.<init>`, under a `HashJoin` condition:** the row
+    checks had been pushed into the broadcast join's condition and ran interpreted. The
+    optimizer prunes `from_csv` to one field per use, so a row was parsed once per column, and
+    every parse allocated a 1 M-character buffer. Fix: fields from one `regexp_extract_all`,
+    the date from the file key, no join.
+  - **`UnsafeSorterSpillReader` under the line-numbering window, then under the write:** 8
+    partitions of 1.8 M rows each, spilled into many files. Fixes: `read_lines` numbers lines
+    from row ids and a per-split aggregate (no shuffle), and the dedup exchange and the write
+    use one task per date.
+  - **It ran, in 483 s.** The plan held `regexp_extract_all` 41 times: the filter keeping
+    passing rows had been pushed below the projections, substituting the split into every
+    reference. With the window over all rows and every filter above it, the plan holds 4, and
+    full takes 163 s.
+  - Moving the filters exposed an ANSI error the old evaluation order had hidden: `_f[15]` on a
+    short row raises. Fields are read with `get`.
+- **Lesson:** tiny proves logic, not memory, and dev doesn't prove full. Run the largest preset
+  before calling a Spark job done, and read the OOM's stack before changing settings: of the
+  first guesses (codegen, dropping the raw line, AQE coalescing), none mattered. Count an
+  expensive expression in the physical plan (`executedPlan().toString()`) instead of trusting
+  the code to say how often it runs. Stream silver still caches its lines; T2.15's `make
+  pipeline PRESET=dev` will show whether it needs the same treatment.

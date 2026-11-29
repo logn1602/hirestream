@@ -283,7 +283,7 @@ def test_each_reason_code(results: dict[str, Result], name: str) -> None:
 
 def test_every_reason_code_but_the_time_zones_has_a_case() -> None:
     # Job board events carry no time zone, so none can be unresolvable.
-    expected = set(ReasonCode) - {ReasonCode.UNRESOLVABLE_TIMEZONE}
+    expected = set(PRECEDENCE) - {ReasonCode.UNRESOLVABLE_TIMEZONE}
     assert {code for code, _ in REASONS.values()} == expected
 
 

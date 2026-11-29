@@ -1,11 +1,13 @@
 import gzip
 import os
+from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
 from pyspark.sql.types import DateType, LongType, StringType, StructField, StructType
 
 from hirestream.transforms.common.lake import LINE_SCHEMA, FileInfo, Lake, LakePaths
@@ -190,6 +192,70 @@ def test_line_numbers_follow_each_file_even_when_spark_splits_it(
     assert numbered == expected
 
 
+def test_line_numbers_survive_tiny_splits_several_to_a_task(
+    spark: SparkSession, lake: Lake
+) -> None:
+    """read_lines numbers a line by its row id less its split's first id, plus the rows of the
+    file's earlier splits (ADR-0023). Its risks, each made certain here: one task reading many
+    splits of one file, splits with no line of their own, a line starting exactly on a split
+    boundary, an empty line, a character cut in two by a boundary, and no final newline."""
+    long_lines = "bronze/scheduling/yyyy=2026/mm=01/dd=01/hh=01/part-00000.jsonl"
+    short_lines = "bronze/scheduling/yyyy=2026/mm=01/dd=01/hh=01/part-00001.jsonl"
+    gz = "bronze/scheduling/yyyy=2026/mm=01/dd=01/hh=01/part-00002.jsonl.gz"
+    split = 64
+    rest = [("é" * (n % 9)) + ("x" * (n % 23)) + ("字" if n % 5 == 0 else "") for n in range(80)]
+    rest[17] = ""  # an empty line
+    # Line 1 and its newline fill the first split, so line 2 starts on a boundary. Line 2 then
+    # covers the splits at 128 and 192 entirely: neither has a line of its own.
+    lines_a = ["a" * (split - 1), "L" * 200, *rest]
+    lines_b = [f'{{"n":{n}}}' for n in range(1, 121)]
+    body_a = "\n".join(lines_a).encode()  # no final newline
+    path_a = Path(lake.paths.uri(long_lines).removeprefix("file:"))
+    path_a.parent.mkdir(parents=True, exist_ok=True)
+    path_a.write_bytes(body_a)
+    put(lake, short_lines, lines_b)
+    put(lake, gz, lines_b[:30])
+    boundaries = range(split, len(body_a), split)
+    assert any(body_a[b] & 0xC0 == 0x80 for b in boundaries)  # a boundary inside a character
+
+    confs = {
+        "spark.sql.files.maxPartitionBytes": str(split),
+        "spark.sql.files.openCostInBytes": "0",
+        "spark.sql.files.maxPartitionNum": "2",  # repacks the splits: many to a task
+    }
+    for name, value in confs.items():
+        spark.conf.set(name, value)
+    try:
+        uris = [lake.paths.uri(k) for k in (long_lines, short_lines, gz)]
+        placed = (
+            spark.read.text(uris)
+            .select(
+                F.spark_partition_id().alias("task"),
+                "_metadata.file_path",
+                "_metadata.file_block_start",
+            )
+            .distinct()
+            .collect()
+        )
+        rows = lake.read_lines([long_lines, short_lines, gz]).collect()
+    finally:
+        for name in confs:
+            spark.conf.unset(name)
+
+    starts = {r.file_block_start for r in placed if r.file_path.endswith("part-00000.jsonl")}
+    assert len(starts) > 20  # the file really was read in many splits
+    assert {0, 4 * split}.issubset(starts)  # line 3 is the first of the split at 256
+    assert starts.isdisjoint({2 * split, 3 * split})  # inside line 2: no line of their own
+    per_task = Counter((r.task, r.file_path) for r in placed)
+    assert max(per_task.values()) > 10  # one task read many splits of one file
+
+    numbered = [(r[SOURCE_FILE], r[SOURCE_LINE], r.value) for r in rows]
+    expected = [(long_lines, n, line) for n, line in enumerate(lines_a, start=1)]
+    expected += [(short_lines, n, line) for n, line in enumerate(lines_b, start=1)]
+    expected += [(gz, n, line) for n, line in enumerate(lines_b[:30], start=1)]
+    assert sorted(numbered) == sorted(expected)  # every line once, with its real number
+
+
 def test_read_lines_of_nothing_is_empty(lake: Lake) -> None:
     df = lake.read_lines([])
     assert df.schema == LINE_SCHEMA
@@ -219,6 +285,20 @@ def test_write_partitioned_replaces_only_the_partitions_it_writes(
     assert [k.split("/")[2] for k in files] == [f"event_date={d}" for d in (day1, day2, day3)]
     part = spark.read.parquet(lake.paths.uri(files[1]))
     assert [r.event_id for r in part.collect()] == ["b", "c"]  # one file, rows sorted
+
+
+def test_write_partitioned_over_more_tasks_keeps_the_layout(
+    spark: SparkSession, lake: Lake
+) -> None:
+    key = lake.paths.silver("events")
+    days = [date(2026, 1, d) for d in range(1, 8)]
+    rows = [(f"e{d.day}{n}", n, d) for d in days for n in (2, 1)]
+    df = spark.createDataFrame(rows, TABLE)
+    lake.write_partitioned(df, key, ["event_date"], ["event_id"], tasks=20)
+    files = [f.key for f in lake.list_files(key)]
+    assert [k.split("/")[2] for k in files] == [f"event_date={d}" for d in days]  # one file each
+    part = spark.read.parquet(lake.paths.uri(files[0]))
+    assert [r.event_id for r in part.collect()] == ["e11", "e12"]  # sorted within the file
 
 
 def test_write_partitioned_needs_partition_columns(spark: SparkSession, lake: Lake) -> None:

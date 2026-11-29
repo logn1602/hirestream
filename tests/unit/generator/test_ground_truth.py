@@ -168,3 +168,6 @@ def test_hris_section_mirrors_the_export(backfill: BackfillResult, truth: dict[s
         "day": hris.duplicate[0].isoformat(),
         "employee_id": hris.duplicate[1],
     }
+    rows = sum(entry.records or 0 for entry in backfill.simulation.files)
+    assert section["expected_silver_rows"] == rows - 1  # the duplicate collapses
+    assert set(truth["expected_quarantine"]["hris"].values()) == {0}

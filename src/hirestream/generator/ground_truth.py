@@ -27,10 +27,12 @@ if TYPE_CHECKING:
 
 GROUND_TRUTH = "ground_truth.json"
 VERSION = 1
-# SPEC §9.1's quarantine reasons; chaos injects four of them (ADR-0014 §5 maps kinds to reasons).
+# SPEC §9.1's quarantine reasons and HRIS silver's three (ADR-0023); stream chaos injects four
+# of them (ADR-0014 §5 maps kinds to reasons), and HRIS chaos none.
 REASONS = (
     "MALFORMED_JSON", "MISSING_REQUIRED_FIELD", "INVALID_ENUM", "UNPARSEABLE_TIMESTAMP",
     "UNRESOLVABLE_TIMEZONE", "UNKNOWN_SCHEMA_VERSION", "OUT_OF_RANGE_TIMESTAMP",
+    "MALFORMED_ROW", "SNAPSHOT_DATE_MISMATCH", "CONFLICTING_DUPLICATE",
 )  # fmt: skip
 MALFORMED_REASON = {
     "truncated_json": "MALFORMED_JSON",
@@ -264,7 +266,8 @@ def _streams(result: SimulationResult) -> dict[str, Any]:
 
 
 def expected_quarantine(result: SimulationResult) -> dict[str, dict[str, int]]:
-    """Lines silver should quarantine, by source and SPEC §9.1 reason (ADR-0014 §5)."""
+    """Lines silver should quarantine, by source and reason (ADR-0014 §5). HRIS chaos only
+    repeats a row identically, which silver collapses, so HRIS expects none (ADR-0023)."""
     chaos = result.chaos_truth
     out = {}
     for source in sorted(chaos.events):
@@ -274,12 +277,16 @@ def expected_quarantine(result: SimulationResult) -> dict[str, dict[str, int]]:
                 reasons[MALFORMED_REASON[kind]] += n
         reasons["UNRESOLVABLE_TIMEZONE"] = chaos.unresolvable_timezone[source]
         out[source] = reasons
+    out["hris"] = dict.fromkeys(REASONS, 0)
     return out
 
 
 def _hris(result: SimulationResult) -> dict[str, Any]:
     truth = result.hris_truth
+    rows = sum(entry.records or 0 for entry in result.files)
     return {
+        # Every exported row, less the duplicated one silver collapses (ADR-0023).
+        "expected_silver_rows": rows - (truth.duplicate is not None),
         "missing_days": [d.isoformat() for d in truth.missing_days],
         "renamed_days": [d.isoformat() for d in truth.renamed_days],
         "duplicate": (

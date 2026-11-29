@@ -224,14 +224,34 @@ class Lake:
             F.col("value"),
             self._key_of(F.col("_metadata.file_path")).alias(SOURCE_FILE),
             F.col("_metadata.file_modification_time").alias(ARRIVAL_TS),
-            # A task reads its split's lines in order, and the id grows with each row it reads,
-            # so (split start, id) orders a file's lines even if a large file is split.
             F.col("_metadata.file_block_start").alias("_split"),
             F.monotonically_increasing_id().alias("_read_order"),
         )
-        in_file = Window.partitionBy(SOURCE_FILE).orderBy("_split", "_read_order")
-        return lines.select(
-            "value", SOURCE_FILE, F.row_number().over(in_file).alias(SOURCE_LINE), ARRIVAL_TS
+        # A task reads a split's lines in order, one after another, and the id grows by one per
+        # row a task reads, so a line's place in its split is its id less the split's first id.
+        # Splits of one file (a large uncompressed file; gzip is never split) are ordered by
+        # where they start. A small aggregate, one row per split, gives each split's first id
+        # and its offset in the file, joined back by broadcast. The first version numbered lines
+        # with a window over each file, which shuffled and sorted every raw line, and at the HRIS
+        # full preset (14 M lines in 8 partitions) its spills ran a 1 GB heap out of memory
+        # (ADR-0023).
+        per_split = lines.groupBy(SOURCE_FILE, "_split").agg(
+            F.min("_read_order").alias("_first"), F.count(F.lit(1)).alias("_rows")
+        )
+        earlier = (
+            Window.partitionBy(SOURCE_FILE)
+            .orderBy("_split")
+            .rowsBetween(Window.unboundedPreceding, -1)
+        )
+        splits = per_split.select(
+            SOURCE_FILE,
+            "_split",
+            "_first",
+            F.coalesce(F.sum("_rows").over(earlier), F.lit(0)).alias("_before"),
+        )
+        number = F.col("_read_order") - F.col("_first") + F.col("_before") + 1
+        return lines.join(F.broadcast(splits), [SOURCE_FILE, "_split"]).select(
+            "value", SOURCE_FILE, number.cast(IntegerType()).alias(SOURCE_LINE), ARRIVAL_TS
         )
 
     def read_parquet(self, key: str, schema: StructType) -> DataFrame:
@@ -262,16 +282,23 @@ class Lake:
         key: str,
         partition_by: Sequence[str],
         sort_by: Sequence[str] = (),
+        tasks: int | None = None,
     ) -> None:
         """Replace the partitions `df` contains and leave every other partition alone.
 
         One file per partition, rows sorted by `sort_by`, so a re-run rewrites the same layout.
+        `tasks` spreads the write over that many tasks instead of the session's shuffle
+        partitions: about one per table partition keeps each task's sort in memory. A few tasks
+        holding many partitions each spill, and merging many spill files on a 1 GB heap ran it
+        out of memory at the HRIS full preset (ADR-0023).
         """
         if not partition_by:
             raise ValueError("partition_by is empty: an overwrite would replace the whole table")
+        spread = (
+            df.repartition(*partition_by) if tasks is None else df.repartition(tasks, *partition_by)
+        )
         (
-            df.repartition(*partition_by)
-            .sortWithinPartitions(*partition_by, *sort_by)
+            spread.sortWithinPartitions(*partition_by, *sort_by)
             .write.option("partitionOverwriteMode", "dynamic")  # per write, not only per session
             .mode("overwrite")
             .partitionBy(*partition_by)
