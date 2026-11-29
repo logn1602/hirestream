@@ -32,7 +32,7 @@ Created in T0.2; keep this list current as targets are added.
 - `make cloud-*` — billable; see guardrails below
 
 ## Session protocol (every task)
-1. Verify identity: `git var GIT_AUTHOR_IDENT` must show Shubh Dave with his GitHub email, and `gh auth status` must show `logn1602`. If not, stop and tell Shubh.
+1. Verify identity: `git var GIT_AUTHOR_IDENT` must show `logn1602 <90748064+logn1602@users.noreply.github.com>`, and `gh auth status` must show `logn1602`. If not, stop and tell Shubh.
 2. `git switch main && git pull --ff-only` (skip the pull while no remote exists, i.e. T0.1). The working tree must be clean.
 3. Take the next unchecked task in `docs/PROGRESS.md` (or the one Shubh names). Read its SPEC sections, related ADRs, and the code it touches.
 4. Post a plan: goal, files, tests, commands, risks, branch name. Wait for approval if the task touches infra or cloud, adds a dependency, or will change more than ~300 lines. Otherwise proceed.
@@ -45,7 +45,7 @@ Created in T0.2; keep this list current as targets are added.
 Slash commands in `.claude/commands/` wrap this loop: `/next-task`, `/ship`, `/merge`.
 
 ## Git rules
-- Every commit is authored by the configured git identity (Shubh Dave / logn1602). Never change git config, never pass `--author`, never commit as anyone else.
+- Every commit is authored by the configured git identity, `logn1602 <90748064+logn1602@users.noreply.github.com>`. Earlier commits, and the merge commits GitHub makes, show the name Shubh Dave with the same email. Never change git config, never pass `--author`, never commit as anyone else.
 - Conventional Commits: `type(scope): imperative summary`, subject ≤ 72 characters, body explains *why*, footer `Refs: T<id>`.
   - types: feat, fix, test, docs, refactor, perf, ci, build, chore
   - scopes: repo, generator, ingest, bronze, silver, gold, dq, warehouse, metrics, dashboards, airflow, infra, ci, docs

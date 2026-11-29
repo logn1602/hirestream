@@ -4,7 +4,7 @@ argument-hint: "[optional task id, e.g. T1.3]"
 ---
 Start task $ARGUMENTS. If no task id was given, take the first unchecked task in docs/PROGRESS.md.
 
-1. Verify identity: `git var GIT_AUTHOR_IDENT` must show Shubh Dave with his GitHub email, and `gh auth status` must show logn1602. If either is wrong, stop and tell me.
+1. Verify identity: `git var GIT_AUTHOR_IDENT` must show `logn1602 <90748064+logn1602@users.noreply.github.com>`, and `gh auth status` must show logn1602. If either is wrong, stop and tell me.
 2. `git switch main && git pull --ff-only` (skip the pull if no remote exists yet). The working tree must be clean.
 3. Read the task in docs/PROGRESS.md, every docs/SPEC.md section it references, related ADRs, and the code it will touch.
 4. Reply with a plan: goal, files to create or change, tests, commands you'll run, risks and open questions, and the branch name (`<type>/<task-id>-<slug>`).

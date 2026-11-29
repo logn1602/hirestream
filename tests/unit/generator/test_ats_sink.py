@@ -225,18 +225,18 @@ def _clock_for(snapshot: AtsSnapshot) -> RequisitionClock:
 def test_backfill_loads_the_ats_db(
     fresh_db: str, tmp_path: Path, base_config_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from typer.testing import CliRunner
-
     from hirestream.cli import app
     from hirestream.generator.manifest import read_manifest
+    from tests.cli import cli_runner, plain
 
     monkeypatch.setenv("HIRESTREAM_ATS_DSN", fresh_db)
     args = ["generate", "backfill", "--config", str(base_config_path), "--preset", "tiny",
             "--lake-root", str(tmp_path), "--run-id", "db"]  # fmt: skip
-    result = CliRunner().invoke(app, args)
+    result = cli_runner().invoke(app, args)
     assert result.exit_code == 0, result.output
     assert "ats-db: 5 tables loaded into" in result.output
     manifest = read_manifest(tmp_path / "_runs" / "db" / "manifest.json")
     assert manifest.ats_tables["applications"].rows == _count(fresh_db, "applications") > 0
-    again = CliRunner().invoke(app, [*args[:-1], "db2"])  # without --overwrite
-    assert again.exit_code == 2 and "already holds generated data" in " ".join(again.output.split())
+    again = cli_runner().invoke(app, [*args[:-1], "db2"])  # without --overwrite
+    assert again.exit_code == 2
+    assert "already holds generated data; pass --overwrite" in plain(again.output)

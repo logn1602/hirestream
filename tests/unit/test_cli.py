@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 import yaml
 from pyspark.sql import SparkSession
-from typer.testing import CliRunner
 
 from hirestream import cli
 from hirestream.cli import app
@@ -15,6 +14,7 @@ from hirestream.generator.calibration import Check
 from hirestream.generator.manifest import read_manifest
 from hirestream.generator.run import SeedChecks, make_run_id
 from hirestream.transforms.common.lake import Lake, LakePaths
+from tests.cli import cli_runner, plain
 from tests.pii import TEST_SALT
 from tests.unit.transforms.ats_bronze import candidate, land
 from tests.unit.transforms.bronze import event_at, put_object, view_at
@@ -35,13 +35,7 @@ def quiet_config(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return path
 
 
-runner = CliRunner()
-ANSI = re.compile(r"\x1b\[[0-9;]*m")
-
-
-def _plain(text: str) -> str:
-    """Strip colour codes (rich colours output under CI) and rich's line wrapping."""
-    return " ".join(ANSI.sub("", text).split())
+runner = cli_runner()
 
 
 def _backfill(
@@ -111,7 +105,7 @@ def test_seed_and_incidents_are_recorded(tmp_path: Path, quiet_config: Path) -> 
 def test_bad_arguments_exit_2(tmp_path: Path, args: list[str], message: str) -> None:
     code, out = _backfill(tmp_path, *args)
     assert code == 2
-    assert message in _plain(out)
+    assert message in plain(out)
     assert not (tmp_path / "_runs").exists()
 
 
@@ -127,7 +121,7 @@ def test_unbuildable_world_exits_2_and_touches_nothing(tmp_path: Path) -> None:
          "--preset", "tiny", "--overwrite", "--skip-ats-db"],
     )  # fmt: skip
     assert result.exit_code == 2
-    assert "can't have a manager" in _plain(result.output)
+    assert "can't have a manager" in plain(result.output)
     assert not (tmp_path / "_runs").exists()
     assert stale.exists()  # the config is checked before --overwrite deletes anything
 
@@ -164,14 +158,14 @@ def _stale_file(lake: Path, prefix: str = "hris/snapshot_date=1999-01-01") -> Pa
 def test_stream_folders_are_generated_data_too(tmp_path: Path, prefix: str) -> None:
     stale = _stale_file(tmp_path, prefix)
     code, out = _backfill(tmp_path, "--preset", "tiny")
-    assert code == 2 and "pass --overwrite" in _plain(out) and stale.exists()
+    assert code == 2 and "pass --overwrite" in plain(out) and stale.exists()
 
 
 def test_refuses_to_mix_runs_without_overwrite(tmp_path: Path) -> None:
     stale = _stale_file(tmp_path)
     code, out = _backfill(tmp_path, "--preset", "tiny")
     assert code == 2
-    assert "already holds generated data; pass --overwrite" in _plain(out)
+    assert "already holds generated data; pass --overwrite" in plain(out)
     assert stale.exists() and not (tmp_path / "_runs").exists()
 
 
@@ -219,7 +213,7 @@ def test_backfill_needs_an_ats_db_or_skip(tmp_path: Path, monkeypatch: pytest.Mo
     _no_ats_env(monkeypatch)
     code, out = _backfill(tmp_path, "--preset", "tiny", ats_db=True)
     assert code == 2
-    assert "no ats-db configured" in _plain(out) and not (tmp_path / "_runs").exists()
+    assert "no ats-db configured" in plain(out) and not (tmp_path / "_runs").exists()
 
 
 def test_unreachable_ats_db_fails_before_simulating(
@@ -231,7 +225,7 @@ def test_unreachable_ats_db_fails_before_simulating(
     )
     code, out = _backfill(tmp_path, "--preset", "tiny", ats_db=True)
     assert code == 2
-    text = _plain(out)
+    text = plain(out)
     assert "cannot reach the ats-db at 127.0.0.1:1/ats" in text
     assert "hunter2" not in text  # never print credentials
     assert not (tmp_path / "_runs").exists() and not (tmp_path / "bronze").exists()
@@ -274,7 +268,7 @@ def test_calibrate_defaults_to_five_seeds_from_meta_seed(monkeypatch: pytest.Mon
 def test_calibrate_rejects_an_unknown_preset() -> None:
     result = runner.invoke(app, ["generate", "calibrate", "--config", str(CONFIG), "--preset", "x"])
     assert result.exit_code == 2
-    assert "choose from ['dev', 'full', 'tiny']" in _plain(result.output)
+    assert "choose from ['dev', 'full', 'tiny']" in plain(result.output)
 
 
 @pytest.fixture
@@ -302,11 +296,11 @@ SILVER = ["run", "silver", "--source", "scheduling", "--as-of", "2025-03-02T00:0
 def test_run_silver_builds_scheduling_and_skips_a_finished_run(silver_lake: Lake) -> None:
     result = runner.invoke(app, [*SILVER, "--mode", "bulk", "--run-id", "cli-1"])
     assert result.exit_code == 0, result.output
-    out = _plain(result.output)
+    out = plain(result.output)
     assert "run_id=cli-1 source=scheduling mode=bulk as_of=2025-03-02T00:00:00Z" in out
     assert "lines: 2 · written: 1 · duplicates: 0 · quarantined: 1 (MALFORMED_JSON 1)" in out
     assert "touched: 1 event_date partition (2025-03-01 .. 2025-03-01)" in out
-    again = _plain(runner.invoke(app, [*SILVER, "--mode", "bulk", "--run-id", "cli-1"]).output)
+    again = plain(runner.invoke(app, [*SILVER, "--mode", "bulk", "--run-id", "cli-1"]).output)
     assert "(already finished: nothing to do)" in again
     assert silver_lake.exists("state/touched_partitions/cli-1/scheduling.json")
 
@@ -314,16 +308,16 @@ def test_run_silver_builds_scheduling_and_skips_a_finished_run(silver_lake: Lake
 def test_run_silver_names_its_own_runs(silver_lake: Lake) -> None:
     result = runner.invoke(app, [*SILVER, "--mode", "incremental"])
     assert result.exit_code == 0, result.output
-    run_id = _plain(result.output).split()[0].removeprefix("run_id=")
+    run_id = plain(result.output).split()[0].removeprefix("run_id=")
     assert re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-silver-scheduling-[0-9a-f]{4}", run_id)
-    assert "objects: 1 · lines: 2 · written: 1" in _plain(result.output)  # inside the 48 h
+    assert "objects: 1 · lines: 2 · written: 1" in plain(result.output)  # inside the 48 h
 
 
 def test_run_silver_builds_the_job_board(silver_lake: Lake) -> None:
     args = ["run", "silver", "--source", "jobboard", "--as-of", "2025-03-02T00:00:00Z"]
     result = runner.invoke(app, [*args, "--mode", "bulk", "--run-id", "cli-2"])
     assert result.exit_code == 0, result.output
-    out = _plain(result.output)
+    out = plain(result.output)
     assert "run_id=cli-2 source=jobboard mode=bulk as_of=2025-03-02T00:00:00Z" in out
     assert "lines: 3 · written: 3 · duplicates: 0 · quarantined: 0" in out
     assert silver_lake.exists("silver/jobboard_events")
@@ -346,15 +340,15 @@ def test_run_silver_builds_the_ats_tables(
     )
     result = runner.invoke(app, [*ATS, "--run-id", "ats-1"])
     assert result.exit_code == 0, result.output
-    out = _plain(result.output)
+    out = plain(result.output)
     assert "run_id=ats-1 source=ats mode=incremental as_of=2025-03-03T00:00:00Z" in out
     assert "baseline 20250302T000000Z: 1 extract (1 new, a new baseline); rebuilt" in out
     assert "ats_candidates: 1 row (1 read, 0 superseded)" in out
     assert "ats_offers: 0 rows (0 read, 0 superseded)" in out
     assert "touched: 1 date (2025-03-01 .. 2025-03-01)" in out
-    quiet = _plain(runner.invoke(app, [*ATS, "--run-id", "ats-2"]).output)
+    quiet = plain(runner.invoke(app, [*ATS, "--run-id", "ats-2"]).output)
     assert "(0 new); nothing new: tables unchanged" in quiet and "touched: 0 dates" in quiet
-    again = _plain(runner.invoke(app, [*ATS, "--run-id", "ats-1"]).output)
+    again = plain(runner.invoke(app, [*ATS, "--run-id", "ats-1"]).output)
     assert "(already finished: nothing to do)" in again
     assert silver_lake.exists("state/touched_partitions/ats-1/ats.json")
 
@@ -371,7 +365,7 @@ def test_run_silver_ats_needs_a_real_salt(
     else:
         monkeypatch.setenv("HIRESTREAM_PII_SALT", salt)
     result = runner.invoke(app, ATS)
-    assert result.exit_code == 2 and message in _plain(result.output)
+    assert result.exit_code == 2 and message in plain(result.output)
     assert not silver_lake.exists("state/pii")  # refused before anything ran
 
 
@@ -381,12 +375,12 @@ def test_run_silver_ats_without_an_extract(
     monkeypatch.setenv("HIRESTREAM_PII_SALT", TEST_SALT)
     result = runner.invoke(app, ATS)
     assert result.exit_code == 1
-    assert "run `hirestream ingest ats` first" in _plain(result.output)
+    assert "run `hirestream ingest ats` first" in plain(result.output)
 
 
 def test_run_silver_for_later_sources_is_not_implemented_yet() -> None:
     result = runner.invoke(app, ["run", "silver", "--source", "hris"])
-    assert result.exit_code == 1 and "not implemented yet (T2.5)" in _plain(result.output)
+    assert result.exit_code == 1 and "not implemented yet (T2.5)" in plain(result.output)
 
 
 @pytest.mark.parametrize(
@@ -399,4 +393,4 @@ def test_run_silver_for_later_sources_is_not_implemented_yet() -> None:
 )
 def test_run_silver_rejects_bad_arguments(args: list[str], message: str) -> None:
     result = runner.invoke(app, ["run", "silver", *args])
-    assert result.exit_code == 2 and message in _plain(result.output)
+    assert result.exit_code == 2 and message in plain(result.output)

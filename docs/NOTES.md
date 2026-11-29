@@ -611,3 +611,18 @@ Entry template:
 - **Lesson:** time each step in isolation before changing anything. Per-row work on a per-file
   fact was the smell, and the first measurement of a fix on a swapping VM can mislead: compare old
   and new back to back, alternating.
+
+## 2026-11-28: a CLI test failed on a Mac and passed on the VM
+- **Symptom:** `test_refuses_to_mix_runs_without_overwrite` failed on macOS and passed with
+  `COLUMNS=250`. The expected text was in the output, split across two lines.
+- **Root cause:** Typer prints errors in a rich panel as wide as the terminal (`COLUMNS`, else
+  80). The message holds the lake path, and macOS tmp paths (`/private/var/folders/...`) are long
+  enough to wrap it. The wrap puts the panel's `│` borders in the middle of the message, so the
+  helper that collapsed whitespace could not join it back up. The test passed on the VM only
+  because its tmp path was shorter.
+- **Fix:** `tests/cli.py` gives every CLI test a `CliRunner` with `COLUMNS=1000`, so a message
+  never wraps whatever the shell's width, and `plain()` then drops colour codes and collapses
+  whitespace. The ATS sink test that checks the same error uses it too.
+- **Lesson:** CLI tests that assert on rendered output depend on the terminal unless the runner
+  pins it. Collapsing whitespace hides wrapping only when the renderer adds nothing but
+  whitespace.
