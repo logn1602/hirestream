@@ -246,7 +246,8 @@ def test_each_reason_code(results: dict[str, Result], name: str) -> None:
 
 
 def test_every_reason_code_has_a_case() -> None:
-    assert {code for code, _ in REASONS.values()} == set(ReasonCode)
+    # Every code a stream source checks; the HRIS codes (ADR-0023) are for CSV rows.
+    assert {code for code, _ in REASONS.values()} == set(PRECEDENCE)
 
 
 # Each line breaks two rules; the first in PRECEDENCE must win.

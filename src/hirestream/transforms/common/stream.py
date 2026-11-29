@@ -11,7 +11,7 @@ Also here: `earliest_copy`, `flagged`, and the timezones the JVM knows.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Final
 
 from pyspark.sql import Column, DataFrame, SparkSession, Window
@@ -146,14 +146,19 @@ def invalid_values(rules: SourceRules) -> Check:
     return F.size(bad) > 0, F.array_join(bad, ", ")
 
 
-def first_reason(checks: Mapping[ReasonCode, Check]) -> Check:
+def first_reason(
+    checks: Mapping[ReasonCode, Check], precedence: Sequence[ReasonCode] = PRECEDENCE
+) -> Check:
     """(reason_code, reason_detail) from {code: (failed, detail)}: the first failed check in
-    PRECEDENCE order, or nulls when the line passes everything. A null `failed` counts as passed."""
-    if missing := set(PRECEDENCE) - set(checks):
+    `precedence` order, or nulls when the line passes everything. A null `failed` counts as
+    passed. Every code in `precedence` needs a check, and no other code may have one."""
+    if missing := set(precedence) - set(checks):
         raise ValueError(f"a check is needed for every reason code: {sorted(missing)}")
+    if extra := set(checks) - set(precedence):
+        raise ValueError(f"checks for codes outside the precedence: {sorted(extra)}")
     code: Column | None = None
     detail: Column | None = None
-    for reason in PRECEDENCE:
+    for reason in precedence:
         failed, why = checks[reason]
         failed = F.coalesce(failed, F.lit(False))
         code = (
