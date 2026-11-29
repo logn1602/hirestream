@@ -539,6 +539,53 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
     format with MERGE, like Iceberg or Delta, plus partitioning by update date. Until the data
     needs it, the rebuild buys simpler code and a correctness proof for free.
 
+### A corrected HRIS file supersedes; it never conflicts (T2.5, ADR-0023)
+- **Concept:** each `snapshot_date` partition of `silver.hris_snapshots` is rebuilt from exactly
+  one file: that date's latest revision (`employees_YYYYMMDD_rN.csv.gz`, highest N wins, by name,
+  not arrival). The superseded file stays in bronze and the run record lists it. Duplicates are
+  judged within one file: identical copies collapse, differing copies are all quarantined.
+- **Rejected alternative:** merging a correction's rows into the earlier file's, or treating two
+  files for a date as conflicting duplicates. An HRIS export states the whole day; a merge can't
+  say "this person shouldn't be here", and a conflict would quarantine the very correction.
+- **Interview question:** "A vendor resends yesterday's HR file with fixes. What does your
+  pipeline do?"
+  - **Strong answer:** it lands as a new revision beside the original, never over it, because
+    bronze is append-only and the original is evidence. Silver rebuilds just that date from the
+    new revision and reports the date as touched, so the SCD2 build re-processes from there. A
+    file rewritten in place is refused, since that would silently change history. Ordering by a
+    revision in the name rather than by arrival time keeps the result the same after the lake is
+    copied.
+
+### Checking CSV rows explicitly instead of trusting the parser (T2.5, ADR-0023)
+- **Concept:** silver splits fields with one regular expression and checks structure itself:
+  the field count must equal the header's, and the fields rejoined with commas must be the line.
+  A row that fails is quarantined as MALFORMED_ROW before any other check.
+- **Rejected alternative:** Spark's permissive CSV parsing. It fills a short row with nulls and
+  drops a long row's extra fields without a word, so a broken row looks like a row with empty
+  fields.
+- **Interview question:** "Why not use Spark's CSV reader with a header?"
+  - **Strong answer:** it takes one header for all files, and one day's header renames a column;
+    and in permissive mode it can't tell "missing" from "empty". Reading text keeps a line number
+    per row for lineage and makes each check a column I can test. Quarantined rows keep no raw
+    line, because an HR row holds names and an email; the file and line number point back into
+    bronze.
+
+### Making a Spark job fit 1 GB at 14 M rows by fixing the plan (T2.5, ADR-0023)
+- **Concept:** every out-of-memory error had a plan-level cause, found from its stack trace. The
+  optimizer had pruned `from_csv` to one parse per column. It had pushed filters below
+  projections, so an expensive split ran 41 times per row. Sorts sat in tasks holding 1.8 M rows
+  each. The fixes were a regex split, filters above a window (a filter can't be pushed past
+  one), line numbers from row ids instead of a shuffle, and one task per date. Full went from
+  out of memory, to 483 s, to 163 s, on the default 1 GB heap.
+- **Rejected alternative:** raising the driver heap. It hides the problem until the next size
+  up, and the same plan runs on EMR with bounded executors.
+- **Interview question:** "Your Spark job runs out of memory. What do you do?"
+  - **Strong answer:** read the stack before touching a setting: it names the operator. Then
+    look at the physical plan for what really runs. I counted one expression 41 times in a plan
+    whose code wrote it once, because the optimizer substituted it into each pushed-down filter.
+    Usual causes: caching wide rows, too few partitions for a sort, and expressions duplicated
+    by optimization. Memory settings come last, once the plan is right.
+
 ## Phase 3 — Orchestration and incremental processing
 
 ## Phase 4 — AWS

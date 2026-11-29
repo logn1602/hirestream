@@ -1,6 +1,6 @@
 # PROGRESS — HireStream
 
-**Current phase:** 2 · **Next task:** T2.5 · **Last updated:** 2026-11-04 (T2.4b)
+**Current phase:** 2 · **Next task:** T2.6 · **Last updated:** 2026-11-28 (T2.5)
 
 How this works: Claude Code takes the first unchecked task (or the one Shubh names), follows `CLAUDE.md`, and ticks the box inside that task's own PR. Branches are `<type>/<task-id>-<slug>`. `§N` refers to `docs/SPEC.md`.
 
@@ -44,7 +44,7 @@ Exit: determinism test green; calibration in range at dev and full; `full` ≥ 1
 - [x] **T2.4** ATS incremental extract (watermarks, overlap, change_id) + ATS silver tables. Split (ADR-0021):
   - [x] **T2.4a** the extract: one snapshot for all five tables, COPY → Parquet, watermarks from the data with the 1 h overlap, `change_id` strict, a write-once record per extract as the commit point, reloaded sources need `--full`, `hirestream ingest ats`
   - [x] **T2.4b** ATS silver: the five tables merged by primary key from the current baseline, PII dropped and hashed, `run silver --source ats` (ADR-0022: rebuilt from the baseline each run, HMAC email hashes, one salt per lake)
-- [ ] **T2.5** `silver.hris_snapshots` (alias map, dedupe, typing).
+- [x] **T2.5** `silver.hris_snapshots` (alias map, dedupe, typing). ADR-0023: each snapshot date rebuilt from its latest revision (`_rN` supersedes, never conflicts), explicit MALFORMED_ROW check, three HRIS reason codes, no raw lines in quarantine, `run silver --source hris`; full 14.3 M rows = ground truth in 163 s on a 1 GB heap.
 - [ ] **T2.6** `dim_date`, `dim_source_channel`, `dim_requisition`, `dim_candidate`.
 - [ ] **T2.7** `dim_employee` SCD2 (full + incremental, equality test) + `fct_employee_movement`.
 - [ ] **T2.8** `fct_application_pipeline` (accumulating snapshot, touched-application recompute, MERGE semantics).
