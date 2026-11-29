@@ -67,8 +67,8 @@ Checked on 2026-11-28 against PySpark 4.1.1:
   - **The field split runs once per row.** It is a regular expression, not `from_csv` (§3).
     Every filter sits above the dedup window, which a filter can't be pushed through.
     Otherwise Spark pushes the row checks below the projections and substitutes the split into
-    every column a check reads. The plan went from 41 splits per row to 4, one per header
-    group per use.
+    every column a check reads. `regexp_extract_all` appeared 41 times in the physical plan
+    for the rows; now it appears 4 times (tiny's two header groups).
   - **Sorts stay small.** The dedup window has its own exchange, and the write uses one task
     per snapshot date, so each task sorts about one day's employees. Eight tasks of 1.8 M rows
     each spilled into so many files that the buffers for merging them exhausted the heap.
@@ -102,8 +102,9 @@ Checked on 2026-11-28 against PySpark 4.1.1:
 - **Reading:** as text (`Lake.read_lines`), so each row keeps `_source_file` and `_source_line`.
   Line 1 of each file is its header. Header names go through the alias map
   (`mgr_id` → `manager_id`). Each distinct header's rows are an `isin` on their files' keys, and
-  their fields are read in that header's order. The file's date comes from its key. There is no
-  join, so there's no join condition for the optimizer to push the row checks into.
+  their fields are read in that header's order. The file's date comes from its key. HRIS adds no
+  join of its own, so the optimizer has no join condition to push the row checks into, and the
+  checks' filters sit above the dedup window, beyond `read_lines`' per-split join.
 - **Fields:** one `regexp_extract_all` takes every field: a quoted one (doubled quotes inside)
   or a bare one, each after the start or a comma. Quoted fields lose their outer quotes and
   have doubled quotes halved. Fields are read with `get`, so a short row's missing fields are

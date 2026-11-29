@@ -380,7 +380,7 @@ def build(
     marked = _duplicates(classified, partitions=len(headers))
     # Every filter sits above the window. Spark pushes a filter below a projection by
     # substituting its expressions, and the field split then ran once per column that a check
-    # used (41 times per row in the plan) instead of once; a filter can't pass a window.
+    # used (41 times in the plan, now 4) instead of once; a filter can't pass a window.
     passed = F.col(_CODE).isNull()
     rows = marked.where(passed & (F.col("_versions") == 1) & (F.col("_first") == 1))
     conflict = F.concat(
