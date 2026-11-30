@@ -1,6 +1,6 @@
 # PROGRESS — HireStream
 
-**Current phase:** 2 · **Next task:** T2.6 · **Last updated:** 2026-11-28 (T2.5)
+**Current phase:** 2 · **Next task:** T2.6 · **Last updated:** 2026-11-30 (T2.15 note)
 
 How this works: Claude Code takes the first unchecked task (or the one Shubh names), follows `CLAUDE.md`, and ticks the box inside that task's own PR. Branches are `<type>/<task-id>-<slug>`. `§N` refers to `docs/SPEC.md`.
 
@@ -55,6 +55,7 @@ Exit: determinism test green; calibration in range at dev and full; `full` ≥ 1
 - [ ] **T2.13** Metrics SQL M01–M11 + `metrics` views + ground-truth checks (§13.2).
 - [ ] **T2.14** Metabase bootstrap: WBR and Pipeline Health dashboards; screenshots in `docs/img/`.
 - [ ] **T2.15** `make e2e` (tiny) in CI + `make pipeline PRESET=dev`; enforce the 85% coverage gate; add `e2e-tiny` to required checks (ask first); README quickstart.
+  - Also a `make smoke PRESET=dev` target that runs every silver job on Spark's default 1 GB heap. In T2.5 the tests passed while the real HRIS runs at dev and full ran out of memory (ADR-0023); tests on small inputs can't catch that.
 
 Exit: dev end-to-end clean; CI e2e green; ground truth reconciles. Ask Shubh before tagging **v0.1.0**.
 
@@ -126,3 +127,4 @@ Exit: ≥ 4 measured experiments; COE-001 closed with merged action items.
 | 2026-11-04 | T2.4b | [#26](https://github.com/logn1602/hirestream/pull/26) | ATS silver (ADR-0022): all five tables rebuilt from the current baseline (incremental runs only when a new extract arrived), latest `updated_at` wins with ties to the later extract, stage changes keep the first copy by `change_date`, bronze rows checked against the records, no quarantine (integrity is DQ's); `email_hash` = HMAC-SHA256 from `sha2`/`unhex` (RFC 4231) over an all-whitespace trim, the salt ≥ 32 chars and never `change-me`, pinned per lake by fingerprint; `run silver --source ats`; full 2,390,992 rows = generator counts, 80 MB, 89 s, nothing new 17 s; reads 8–26× faster with `extract_ts` as a partition column, same rows; tiny = its Postgres source row for row. T2.4 done |
 | 2026-11-28 | (test fix) | [#27](https://github.com/logn1602/hirestream/pull/27) | CLI tests pinned to a 1000-column terminal through a shared `tests/cli.py` runner: typer's rich error panel wrapped long macOS tmp paths and left `│` borders mid-message, so `test_refuses_to_mix_runs_without_overwrite` failed on a Mac; the ATS sink test checking the same error uses it too |
 | 2026-11-28 | T2.5 | [#28](https://github.com/logn1602/hirestream/pull/28) | HRIS silver (ADR-0023): each snapshot date rebuilt from its latest revision (`employees_YYYYMMDD_rN` supersedes; a file changed in place stops the run), MALFORMED_ROW checked explicitly (fields from one regex, rejoined must equal the line), SNAPSHOT_DATE_MISMATCH and CONFLICTING_DUPLICATE, identical copies collapsed, quarantine without raw lines, names dropped and emails hashed; `run silver --source hris`; tiny/dev/full = ground truth (full 14,275,450 rows in 163 s); fitting a 1 GB heap at full took no cache, filters above the dedup window, one task per date, and `read_lines` numbering lines without a shuffle; CLAUDE.md environment moved to macOS |
+| 2026-11-30 | T2.15 (note) | [#29](https://github.com/logn1602/hirestream/pull/29) | T2.15 gains a `make smoke PRESET=dev` note: every silver job on Spark's default 1 GB heap, because the T2.5 tests passed while the real HRIS runs at dev and full ran out of memory |
