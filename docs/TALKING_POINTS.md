@@ -673,20 +673,22 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
     - Know that Spark's xxhash64 of a null is its seed, 42, so null natural keys must be caught
       too.
 
-### Durations as of the data, not as of today (T2.6, ADR-0025)
-- **Concept:** an open requisition's `days_open` counts to the as-of time of the extract the
-  table was built from, not to now.
-  - The same silver gives the same table on any day, and the age agrees with the status that
-    extract reported.
-  - The cost shows in a lake replayed from a past simulation. The extract runs today, so open
-    requisitions look 335 days older there.
-- **Rejected alternative:** `current_timestamp()`. The table would change every day with no new
-  data, so reruns couldn't be compared, and a backfill's answer would depend on when it ran.
+### Durations as of the data's clock, not the pipeline's (T2.6, ADR-0025)
+- **Concept:** an open requisition's `days_open` counts to the newest change in the data, the
+  extract's watermark. It does not count to now, or to when the extract ran.
+  - Watermarks come from the data. So extracting the same data again gives the same table, and
+    so does rebuilding from the same silver on another day.
+  - The first version counted to the extract's run time, and failed both ways: a re-extract
+    changed the table, and in a lake replayed from a past simulation open requisitions read 335
+    days older.
+- **Rejected alternative:** `current_timestamp()`, or the extract's run time. Both are the
+  pipeline's clock, not the data's. The table would change with no new data, so reruns couldn't
+  be compared, and a backfill's answer would depend on when it ran.
 - **Interview question:** "A dashboard shows how long open requisitions have been open. Where do
   you compute that?"
   - **Strong answer:**
-    - Store the age as of the data's snapshot in the table, where it is deterministic and
-      testable.
+    - Store the age as of the data's own clock, the newest change you have. There it is
+      deterministic and testable: re-extracting or rebuilding the same data must change nothing.
     - Compute the age as of today in the view or the BI layer, if the business wants a clock
       that moves (`current_date - opened_date`).
     - Keep "as of" explicit in the column's definition. The two differ whenever the data is

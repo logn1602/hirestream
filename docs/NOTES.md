@@ -836,11 +836,16 @@ Entry template:
 - **Open requisitions looked 335 days old.**
   - **Symptom:** in the sized check at dev, open requisitions' `days_open` ran from 335 to 851
     days, against 14 to 180 (median 57) for closed ones.
-  - **Cause:** not a bug. `days_open` is days open as of the extract (the decision for T2.6), and
-    the extract's time is the ats-db's clock: today, 335 days after dev's `sim_end`. In a live
-    system the two agree within the hour.
-  - **Fix:** none in code. ADR-0025 and DATA_MODEL say so, so nobody reads a replay's open ages
-    as real ones.
+  - **Cause:** `days_open` counted to the time the latest extract ran, which is the ats-db's
+    clock: today, 335 days after dev's `sim_end`. That clock also moves when the same data is
+    extracted again, so the same data gave a different table.
+  - **Fix:** count to the extract's watermark instead, the data's newest change. Watermarks come
+    from the data, so a re-extract leaves them alone.
+    - A test extracts the same rows a week later and compares the dimensions. With the old
+      as-of time, the open requisition's row differs.
+    - At dev, three extracts gave the same `dim_requisition` (fingerprint `8ae9eb54f0327bfe`):
+      full, full again, and incremental with its 1 h overlap.
+    - Open requisitions now read 0.49 to 516.5 days (median 55.07).
 - **Every read of a version logs "All paths were ignored".** Spark's `DataSource` warns when
   every path it is given has a hidden name (`_v_…` starts with `_`), then reads them anyway. It
   has been in the logs since ADR-0024; gold's CLI output is where it showed. The RUNBOOK says it
@@ -850,6 +855,9 @@ Entry template:
   - **Cause:** the tables were read back from the record.
   - **Fix:** silver marks only what the call itself published, and gold now does too. It also
     lists the tables in `TABLES` order, not the record's sorted keys.
-- **Lesson:** test a guard with the failure it exists for, and check the message, not only that
-  it raised. The first version raised for the collision, but only as a side effect of how the
-  table was built.
+- **Lessons:**
+  - Test a guard with the failure it exists for, and check the message, not only that it raised.
+    The first version raised for the collision, but only as a side effect of how the table was
+    built.
+  - Take a derived value's as-of time from the data, not from when the data was read. Then a
+    re-extract changes nothing, and a test can say so.

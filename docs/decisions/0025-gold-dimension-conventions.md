@@ -31,8 +31,14 @@
     unknown member.
 - **ATS silver** is rebuilt whole from the extract baseline on every new extract (ADR-0022).
   Each version's run records name the extracts it read.
-- **An extract's time** is the ats-db's `transaction_timestamp()` when its snapshot starts
-  (ADR-0021): when the source was observed, not the newest change in the data.
+- **An extract's record holds two clocks** (ADR-0021):
+  - its time, `extract_ts`, is the ats-db's `transaction_timestamp()` when its snapshot starts:
+    when the source was observed;
+  - each table's watermark is the largest cursor value it has seen: `updated_at` for the mutable
+    tables, `change_id` for stage changes.
+
+  Watermarks come from the data, never the clock, and never move back within a baseline.
+  Extracting the same data again gives the same watermarks and a new `extract_ts`.
 
 ## Decision
 1. **Keys, defined once** in `transforms/common/keys.py`, which the facts (T2.8 on) will import:
@@ -66,8 +72,8 @@
 5. **The run record.** `state/gold_runs/<run_id>.json` is write-once, written after every table
    is published. It holds:
    - per table, its version, its rows, and whether this run published it;
-   - the inputs: the simulation window, and the ATS silver version with its extract's as-of
-     time;
+   - the inputs: the simulation window, and the ATS silver version with its latest extract and
+     that extract's newest change (`data_as_of`);
    - `mode`, `as_of` and `reprocess_days`.
 
    A run whose record exists is finished: rerunning it does nothing. A rerun after a crash keeps
@@ -80,10 +86,14 @@
    SCD1 keeps no history, so a full rebuild equals any incremental update. All four take 5.5 s at
    dev, with Spark's start. `--mode` and `--reprocess-days` are recorded for the facts and change
    nothing here.
-7. **`days_open`** is `round((coalesce(closed_at, extract_as_of) - opened_at) / 86400, 2)`.
-   `extract_as_of` is the newest extract the live ATS silver version read, across all its run
-   records. It is days open as of the extract, not as of today. Rebuilding from the same silver
-   gives the same value on any day, and it matches the status that extract reported.
+7. **`days_open`** is `round((coalesce(closed_at, data_as_of) - opened_at) / 86400, 2)`.
+   - `data_as_of` is the newest change in the data: the largest time watermark, across the
+     tables, of the latest extract the live ATS silver version read.
+   - It is days open as of the data's newest change: not as of the extract's run, and not as of
+     today.
+   - Extracting the same data again gives the same watermark, so the same table. So does
+     rebuilding from the same silver on another day. A test extracts the same rows a week later
+     and gets identical dimensions.
 8. **`dim_date`'s range** runs from 30 days before the generator manifest's `sim_start` to 365
    days after its `sim_end`. A lake must hold exactly one generator run in `_runs/`. ISO year,
    week and weekday come from Python's `date.isocalendar`.
@@ -116,10 +126,13 @@
   `current_date - opened_date`, one expression in a view.
 - **`days_open` to the run's `--as-of`:** deterministic, but it ties the dimension to a run
   argument instead of to the data, and `--as-of` can be ahead of what silver holds.
-- **`days_open` to the data's newest change** (the extract's `updated_at` watermark): in a lake
-  replayed from a past simulation, that is the simulated "now", where the extract time is
-  today's. But a requisition with no change for a week is still open as of the extract, and the
-  watermark would stop its clock at its last change.
+- **`days_open` to the extract's time** (this ADR's first version): extracting the same data
+  again moves it, so the same data gives a different table. In a lake replayed from a past
+  simulation it also adds the time between the simulation's end and the extract. At dev on
+  2026-12-01, open requisitions read 335 to 851 days, against 14 to 180 for closed ones.
+- **`days_open` to the requisitions table's own watermark:** a quiet requisitions table would stop
+  every open requisition's clock while applications keep arriving. The newest change in any
+  table is the better reading of the source's clock.
 
 ## Consequences
 - **Facts compute keys directly:**
@@ -128,15 +141,12 @@
     fact build must map it to -1 (T2.8).
 - **A run's tables are not published together.** A run that fails on its third table leaves the
   first two new versions live; the rerun finishes the rest.
-- **In a replayed lake, open requisitions look old.**
-  - The extract runs on today's clock, long after the simulated window ends: 335 days after
-    dev's `sim_end` on 2026-12-01.
-  - Open requisitions' `days_open` there runs from 335.01 to 851.03 days (median 389.6), where
-    closed ones run from 13.93 to 180.31 (median 57.08).
-  - No metric in SPEC §13 reads `days_open` of open requisitions.
-  - Live extracts (hourly) observe the source within the hour, so the effect is the replay's
-    alone. If a metric needs open-requisition age in a replayed lake, measure it to the
-    watermark in that metric.
+- **An open requisition's age moves only when the source changes.**
+  - In a live ATS the newest change is minutes old at each extract.
+  - In a replayed lake it is the simulation's last change: 2026-01-01T06:37:41Z at dev, where
+    open requisitions read 0.49 to 516.5 days (median 55.07).
+  - A source that stops changing is a problem for a `freshness` check (SPEC §12), not something
+    `days_open` should hide by counting to the clock.
 - **The guard runs on every build,** so a collision at full is a failed run with a message,
   never a wrong join.
 - **Reading a version logs a Spark warning.** Reading any `_v_` folder directly logs `WARN

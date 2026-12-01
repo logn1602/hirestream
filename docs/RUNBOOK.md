@@ -355,12 +355,15 @@ Needs HRIS bronze (`make generate`) and the PII salt (below).
 - **What a run prints:**
   - per table, its rows and version, with `(published)` when this run published it;
   - the simulation window `dim_date` used;
-  - the ATS silver version the SCD1 dimensions read, with its extract's as-of time.
+  - the ATS silver version the SCD1 dimensions read, its latest extract, and the newest change
+    that extract saw (`data as of`), which an open requisition's `days_open` counts to.
 - **Read a gold table** from its live version, as for silver: `cat
   state/current/gold/dim_candidate.json` gives the version, and `gold/dim_candidate/_v_<version>/`
   is the table.
 - **When to rerun:** after a new ATS silver version (`run silver --source ats` reported
-  "rebuilt"), and after `make generate` (a new window for `dim_date`).
+  "rebuilt"), and after `make generate` (a new window for `dim_date`). Extracting unchanged data
+  again (`ingest ats --full` on the same ats-db) gives the same gold: `days_open` counts to the
+  data's newest change, not to when the extract ran.
 - **"no ATS silver yet":** run `ingest ats`, then `run silver --source ats`.
 - **"needs the simulation window from exactly one generator run":** `_runs/` holds no run
   manifest, or several. `make generate` leaves exactly one.

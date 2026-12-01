@@ -93,15 +93,16 @@ A test keeps the channels equal to the generator's.
 | `hiring_manager_employee_id`, `recruiter_employee_id` | STRING | HRIS employee ids; the recruiter is null when none is assigned |
 | `days_open` | DOUBLE | days, 2 decimals: see below |
 
-**`days_open` is days open as of the extract, not as of today.**
+**`days_open` is days open as of the data's newest change, not as of the extract or today.**
 - For a closed requisition, it runs from `opened_at` to `closed_at`.
-- For an open one, it runs to the as-of time of the latest extract the live ATS silver version
-  read. So the same silver always gives the same value.
-- In a lake replayed from a past simulation, the extract happens today, long after the simulated
-  window ends.
-  - At dev on 2026-12-01, that gap was 335 days, so open requisitions' `days_open` ran from 335
-    to 851.
-  - Closed requisitions' `days_open` ran from 14 to 180 (median 57).
+- For an open one, it runs to the newest change in the data: the largest `updated_at` watermark
+  the latest extract recorded, across its tables (ADR-0025).
+- Watermarks come from the data, never the clock. So extracting the same data again, or
+  rebuilding from the same silver on another day, gives the same value.
+- In a live ATS the newest change is minutes old. In a lake replayed from a past simulation it is
+  the simulation's last change: 2026-01-01T06:37:41Z at dev.
+  - There, open requisitions read 0.49 to 516.5 days (median 55.07).
+  - Closed ones read 14 to 180 (median 57).
 - For an age as of today, use `current_date - opened_date`.
 
 ### `dim_candidate` (SCD1): one row per candidate, current state
