@@ -38,7 +38,8 @@ measurement against.
 ### 2. Files
 Both go in `<lake>/_runs/<run_id>/`, beside `manifest.json`.
 - **`ground_truth.json`:**
-  - **Format:** `version: 1`, sorted keys, floats rounded to 6 digits, ASCII, a trailing newline.
+  - **Format:** `version: 2` (2 adds `expected_duplicates`, 2026-11-30), sorted keys, floats
+    rounded to 6 digits, ASCII, a trailing newline.
   - **Written:** atomically, before the manifest.
   - **Hashed:** its sha256 is the manifest's `ground_truth_sha256`, which is part of
     `deterministic_view()`. Two runs of a seed must write the same bytes.
@@ -122,6 +123,15 @@ Measured the way SPEC §13's metrics will compute them. Every band is inclusive.
   - **`unusable`:** no copy silver can keep, because every copy is malformed or the event lost its
     `timezone`
   - **`expected_silver_events`:** events − unusable
+  - **`expected_duplicates` (version 2):** the copies silver drops as duplicates, an event's usable
+    copies beyond the first.
+    - It is not `duplicates`, which counts delivered copies. A duplicated copy that chaos also
+      malformed, or a copy of a start without its `timezone`, is quarantined, not dropped.
+    - Version 1 had only `duplicates`, so the obvious check, lines = expected events +
+      duplicates + quarantined, counted those lines twice. At seed 1602 that was 1 line in
+      scheduling at dev, 60 in the job board at dev, 30 and 687 at full.
+    - Every line is now accounted for once: `lines` = `expected_silver_events` +
+      `expected_duplicates` + the source's `expected_quarantine`.
   - **Lateness:** lag bands, the late burst
   - **Incident counts:** renamed lines (silent schema break), unresolvable-timezone lines
   - **Scheduling's `timezone_bug`:** naive starts and missing timezones, by event type

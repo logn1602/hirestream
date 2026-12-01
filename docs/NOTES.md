@@ -739,3 +739,30 @@ Entry template:
 - **Lesson:** a cache is also a plan boundary. Removing one makes every action plan the whole
   lineage, and the optimizer has its own memory limits: test the uncached plan on the smallest
   input too, not only the largest.
+
+## 2026-11-30: the ground truth counted some stream lines twice (T1.10 fix)
+- **Symptom:** in #30's runs, silver's lines equalled written + duplicates + quarantined exactly,
+  but the ground truth's numbers (`expected_silver_events` + `duplicates` + `expected_quarantine`)
+  came to more lines than bronze holds: 1 more for scheduling at dev, 60 for the job board at
+  dev, 30 and 687 at full.
+- **The line, at dev:** event `1aeebea8-3aa3-450d-b50d-83c815c5f703` arrived twice. Silver keeps
+  line 2 of `bronze/scheduling/yyyy=2025/mm=09/dd=20/hh=10/part-00000-80dbdbb9-….jsonl.gz`. Four
+  hours later, line 4 of `…/hh=14/part-00000-4463fcd1-….jsonl.gz` is the same event truncated by
+  chaos, and silver quarantines it as `MALFORMED_JSON`. The truth counted that copy in
+  `duplicates` and again in `malformed`.
+- **Root cause:** `duplicates` counts delivered copies (ADR-0015 §8), and chaos malforms each
+  copy on its own (ADR-0012). The truth had no count of what silver drops as a duplicate, so the
+  natural identity used `duplicates`, and every duplicated copy that silver quarantines was in it
+  twice. Of the job board's 60 at dev, 54 are a malformed copy of an event silver keeps; the
+  other 6 can't be joined on `event_id`, because the malformation removed or cut it.
+- **Fix:** chaos counts `silver_duplicates`, an event's usable copies beyond the first (none for a
+  start without its timezone), and the truth gains `expected_duplicates` (version 2). At seed
+  1602 it equals silver's duplicates in all four runs (833, 26,649, 11,513, 332,045). Bronze is
+  byte-identical: only the counting changed.
+- **Why no test caught it:** the tiny reconciliations compared events and quarantine, not
+  duplicates, and tiny's scheduling has no such line. A chaos test now duplicates every event and
+  breaks a third of the copies; it fails against the old count, and so do the truth's new
+  identity check and the job board's tiny reconciliation.
+- **Lesson:** reconcile totals with an identity in which every line appears exactly once.
+  Checking each field against its own definition passed since T1.10, because each field was
+  right; only their sum was wrong.

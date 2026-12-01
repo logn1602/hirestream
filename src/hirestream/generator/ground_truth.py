@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from hirestream.generator.simulation import SimulationResult
 
 GROUND_TRUTH = "ground_truth.json"
-VERSION = 1
+VERSION = 2  # 2: each stream source's expected_duplicates (ADR-0015 §8)
 # SPEC §9.1's quarantine reasons and HRIS silver's three (ADR-0023); stream chaos injects four
 # of them (ADR-0014 §5 maps kinds to reasons), and HRIS chaos none.
 REASONS = (
@@ -250,6 +250,8 @@ def _streams(result: SimulationResult) -> dict[str, Any]:
             "lost": chaos.lost[source],
             "unusable": chaos.unusable[source],
             "expected_silver_events": events - chaos.unusable[source],
+            # Not `duplicates`: that counts delivered copies, some of which silver quarantines.
+            "expected_duplicates": chaos.silver_duplicates[source],
             "lag_bands": {
                 str(b): n for (s, b), n in sorted(chaos.lag_bands.items()) if s == source
             },

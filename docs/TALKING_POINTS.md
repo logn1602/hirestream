@@ -604,6 +604,19 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
     grew without bound. Turning it off for that job only drops filters the optimizer would
     have added, so results can't change.
 
+### Reconciling with an identity that counts every line once (T1.10 fix, ADR-0015 §8)
+- **Concept:** each ground-truth field was right by its own definition, yet events + duplicates +
+  quarantined came to more lines than bronze held. A duplicated copy that chaos also malformed
+  was in `duplicates` and in quarantine. The fix adds what silver should drop
+  (`expected_duplicates`) and checks the identity lines = kept + dropped + quarantined.
+- **Rejected alternative:** redefining `duplicates`. It is correct as the count of delivered
+  copies, and the generation report and the storm incident read it that way.
+- **Interview question:** "How do you know your test data's expected values are right?"
+  - **Strong answer:** check them against an identity, not only one by one. Every input line
+    must land in exactly one bucket (kept, dropped as a duplicate, or quarantined), so the
+    buckets must sum to the input. That sum found a double count that field-by-field checks had
+    passed since T1.10, and a test that forces the rare case keeps it from returning.
+
 ## Phase 3 — Orchestration and incremental processing
 
 ## Phase 4 — AWS

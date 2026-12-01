@@ -98,7 +98,8 @@ Every run also writes `ground_truth.json` and `generation_report.md` beside its 
   target (T1.10b, T1.11), or an ADR explains the miss.
 - **Ground truth grades the pipeline.** It holds:
   - ATS counts by UTC month × channel × internal
-  - stream events per source
+  - stream events per source, and the events and duplicates silver should report
+    (`expected_silver_events`, `expected_duplicates`)
   - the lines silver should quarantine, per reason
   - the HRIS faults
 
