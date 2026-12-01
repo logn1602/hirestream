@@ -586,6 +586,24 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
     Usual causes: caching wide rows, too few partitions for a sort, and expressions duplicated
     by optimization. Memory settings come last, once the plan is right.
 
+### A cache is also a plan boundary (T2.3 fix, ADR-0019 amendment)
+- **Concept:** stream silver cached each batch so ten actions could share it, and the cache ran
+  a 1 GB heap out of memory at dev. Without it, every action plans the whole lineage. That cost
+  the bulk path two jobs instead of ten actions, so bulk now writes directly. It also exposed an
+  optimizer blowup in the incremental merge, where constraint propagation across a union ran the
+  planner out of memory on four rows. The other fix is an explicit shuffle sized to the batch's
+  bronze before the dedup window: 54 tasks at dev, 676 at full.
+- **Rejected alternative:** caching on disk instead of in memory. It keeps the heap free but
+  still copies every line, and bulk would still run the merge's ten actions.
+- **Interview question:** "You removed a cache to fix an OOM, and then a test on four rows ran
+  out of memory. Why?"
+  - **Strong answer:** a cache cuts the plan as well as the work. Without it, each action's plan
+    holds the whole lineage, and the optimizer runs on that. The stack was nothing but tree
+    rewrites, which points at the optimizer, not the data. Constraint propagation infers
+    filters from every alias and predicate, and across a union of dozens of aliased checks it
+    grew without bound. Turning it off for that job only drops filters the optimizer would
+    have added, so results can't change.
+
 ## Phase 3 — Orchestration and incremental processing
 
 ## Phase 4 — AWS

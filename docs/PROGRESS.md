@@ -1,6 +1,6 @@
 # PROGRESS — HireStream
 
-**Current phase:** 2 · **Next task:** T2.6 · **Last updated:** 2026-11-30 (T2.15 note)
+**Current phase:** 2 · **Next task:** T2.6 · **Last updated:** 2026-11-30 (T2.3 fix)
 
 How this works: Claude Code takes the first unchecked task (or the one Shubh names), follows `CLAUDE.md`, and ticks the box inside that task's own PR. Branches are `<type>/<task-id>-<slug>`. `§N` refers to `docs/SPEC.md`.
 
@@ -128,3 +128,4 @@ Exit: ≥ 4 measured experiments; COE-001 closed with merged action items.
 | 2026-11-28 | (test fix) | [#27](https://github.com/logn1602/hirestream/pull/27) | CLI tests pinned to a 1000-column terminal through a shared `tests/cli.py` runner: typer's rich error panel wrapped long macOS tmp paths and left `│` borders mid-message, so `test_refuses_to_mix_runs_without_overwrite` failed on a Mac; the ATS sink test checking the same error uses it too |
 | 2026-11-28 | T2.5 | [#28](https://github.com/logn1602/hirestream/pull/28) | HRIS silver (ADR-0023): each snapshot date rebuilt from its latest revision (`employees_YYYYMMDD_rN` supersedes; a file changed in place stops the run), MALFORMED_ROW checked explicitly (fields from one regex, rejoined must equal the line), SNAPSHOT_DATE_MISMATCH and CONFLICTING_DUPLICATE, identical copies collapsed, quarantine without raw lines, names dropped and emails hashed; `run silver --source hris`; tiny/dev/full = ground truth (full 14,275,450 rows in 163 s); fitting a 1 GB heap at full took no cache, filters above the dedup window, one task per date, and `read_lines` numbering lines without a shuffle; CLAUDE.md environment moved to macOS |
 | 2026-11-30 | T2.15 (note) | [#29](https://github.com/logn1602/hirestream/pull/29) | T2.15 gains a `make smoke PRESET=dev` note: every silver job on Spark's default 1 GB heap, because the T2.5 tests passed while the real HRIS runs at dev and full ran out of memory |
+| 2026-11-30 | T2.3 (fix) | [#30](https://github.com/logn1602/hirestream/pull/30) | Stream silver within Spark's default 1 GB heap (ADR-0019 amended): no cache; bulk writes each table in one job; counts are observed metrics, taken at the writes; `repartition(n, event_id)` before the dedup window, one task per 2 MiB of bronze (job board n = 54 at dev, 676 at full); the incremental merge plans without constraint propagation, which ran the planner out of memory on four lines; both sources equal the ground truth at dev and full, where main failed three of the four runs; the job board's 90 min at full is a known cost |

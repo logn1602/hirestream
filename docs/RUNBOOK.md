@@ -168,7 +168,9 @@ scheduling. Each source has its own table, quarantine and manifest, so they run 
   `state/bronze_manifest/scheduling` (for the job board: `silver/jobboard_events`,
   `quarantine/jobboard`, `state/bronze_manifest/jobboard`), then processes everything. Bronze is
   never touched. Tiny takes about 45 s for scheduling and about 3 min for the job board (178k
-  lines in 2,225 objects).
+  lines in 2,225 objects). At seed 1602 on a 10-core Mac, on Spark's default 1 GB heap,
+  scheduling takes 30 s at dev and 151 s at full; the job board takes 221 s at dev and about
+  90 min at full, a known cost (ADR-0019, amended 2026-11-30).
 - **Process what is new:**
 
   ```bash
@@ -179,7 +181,9 @@ scheduling. Each source has its own table, quarantine and manifest, so they run 
   `config/pipeline/`) and skips objects a manifest record lists. Without `--as-of` it uses the
   current hour, which finds nothing in a lake of historical data.
 - **What a run prints:** objects, lines, `written`, `duplicates` and `quarantined` by reason. `lines`
-  always equals written + duplicates + quarantined; that is X-01's reconciliation.
+  always equals written + duplicates + quarantined; that is X-01's reconciliation. The `dedup:`
+  line gives the tasks the deduplication's sort was spread over, one per 2 MiB of the batch's
+  bronze and at least one per core.
 - **Retrying:** run the same command with the same `--run-id`.
   - **The run had finished:** it says "already finished: nothing to do".
   - **It crashed before its commit:** the retry processes the same objects again. Rows and
