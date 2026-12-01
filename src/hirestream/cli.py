@@ -432,7 +432,10 @@ def run_gold(
     if window is not None:
         typer.echo(f"window: {window['sim_start']} .. {window['sim_end']}")
     if ats is not None:
-        typer.echo(f"ats silver: version {ats['version']}, as of its extract {ats['extracted_at']}")
+        typer.echo(
+            f"ats silver: version {ats['version']}, extract {ats['extract']}, "
+            f"data as of {ats['data_as_of']}"
+        )
 
 
 def _run_silver_ats(

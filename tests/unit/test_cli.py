@@ -462,7 +462,10 @@ def test_run_gold_builds_the_dimensions_and_skips_a_finished_run(
     assert "dim_requisition: 2 rows · version gold-1 (published)" in out
     assert "dim_candidate: 2 rows · version gold-1 (published)" in out
     assert "window: 2025-01-01 .. 2025-03-31" in out
-    assert "ats silver: version ats-1, as of its extract 2025-03-02T00:00:00Z" in out
+    assert (
+        "ats silver: version ats-1, extract 20250302T000000Z, data as of 2025-03-01T00:00:00Z"
+        in out
+    )
     again = plain(runner.invoke(app, [*GOLD, "--run-id", "gold-1"]).output)
     assert "(already finished: nothing to do)" in again and "(published)" not in again
     assert silver_lake.exists("state/gold_runs/gold-1.json")

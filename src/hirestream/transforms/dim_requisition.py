@@ -2,9 +2,10 @@
 
 Built from `silver.ats_requisitions`, which already holds each requisition's latest version
 (ADR-0022). `days_open` is a duration (SPEC §10.1: days, 2 decimals) from `opened_at` to
-`closed_at`. For a requisition still open, it counts to the as-of time of the latest committed
-extract the silver tables hold: days open as of the extract, not as of today, so rebuilding from
-the same silver always gives the same value.
+`closed_at`. For a requisition still open, it counts to the newest change in the data: the
+largest watermark the latest extract saw. That is days open as of the data, not as of the
+extract's run or today, so extracting the same data again, or rebuilding from the same silver on
+another day, gives the same value.
 """
 
 from __future__ import annotations
@@ -57,10 +58,10 @@ SCHEMA: Final = StructType(
 )
 
 
-def build(requisitions: DataFrame, extracted_at: datetime) -> DataFrame:
-    """The unknown member and one row per row of `silver.ats_requisitions`. `extracted_at` is
-    the as-of time of the latest extract those rows come from."""
-    end = F.coalesce(F.col("closed_at"), F.lit(extracted_at))
+def build(requisitions: DataFrame, data_as_of: datetime) -> DataFrame:
+    """The unknown member and one row per row of `silver.ats_requisitions`. `data_as_of` is the
+    newest change the data shows, which an open requisition's `days_open` counts to."""
+    end = F.coalesce(F.col("closed_at"), F.lit(data_as_of))
     seconds = F.unix_seconds(end) - F.unix_seconds(F.col("opened_at"))
     known = requisitions.select(
         keys.surrogate(F.col(NATURAL)).alias(KEY),

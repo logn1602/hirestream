@@ -34,7 +34,8 @@ from hirestream.transforms import (
     silver_ats,
 )
 from hirestream.transforms.common import keys, versions
-from hirestream.transforms.common.ats import EXTRACT_TS_FORMAT
+from hirestream.transforms.common.ats import EXTRACT_TS_FORMAT, ExtractRecord
+from hirestream.transforms.common.ats import record_key as extract_record_key
 from hirestream.transforms.common.lake import Lake
 from hirestream.transforms.common.lineage import RunContext
 from hirestream.transforms.common.manifest import manifest_root
@@ -64,11 +65,12 @@ class Window:
 
 @dataclass(frozen=True)
 class AtsInputs:
-    """The ATS silver version the SCD1 dimensions read, and the as-of time of its latest
-    extract."""
+    """The ATS silver version the SCD1 dimensions read, the latest extract it holds, and the
+    newest change that extract saw, which `days_open` counts to."""
 
     version: versions.Version
-    extracted_at: datetime
+    extract: str  # the latest extract's id, `YYYYMMDDTHHMMSSZ`
+    data_as_of: datetime  # its largest time watermark across the tables
 
 
 @dataclass
@@ -132,7 +134,7 @@ TABLES: Final[Mapping[str, GoldTable]] = {
             dim_requisition.KEY,
             dim_requisition.NATURAL,
             dim_requisition.SCHEMA,
-            lambda i: dim_requisition.build(i.ats_table("requisitions"), i.ats.extracted_at),
+            lambda i: dim_requisition.build(i.ats_table("requisitions"), i.ats.data_as_of),
             ("ats",),
         ),
         GoldTable(
@@ -218,7 +220,8 @@ def run(
             if "ats" not in reads
             else {
                 "version": inputs.ats.version.name,
-                "extracted_at": inputs.ats.extracted_at.isoformat().replace("+00:00", "Z"),
+                "extract": inputs.ats.extract,
+                "data_as_of": inputs.ats.data_as_of.isoformat().replace("+00:00", "Z"),
             },
         },
     }
@@ -299,7 +302,9 @@ def generator_window(lake: Lake) -> Window:
 
 
 def ats_inputs(lake: Lake) -> AtsInputs:
-    """The live ATS silver version and the as-of time of the latest extract its tables hold."""
+    """The live ATS silver version, the latest extract its tables hold, and the newest change in
+    the data: that extract's largest time watermark across the tables (ADR-0025). Watermarks
+    come from the data, never the clock, so extracting the same data again gives the same time."""
     live = versions.live(lake, silver_ats.SOURCE)
     if live is None:
         raise GoldInputError("no ATS silver yet: run `hirestream run silver --source ats` first")
@@ -309,5 +314,10 @@ def ats_inputs(lake: Lake) -> AtsInputs:
     # Across every record, since run ids need not sort by time. Extract ids are fixed-width UTC
     # times, so their text order is time order.
     latest = max(extract for record in found for extract in record.extracts)
-    extracted_at = datetime.strptime(latest, EXTRACT_TS_FORMAT).replace(tzinfo=UTC)
-    return AtsInputs(live, extracted_at)
+    started = datetime.strptime(latest, EXTRACT_TS_FORMAT).replace(tzinfo=UTC)
+    extract = ExtractRecord.from_json(lake.read_json(extract_record_key(started)))
+    # Stage changes' watermark is a change_id, not a time.
+    times = [t.watermark for t in extract.tables.values() if isinstance(t.watermark, datetime)]
+    if not times:
+        raise GoldInputError(f"extract {latest} saw no rows with an updated_at: the ATS is empty")
+    return AtsInputs(live, latest, max(times))
