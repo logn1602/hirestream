@@ -24,16 +24,21 @@ doesn't know are left out of the table and named in the run record (S-HR-05). Na
 and `work_email` becomes `email_hash` (ADR-0022). Quarantined rows keep no raw line, since it
 holds names and an email: `_source_file` and `_source_line` point at it in bronze.
 
-A run, in order:
-1. If its record exists, it already finished: make sure its touched file exists, and stop.
-2. Check the salt, then (bulk only) delete the table, quarantine and records.
+The table, quarantine and records are versioned together (`versions`, ADR-0024). A run, in order:
+1. If the live version holds its record, it already finished: make sure its touched file
+   exists, and stop.
+2. Check the salt, then choose the version to write: a new one, named after the run, for bulk
+   or before the first publish; the live one otherwise. A new version is emptied first.
 3. List all of bronze/hris (a few hundred files at most) and stop if a file a record lists has
    changed in place. New files are those no record lists; their dates are the touched dates.
 4. For each touched date, read only its latest revision, and rebuild that date's partitions of
    the table and quarantine from it.
-5. Commit the record (files, superseded files, counts, headers), then the touched file.
+5. Write the record (files, superseded files, counts, headers) into the version; publish a new
+   version, the commit point of a bulk run, and delete the versions before the one it
+   replaced; then the touched file.
 Each partition is a function of one file, so a retry after a crash rebuilds the same partitions,
-and incremental runs agree with a bulk one.
+and incremental runs agree with a bulk one. A bulk run that fails before publishing leaves the
+old version live.
 """
 
 from __future__ import annotations
@@ -58,7 +63,7 @@ from pyspark.sql.types import (
     TimestampType,
 )
 
-from hirestream.transforms.common import manifest, pii
+from hirestream.transforms.common import manifest, pii, versions
 from hirestream.transforms.common.lake import FileInfo, Lake
 from hirestream.transforms.common.lineage import (
     ARRIVAL_TS,
@@ -221,6 +226,8 @@ class HrisSilverRun:
     record: RunRecord
     superseded: tuple[str, ...]  # files of the touched dates a later revision replaced
     skipped: bool  # the run had already finished: nothing was done
+    version: str | None = None  # the version the run wrote into (or found it had, if skipped)
+    published: bool = False  # the run published that version: it was new
 
 
 def run(
@@ -228,22 +235,22 @@ def run(
 ) -> HrisSilverRun:
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
-    committed = record_key(lake, SOURCE, run_context.run_id)
-    if lake.exists(committed):
-        data = lake.read_json(committed)
-        record = RunRecord.from_json(data)
-        _write_touched(lake, record)
-        return HrisSilverRun(record, tuple(data["superseded"]), skipped=True)
+    silver, quarantine, manifests = all_roots = roots(lake)
+    live = versions.live(lake, SOURCE)
+    if live is not None:
+        committed = record_key(live.key(manifests), run_context.run_id)
+        if lake.exists(committed):
+            data = lake.read_json(committed)
+            record = RunRecord.from_json(data)
+            _write_touched(lake, record)
+            superseded = tuple(data["superseded"])
+            return HrisSilverRun(record, superseded, skipped=True, version=live.name)
     pii.register(lake, key)  # before anything is deleted or written
-    if mode == "bulk":
-        for target in (
-            lake.paths.silver(TABLE),
-            lake.paths.quarantine(SOURCE),
-            lake.paths.state("bronze_manifest", SOURCE),
-        ):
-            lake.delete_tree(target)
+    if mode != "bulk" and live is None:
+        versions.require_versioned(lake, all_roots)  # an older lake: only bulk can start over
+    version = versions.target(lake, all_roots, run_context.run_id, live, new=mode == "bulk")
     files = [SnapshotFile.parse(f) for f in lake.list_files(lake.paths.bronze(SOURCE))]
-    seen = manifest.processed(lake, SOURCE)
+    seen = manifest.processed(lake, version.key(manifests))
     if changed := [f.info.key for f in files if f.info.key in seen and seen[f.info.key] != f.info]:
         raise BronzeChangedError(
             f"{len(changed)} processed HRIS file(s) changed in place, e.g. {changed[0]!r}: "
@@ -254,7 +261,8 @@ def run(
     latest = {f.day: f for f in sorted(files, key=lambda f: f.revision) if f.day in touched}
     read = [latest[day] for day in touched]
     superseded = tuple(sorted(f.info.key for f in files if f.day in touched and f not in read))
-    counts, headers = _rebuild(lake, key, run_context, read) if read else (_empty_counts(), {})
+    keys = (version.key(silver), version.key(quarantine))
+    counts, headers = _rebuild(lake, key, run_context, read, *keys) if read else _nothing()
     record = RunRecord(
         run_id=run_context.run_id,
         source=SOURCE,
@@ -264,8 +272,8 @@ def run(
         counts={"files": len(new), "files_read": len(read), **counts},
         touched=tuple(touched),
     )
-    lake.write_new_json(  # the commit point
-        committed,
+    lake.write_new_json(  # the commit point in a live version; the publish below in a new one
+        record_key(version.key(manifests), run_context.run_id),
         {
             **record.to_json(),
             "version": RECORD_VERSION,
@@ -274,17 +282,38 @@ def run(
             "headers": {k: h.to_json() for k, h in headers.items()},
         },
     )
+    published = version != live
+    if published:
+        versions.publish(lake, SOURCE, version, replacing=live)
+        versions.prune(lake, all_roots, keep=(version, live))
     _write_touched(lake, record)
-    return HrisSilverRun(record, superseded, skipped=False)
+    return HrisSilverRun(
+        record, superseded, skipped=False, version=version.name, published=published
+    )
 
 
-def _empty_counts() -> dict[str, Any]:
-    return {"lines": 0, "written": 0, "collapsed": 0, "quarantined": {}}
+def roots(lake: Lake) -> tuple[str, str, str]:
+    """The folders HRIS's versions live in: its silver table, quarantine and manifest."""
+    return (
+        lake.paths.silver(TABLE),
+        lake.paths.quarantine(SOURCE),
+        manifest.manifest_root(lake, SOURCE),
+    )
+
+
+def _nothing() -> tuple[dict[str, Any], dict[str, Header]]:
+    return {"lines": 0, "written": 0, "collapsed": 0, "quarantined": {}}, {}
 
 
 def _rebuild(
-    lake: Lake, key: PiiKey, run_context: RunContext, read: Sequence[SnapshotFile]
+    lake: Lake,
+    key: PiiKey,
+    run_context: RunContext,
+    read: Sequence[SnapshotFile],
+    silver: str,
+    quarantine: str,
 ) -> tuple[dict[str, Any], dict[str, Header]]:
+    """Rebuild the touched dates' partitions of the version's table and quarantine."""
     # Nothing is cached: caching the raw lines, or the rows built from them, ran a 1 GB heap
     # out of memory at dev (ADR-0023). The lines are read twice (headers, then rows), and the
     # rows and rejects are counted by the writes themselves, as observed metrics.
@@ -295,19 +324,19 @@ def _rebuild(
     reasons = Observation(f"hris-rejects-{uuid.uuid4().hex}")
     by_reason = [F.count_if(F.col("reason_code") == c.value).alias(c.value) for c in ReasonCode]
     for day in sorted({f.day for f in read}):  # a date may end up with no rows at all
-        lake.delete_tree(f"{lake.paths.silver(TABLE)}/{PARTITION}={day}")
-        lake.delete_tree(f"{lake.paths.quarantine(SOURCE)}/{PARTITION}={day}")
+        lake.delete_tree(f"{silver}/{PARTITION}={day}")
+        lake.delete_tree(f"{quarantine}/{PARTITION}={day}")
     tasks = max(len(read), lake.spark.sparkContext.defaultParallelism)  # about one per date
     lake.write_partitioned(
         rows.observe(written, F.count(F.lit(1)).alias("rows")),
-        lake.paths.silver(TABLE),
+        silver,
         [PARTITION],
         [EMPLOYEE_ID],
         tasks=tasks,
     )
     lake.write_partitioned(
         rejected.observe(reasons, *by_reason),
-        lake.paths.quarantine(SOURCE),
+        quarantine,
         [PARTITION],
         [SOURCE_FILE, SOURCE_LINE],
     )

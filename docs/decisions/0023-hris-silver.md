@@ -219,6 +219,9 @@ included.
   Rejected: SPEC §9.2 says quarantine, and a guess would put a possibly wrong row into SCD2.
 
 ## Consequences
+- **Amended by ADR-0024 (2026-11-30):** a bulk run no longer deletes the table, quarantine and
+  records first. It fills a new version and publishes it when it finishes, so a failed run
+  leaves the old version live.
 - **T2.7 (SCD2):** reads one row per (date, employee) and `touched_partitions/<run>/hris.json`.
   A correction rewrites a date that may be weeks old, so the incremental SCD2 build must re-process
   from the earliest touched date, which §10.3 step 8's "re-process the last N days" has to cover.

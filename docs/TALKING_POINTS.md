@@ -634,6 +634,22 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
     at a time, since Spark composes rules and runs some twice. Fix the plan's structure rather
     than turning rules off, and keep a test that counts the expression.
 
+### Publishing a table version with a pointer, not a rename (ADR-0024)
+- **Concept:** a rebuild fills a new version folder beside the live one, then publishes it by
+  replacing one small pointer file: an atomic rename locally, a single PUT on S3, which has no
+  atomic rename. A run that fails before publishing leaves the old version live and whole. The
+  replaced version is kept for a rollback. A source's tables, quarantine and run records are
+  versioned together, because only together are they consistent.
+- **Rejected alternative:** Iceberg. It would give atomic commits everywhere, but the spec's lake
+  and warehouse load are plain Parquet (a COPY of an Iceberg folder would read files that are no
+  longer current), it needs a catalog on S3 (Glue), and it is the spec's stretch goal.
+- **Interview question:** "How do you replace a table on S3 so readers never see half of it?"
+  - **Strong answer:** never rewrite in place and never rename on S3. Write the complete new
+    version under its own prefix, then switch a pointer that readers resolve first. One PUT is
+    atomic, and S3 reads are strongly consistent. Keep the previous version for rollback, make
+    every reader go through the pointer, and name the version folders so a scan of the table's
+    root finds nothing rather than every version.
+
 ## Phase 3 — Orchestration and incremental processing
 
 ## Phase 4 — AWS

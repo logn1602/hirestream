@@ -168,6 +168,9 @@ extracts plus a third, quiet one.
   cloud, in EMR job details.
 
 ## Consequences
+- **Amended by ADR-0024 (2026-11-30):** every rebuild writes a new version of the five tables
+  and publishes it with a pointer, so a rebuild that fails partway leaves the previous tables
+  live; `write_table`'s overwrite no longer deletes the live copy.
 - **Gold (T2.6, T2.8):** reads the five tables, and `baseline_changed` in the touched file means
   rebuild what came from ATS silver.
 - **HRIS silver (T2.5):** hashes with `PiiKey.email_hash` and registers the same salt.

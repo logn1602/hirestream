@@ -18,19 +18,22 @@ unpartitioned table is rewritten either way, and a merge would read the table it
 Reading only bronze also makes every incremental run equal a bulk one, and a new baseline drops
 rows a reloaded source no longer has. The cost is reading the whole baseline each time.
 
-A run, in order:
-1. If its record exists, it already finished: make sure its touched file exists, and stop.
+The five tables and the records are versioned together (`versions`, ADR-0024). A run, in order:
+1. If the live version holds its record, it already finished: make sure its touched file
+   exists, and stop.
 2. Read the committed extracts; with none, stop. Then check the salt against the one this lake's
-   hashes were made with, before anything is deleted or written.
-3. Bulk only: delete the ATS silver tables and records, which a rebuild replaces.
-4. Incremental: if every extract of the current baseline is already in a record of that baseline
-   and every table exists, nothing changed: commit a record saying so.
-5. Otherwise rebuild the five tables from the baseline, checking that bronze holds exactly the
-   rows the extract records say it does.
-6. Commit the record (extracts, counts, touched dates, salt fingerprint), then write the touched
-   file from it.
-A crash before step 6 leaves no record, so the retry rebuilds again: harmless, because a rebuild
-is a function of the baseline.
+   hashes were made with, before anything is written.
+3. Incremental: if every extract of the current baseline is already in a record of the live
+   version and every table exists, nothing changed: commit a record saying so, in that version.
+4. Otherwise (and always in bulk) rebuild the five tables from the baseline into a new version,
+   named after the run, checking that bronze holds exactly the rows the extract records say it
+   does.
+5. Write the record (extracts, counts, touched dates, salt fingerprint) into the version. A new
+   version is then published, the commit point of a rebuild, and the versions before the one it
+   replaced are deleted. Last, the touched file.
+A crash before step 5 leaves no record in the live version, so the retry rebuilds again into a
+fresh copy of its version: harmless, because a rebuild is a function of the baseline. The old
+version stays live until the publish.
 """
 
 from __future__ import annotations
@@ -44,7 +47,7 @@ from pyspark.sql import DataFrame, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import DateType, StringType, StructField, StructType, TimestampType
 
-from hirestream.transforms.common import pii
+from hirestream.transforms.common import pii, versions
 from hirestream.transforms.common.ats import (
     TABLES,
     AtsTable,
@@ -63,7 +66,7 @@ from hirestream.transforms.common.lineage import (
     RunContext,
     with_run_lineage,
 )
-from hirestream.transforms.common.manifest import MODES, Mode, record_key
+from hirestream.transforms.common.manifest import MODES, Mode, manifest_root, record_key
 from hirestream.transforms.common.pii import PiiKey
 
 SOURCE: Final = "ats"
@@ -177,11 +180,19 @@ class AtsSilverRecord:
 class AtsSilverRun:
     record: AtsSilverRecord
     skipped: bool  # the run had already finished: nothing was done
+    version: str | None = None  # the version the run wrote into (or found it had, if skipped)
+    published: bool = False  # the run published that version: it was new
 
 
-def records(lake: Lake) -> list[AtsSilverRecord]:
-    """Every committed ATS silver record, in run-id order."""
-    found = lake.read_json_files(lake.paths.state("bronze_manifest", SOURCE))
+def roots(lake: Lake) -> tuple[str, ...]:
+    """The folders ATS's versions live in: the five silver tables, then the manifest."""
+    tables = tuple(lake.paths.silver(table) for table in SILVER_TABLES.values())
+    return (*tables, manifest_root(lake, SOURCE))
+
+
+def records(lake: Lake, manifest: str) -> list[AtsSilverRecord]:
+    """Every ATS silver record in a manifest folder (a version's), in run-id order."""
+    found = lake.read_json_files(manifest)
     return sorted((AtsSilverRecord.from_json(v) for v in found), key=lambda r: r.run_id)
 
 
@@ -190,27 +201,32 @@ def run(
 ) -> AtsSilverRun:
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
-    committed = record_key(lake, SOURCE, run_context.run_id)
-    if lake.exists(committed):
-        record = AtsSilverRecord.from_json(lake.read_json(committed))
-        _write_touched(lake, record)
-        return AtsSilverRun(record, skipped=True)
+    all_roots = roots(lake)
+    manifests = all_roots[-1]
+    live = versions.live(lake, SOURCE)
+    if live is not None:
+        committed = record_key(live.key(manifests), run_context.run_id)
+        if lake.exists(committed):
+            record = AtsSilverRecord.from_json(lake.read_json(committed))
+            _write_touched(lake, record)
+            return AtsSilverRun(record, skipped=True, version=live.name)
     baseline = current_baseline(committed_records(lake))
     if not baseline:
         raise AtsSilverError(
             "no committed ATS extract to build from: run `hirestream ingest ats` first"
         )
-    pii.register(lake, key)  # before anything is deleted or written
-    if mode == "bulk":
-        for table in SILVER_TABLES.values():
-            lake.delete_tree(lake.paths.silver(table))
-        lake.delete_tree(lake.paths.state("bronze_manifest", SOURCE))
+    pii.register(lake, key)  # before anything is written
     ids = tuple(extract_id(r.extract_ts) for r in baseline)
-    built = {e for r in records(lake) if r.baseline == ids[0] for e in r.extracts}
+    found = records(lake, live.key(manifests)) if live is not None else []
+    built = {e for r in found if r.baseline == ids[0] for e in r.extracts}
     new = tuple(i for i in ids if i not in built)
-    missing = any(not lake.exists(lake.paths.silver(t)) for t in SILVER_TABLES.values())
+    # Tables written before versioning are ignored, and the rebuild below replaces them.
+    missing = live is None or not all(lake.exists(live.key(table)) for table in all_roots[:-1])
     rebuild = mode == "bulk" or bool(new) or missing
-    counts, touched = _rebuild(lake, key, run_context, baseline, set(new)) if rebuild else ({}, {})
+    version = versions.target(lake, all_roots, run_context.run_id, live, new=rebuild)
+    counts, touched = (
+        _rebuild(lake, key, run_context, baseline, set(new), version) if rebuild else ({}, {})
+    )
     record = AtsSilverRecord(
         run_id=run_context.run_id,
         mode=mode,
@@ -224,9 +240,14 @@ def run(
         counts=counts,
         touched=touched,
     )
-    lake.write_new_json(committed, record.to_json())  # the commit point
+    # The commit point: the record, in a live version; the publish, for a new one.
+    lake.write_new_json(record_key(version.key(manifests), run_context.run_id), record.to_json())
+    published = version != live
+    if published:
+        versions.publish(lake, SOURCE, version, replacing=live)
+        versions.prune(lake, all_roots, keep=(version, live))
     _write_touched(lake, record)
-    return AtsSilverRun(record, skipped=False)
+    return AtsSilverRun(record, skipped=False, version=version.name, published=published)
 
 
 def _rebuild(
@@ -235,7 +256,9 @@ def _rebuild(
     run_context: RunContext,
     baseline: Sequence[ExtractRecord],
     new: set[str],
+    version: versions.Version,
 ) -> tuple[dict[str, dict[str, int]], dict[str, tuple[date, ...]]]:
+    """Rebuild the five tables from the baseline, into the new version."""
     counts: dict[str, dict[str, int]] = {}
     touched: dict[str, tuple[date, ...]] = {}
     for table in TABLES:
@@ -254,7 +277,7 @@ def _rebuild(
                 f"records say {expected:,}: bronze is append-only, so something changed it"
             )
         silver = _to_silver(_current(rows, table), table, key, run_context)
-        target = lake.paths.silver(name)
+        target = version.key(lake.paths.silver(name))
         partition = [CHANGE_DATE] if table.append_only else []
         written = lake.write_table(silver, target, partition_by=partition, sort_by=[table.key])
         counts[name] = {"read": read, "written": written, "superseded": read - written}

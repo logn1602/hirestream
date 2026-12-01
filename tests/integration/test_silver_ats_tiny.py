@@ -28,6 +28,7 @@ from hirestream.transforms.common.manifest import Mode
 from hirestream.transforms.silver_ats import CHANGE_DATE, SCHEMAS, SILVER_TABLES, AtsSilverRun
 from tests.pg import integration, throwaway_db
 from tests.pii import TEST_KEY, expected_email_hash
+from tests.unit.transforms import live
 
 pytestmark = [pytest.mark.integration, integration]
 
@@ -54,14 +55,14 @@ def _silver(lake: Lake) -> Snapshot:
     for table in TABLES:
         schema = SCHEMAS[table.name]
         columns = [c for c in schema.fieldNames() if not c.startswith("_") and c != CHANGE_DATE]
-        df = lake.read_parquet(lake.paths.silver(SILVER_TABLES[table.name]), schema)
+        df = live.table(lake, "ats", lake.paths.silver(SILVER_TABLES[table.name]), schema)
         out[SILVER_TABLES[table.name]] = {r[0]: tuple(r) for r in df.select(*columns).collect()}
     return out
 
 
 def _fingerprints(lake: Lake) -> dict[str, str]:
     return {
-        name: content_fingerprint(lake.read_parquet(lake.paths.silver(name), SCHEMAS[source]))
+        name: content_fingerprint(live.table(lake, "ats", lake.paths.silver(name), SCHEMAS[source]))
         for source, name in SILVER_TABLES.items()
     }
 

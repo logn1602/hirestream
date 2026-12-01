@@ -20,11 +20,12 @@ from pyspark.sql import SparkSession
 from pyspark.sql.classic.dataframe import DataFrame as ClassicDataFrame
 
 from hirestream.transforms import silver_jobboard, silver_scheduling
-from hirestream.transforms.common import manifest, stream_silver
+from hirestream.transforms.common import manifest, stream_silver, versions
 from hirestream.transforms.common.lake import FileInfo, Lake, LakePaths
 from hirestream.transforms.common.lineage import RunContext, content_fingerprint
 from hirestream.transforms.common.manifest import BronzeChangedError, Mode
 from hirestream.transforms.common.stream_silver import SilverRun, StreamSource, dedup_partitions
+from tests.unit.transforms import live
 from tests.unit.transforms.bronze import event_at, example, put_object, view_at
 from tests.unit.transforms.plans import optimized_plan
 
@@ -78,8 +79,9 @@ def run(
 
 
 def tables(lake: Lake, source: StreamSource) -> tuple[str, str]:
-    silver = lake.read_parquet(lake.paths.silver(source.table), source.schema)
-    rejected = lake.read_parquet(lake.paths.quarantine(source.name), source.quarantine_schema)
+    silver = live.table(lake, source.name, lake.paths.silver(source.table), source.schema)
+    quarantine = lake.paths.quarantine(source.name)
+    rejected = live.table(lake, source.name, quarantine, source.quarantine_schema)
     return content_fingerprint(silver), content_fingerprint(rejected)
 
 
@@ -139,7 +141,7 @@ def _history(
     runs["r3-retry"] = track("r3-retry", r3())
     fingerprints = {"before-crash": tables(lake, source)}
     # A crash after the writes but before the commit: no record, no touched file.
-    lake.delete_tree(manifest.record_key(lake, source.name, "r3"))
+    lake.delete_tree(live.record_key(lake, source.name, "r3"))
     lake.delete_tree(lake.paths.state("touched_partitions", "r3"))
     runs["r3-after-crash"] = track("r3-after-crash", r3())
     fingerprints["after-crash"] = tables(lake, source)
@@ -176,9 +178,8 @@ def test_counts_reconcile_for_every_run(history: History) -> None:
 
 
 def test_a_row_already_in_silver_wins_over_a_later_copy(history: History) -> None:
-    silver = history.lake.read_parquet(
-        history.lake.paths.silver(history.source.table), history.source.schema
-    )
+    lake, source = history.lake, history.source
+    silver = live.table(lake, source.name, lake.paths.silver(source.table), source.schema)
     rows = {row.event_id: row for row in silver.collect()}
     assert set(rows) == {history.events[n]["event_id"] for n in "abcde"}
     a, c = rows[history.events["a"]["event_id"]], rows[history.events["c"]["event_id"]]
@@ -339,7 +340,8 @@ def test_a_run_without_objects_commits_zeros_and_writes_nothing(
 
 def test_a_null_partition_holds_lines_without_a_date(history: History) -> None:
     lake, source = history.lake, history.source
-    rejected = lake.read_parquet(lake.paths.quarantine(source.name), source.quarantine_schema)
+    quarantine = lake.paths.quarantine(source.name)
+    rejected = live.table(lake, source.name, quarantine, source.quarantine_schema)
     found = {(row.reason_code, row.event_date) for row in rejected.collect()}
     assert found == {("MALFORMED_JSON", None), ("INVALID_ENUM", date(2025, 3, 1))}
 
@@ -348,10 +350,70 @@ def test_bulk_rebuilds_from_what_bronze_holds_now(history: History) -> None:
     lake, source = history.bulk_lake, history.source
     Path(lake.paths.uri(history.keys["h3"]).removeprefix("file:")).unlink()  # regenerated bronze
     rebuilt = run(lake, source, "b2", "bulk", H3 + timedelta(hours=1))
-    silver = lake.read_parquet(lake.paths.silver(source.table), source.schema)
+    silver = live.table(lake, source.name, lake.paths.silver(source.table), source.schema)
     assert history.events["d"]["event_id"] not in {row.event_id for row in silver.collect()}
     assert rebuilt.record.counts["written"] == 4
-    assert [r.run_id for r in manifest.records(lake, source.name)] == ["b2"]
+    manifests = versions.Version("b2").key(manifest.manifest_root(lake, source.name))
+    assert [r.run_id for r in manifest.records(lake, manifests)] == ["b2"]
+
+
+def test_the_first_run_and_each_bulk_run_publish_a_version(history: History) -> None:
+    runs = history.runs
+    # r1 found no version, so it started one; the incremental runs after it write into it.
+    assert (runs["r1"].version, runs["r1"].published) == ("r1", True)
+    assert {(runs[n].version, runs[n].published) for n in ("r2", "r3", "r3-after-crash")} == {
+        ("r1", False)
+    }
+    assert (runs["b1"].version, runs["b1"].published) == ("b1", True)
+    assert history.lake.read_json(versions.pointer_key(history.lake, "scheduling")) == {
+        "source": "scheduling",
+        "version": "r1",
+        "previous": None,
+    }
+
+
+def _scheduling_lake(spark: SparkSession, root: Path) -> tuple[Lake, StreamSource]:
+    lake = Lake(spark, LakePaths.from_root(root))
+    put_object(lake, H1, [event_at(H1 + timedelta(minutes=5)), '{"event_id": "trunc'])
+    return lake, silver_scheduling.stream_source(spark)
+
+
+def test_a_bulk_run_that_fails_before_publishing_leaves_the_old_version_live(
+    spark: SparkSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lake, source = _scheduling_lake(spark, tmp_path)
+    run(lake, source, "b1", "bulk", H1 + timedelta(hours=1))
+    before = tables(lake, source)
+    put_object(lake, H1, [event_at(H1 + timedelta(minutes=9))], part=1)
+    with monkeypatch.context() as m:
+        m.setattr(versions, "publish", refusing("the publish failed"))
+        with pytest.raises(AssertionError, match="the publish failed"):
+            run(lake, source, "b2", "bulk", H1 + timedelta(hours=1))
+    # b2 wrote a whole version and its record, but readers still get b1, untouched.
+    assert versions.live(lake, "scheduling") == versions.Version("b1")
+    assert tables(lake, source) == before
+    silver = lake.paths.silver(source.table)
+    assert lake.children(silver) == ["_v_b1", "_v_b2"]
+    # The retry empties its own version, rebuilds it and publishes; b1 stays, as the previous.
+    retried = run(lake, source, "b2", "bulk", H1 + timedelta(hours=1))
+    assert (retried.published, retried.record.counts["written"]) == (True, 2)
+    assert lake.children(silver) == ["_v_b1", "_v_b2"]
+    run(lake, source, "b3", "bulk", H1 + timedelta(hours=1))
+    for root in stream_silver.roots(lake, source):  # only b3 and the one it replaced remain
+        assert lake.children(root) == ["_v_b2", "_v_b3"], root
+
+
+def test_tables_written_before_versioning_need_a_bulk_run(
+    spark: SparkSession, tmp_path: Path
+) -> None:
+    lake, source = _scheduling_lake(spark, tmp_path)
+    old = f"{lake.paths.silver(source.table)}/event_date=2025-03-01/part-0.parquet"
+    spark.createDataFrame([], source.schema).write.parquet(lake.paths.uri(old))
+    with pytest.raises(versions.UnversionedTablesError, match="rebuild them with --mode bulk"):
+        run(lake, source, "r1", "incremental", H1 + timedelta(hours=1))
+    assert versions.live(lake, "scheduling") is None
+    rebuilt = run(lake, source, "b1", "bulk", H1 + timedelta(hours=1))
+    assert rebuilt.published and lake.children(lake.paths.silver(source.table)) == ["_v_b1"]
 
 
 def test_a_processed_object_that_changes_stops_incremental_runs(

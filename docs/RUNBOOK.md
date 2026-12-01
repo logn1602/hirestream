@@ -154,6 +154,37 @@ the same path and needs Shubh's approval.
 ## Pipeline runs
 <!-- Rerunning a day, backfill, reading ops.pipeline_runs (T3.2, T3.3). -->
 
+### Versioned silver tables (ADR-0024)
+Each source's silver tables, quarantine and manifest records live in version folders, and a
+pointer names the live one:
+
+```
+silver/scheduling_events/_v_<run_id>/event_date=…/   quarantine/scheduling/_v_<run_id>/…
+state/bronze_manifest/scheduling/_v_<run_id>/<run_id>.json
+state/current/scheduling.json      {"source": "scheduling", "version": <run_id>, "previous": …}
+```
+
+- **A bulk run** (and every ATS rebuild, and a source's first run) fills a new version named after
+  its run id, then publishes it by replacing the pointer. A run that fails before publishing
+  leaves the previous version live and whole. Incremental runs write into the live version. Each
+  run prints `version: <run_id>`, with `(published)` when it published one.
+- **Read a table from its live version's folder,** never from the table's root:
+  `cat state/current/<source>.json` gives the version, and `silver/<table>/_v_<version>/` is the
+  table. Spark and pyarrow both skip `_v_` folders when they scan a root, so reading
+  `silver/<table>/` finds nothing. In code: `versions.live_key` or `versions.read_live`.
+- **Roll back a bulk run:** the version it replaced is kept until the next publish. With no
+  silver job running for the source, edit `state/current/<source>.json`: set `version` to the
+  value of `previous`, and `previous` to `null` (on S3, copy the object down, edit it, copy it
+  back).
+  Incremental runs then continue from what that version's records say it processed.
+- **Lakes from before ADR-0024** have no pointer. An incremental stream or HRIS run refuses them
+  ("these tables were written before versioned tables (ADR-0024); rebuild them with --mode
+  bulk"); run `--mode bulk` once per source. ATS needs nothing: with no live version it rebuilds, and the old layout is pruned.
+- **`VersionConflictError`:** another run published a version of the source while this one was
+  building. Check that no other job for the source is running, then rerun.
+- **What stays:** after a publish, the new version and the one it replaced; everything else
+  under the source's folders is deleted.
+
 ### Silver from stream bronze (T2.2b, T2.3; ADR-0019, ADR-0020)
 Every command below takes `--source scheduling` or `--source jobboard`; the examples use
 scheduling. Each source has its own table, quarantine and manifest, so they run independently.
@@ -165,10 +196,10 @@ scheduling. Each source has its own table, quarantine and manifest, so they run 
   uv run hirestream run silver --source scheduling --mode bulk
   ```
 
-  It deletes `silver/scheduling_events`, `quarantine/scheduling` and
+  It builds a new version of `silver/scheduling_events`, `quarantine/scheduling` and
   `state/bronze_manifest/scheduling` (for the job board: `silver/jobboard_events`,
-  `quarantine/jobboard`, `state/bronze_manifest/jobboard`), then processes everything. Bronze is
-  never touched. Tiny takes about 45 s for scheduling and about 3 min for the job board (178k
+  `quarantine/jobboard`, `state/bronze_manifest/jobboard`) from everything, then publishes it
+  (above). Bronze is never touched. Tiny takes about 45 s for scheduling and about 3 min for the job board (178k
   lines in 2,225 objects). At seed 1602 on a 10-core Mac, on Spark's default 1 GB heap,
   scheduling takes 24 s at dev and 42 s at full, and the job board 42 s at dev and about 4 min
   at full (ADR-0019, amended 2026-11-30).
@@ -195,10 +226,10 @@ scheduling. Each source has its own table, quarantine and manifest, so they run 
 - **`unexpected bronze key`:** a file under `bronze/<source>/` is outside the
   `yyyy=/mm=/dd=/hh=/<object>` layout. Move it out. Names starting with `_` or `.` are ignored.
 - **State on disk:**
-  - `state/bronze_manifest/<source>/<run_id>.json` is the commit record: objects, counts and
-    touched partitions.
+  - `state/bronze_manifest/<source>/_v_<version>/<run_id>.json` is the run's record: objects,
+    counts and touched partitions.
   - `state/touched_partitions/<run_id>/<source>.json` is what gold reads.
-  - Both are write-once.
+  - Both are write-once. `state/current/<source>.json` names the live version.
 
 ### ATS extract (T2.4a; ADR-0021)
 Needs the ats-db (`make up`) and `.env`.
@@ -244,8 +275,8 @@ Needs at least one committed extract (`ingest ats`) and the PII salt (below).
   ```
 
   It rebuilds `silver/ats_candidates`, `ats_requisitions`, `ats_applications`, `ats_offers` and
-  `ats_stage_changes` from the current baseline: the latest full extract and every incremental
-  after it. When no extract has arrived since the last run, it says "nothing new: tables
+  `ats_stage_changes` from the current baseline (the latest full extract and every incremental
+  after it) into a new version, and publishes it (above). When no extract has arrived since the last run, it says "nothing new: tables
   unchanged" and rewrites nothing. `--mode bulk` always rebuilds. `--as-of` is recorded but
   doesn't change what is read.
 - **What a run prints:** the baseline and how many of its extracts are new, then per table the
@@ -260,8 +291,9 @@ Needs at least one committed extract (`ingest ats`) and the PII salt (below).
 - **"no committed ATS extract":** run `ingest ats` first.
 - **Retrying:** the same command with the same `--run-id`. A finished run says "already finished:
   nothing to do". A crashed one rebuilds again, with the same result.
-- **State on disk:** `state/bronze_manifest/ats/<run_id>.json` (the commit record) and
-  `state/touched_partitions/<run_id>/ats.json` (what gold reads), both write-once.
+- **State on disk:** `state/bronze_manifest/ats/_v_<version>/<run_id>.json` (the run's record),
+  `state/touched_partitions/<run_id>/ats.json` (what gold reads), both write-once, and
+  `state/current/ats.json` (the live version).
 - **Speed:** at full (2.39 M rows), a rebuild takes about 3 minutes on this VM, most of it
   writing stage changes' 548 `change_date` partitions. A run with nothing new takes about
   20 s, mostly Spark starting.
@@ -276,8 +308,8 @@ Needs HRIS bronze (`make generate`) and the PII salt (below).
   ```
 
   Each snapshot date with a new file is rebuilt from that date's latest revision, in both
-  `silver/hris_snapshots` and `quarantine/hris`. Dates with nothing new are left alone. `--mode bulk`
-  deletes the table, the quarantine and the records, and rebuilds every date. `--as-of` is
+  `silver/hris_snapshots` and `quarantine/hris` (in the live version). Dates with nothing new are
+  left alone. `--mode bulk` builds a new version from every date and publishes it (above). `--as-of` is
   recorded but doesn't change what is read.
 - **What a run prints:** new, read and superseded files; data lines; rows written; identical
   copies collapsed; rows quarantined, by reason. Lines always equal written + collapsed +
@@ -292,13 +324,13 @@ Needs HRIS bronze (`make generate`) and the PII salt (below).
   builds from it.
 - **"unexpected HRIS file":** something other than `employees_YYYYMMDD[_rN].csv.gz` is under
   `bronze/hris/snapshot_date=…/`. Find what wrote it.
-- **Reading the quarantine:** `quarantine/hris/snapshot_date=…/` holds no raw line (it would hold
+- **Reading the quarantine:** `quarantine/hris/_v_<version>/snapshot_date=…/` holds no raw line (it would hold
   names and an email). `_source_file` and `_source_line` locate it in bronze; `employee_id` says
   whom it concerns. CONFLICTING_DUPLICATE means that employee is missing from that date in
   silver.
 - **Retrying:** the same command with the same `--run-id`. A finished run says "already finished:
   nothing to do"; a crashed one rebuilds the same dates.
-- **State on disk:** `state/bronze_manifest/hris/<run_id>.json` (the commit record: files,
+- **State on disk:** `state/bronze_manifest/hris/_v_<version>/<run_id>.json` (the run's record: files,
   superseded files, counts, each file's unknown and missing columns) and
   `state/touched_partitions/<run_id>/hris.json` (the rebuilt `snapshot_date`s, for gold).
 - **Speed (a 10-core Mac, 1 GB heap):** a bulk rebuild takes about 9 s at tiny, 24 s at dev and

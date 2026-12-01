@@ -32,6 +32,7 @@ dev = [
     "moto[kinesis]>=5.2.3",
     "mypy>=2.3.1",
     "pre-commit>=4.6.2",
+    "pyarrow>=26.0.1",
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
     "ruff>=0.16.8",
@@ -61,6 +62,10 @@ strict = true
 files = ["src", "tests"]
 mypy_path = "src"
 plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["pyarrow", "pyarrow.*"]
+ignore_missing_imports = true  # pyarrow ships no type information
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

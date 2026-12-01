@@ -799,3 +799,24 @@ Entry template:
 - **Lesson:** when excluding a rule changes nothing, exclude it together with its siblings
   before ruling it out: Spark composes rules and runs some of them twice. And count an
   expensive expression in the optimized plan, not in the code.
+
+## 2026-11-30: versioning silver tables (ADR-0024)
+- **The folder name nearly read every version at once.** The plan named version folders
+  `_v=<run_id>`. `Lake.list_files`'s own docstring records Spark's hidden-file rule: a name
+  starting with `_` is hidden *unless it contains `=`*, because `_col=value` can be a partition.
+  So Spark would have read `silver/<table>/` as a table partitioned by `_v`, with every version's
+  rows in it, while pyarrow, which skips every `_` name, would have read it as empty. Renamed to
+  `_v_<run_id>`, which both skip; `test_versions.py` pins down both engines, with `_v=` as the
+  contrast.
+- **A crash test tested a crash that can't happen.** ATS's history simulated "a crash after the
+  writes" by deleting a rebuild's record and retrying. A rebuild now writes its record before
+  publishing, so a published version always holds it, and the retry found its own run's version
+  live without its record. `versions.target` refused to rewrite the live version, which is what
+  surfaced it. The test now fails the publish itself, the crash that can happen.
+- **A leftover in a scratch lake:** pruning left one `.parse-scheduling.json.crc`. Hadoop hides
+  checksum files from listings and deletes them with their file. My own earlier `rm *.json` in
+  that lake had removed the file and left its checksum. Harmless, and only from out-of-band
+  deletes.
+- **Lesson:** moving a commit point moves where crashes can happen. Crash tests have to fail at
+  the new points (before the publish, between the record and the publish), not delete state to
+  imitate the old ones.
