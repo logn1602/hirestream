@@ -16,7 +16,7 @@ from hirestream.generator.run import SeedChecks, make_run_id
 from hirestream.transforms.common.lake import Lake, LakePaths
 from tests.cli import cli_runner, plain
 from tests.pii import TEST_SALT
-from tests.unit.transforms.ats_bronze import candidate, land
+from tests.unit.transforms.ats_bronze import candidate, land, requisition
 from tests.unit.transforms.bronze import event_at, put_object, view_at
 from tests.unit.transforms.hris_bronze import employee, put_snapshot
 
@@ -434,4 +434,72 @@ def test_run_silver_hris_reports_a_bad_file(
 )
 def test_run_silver_rejects_bad_arguments(args: list[str], message: str) -> None:
     result = runner.invoke(app, ["run", "silver", *args])
+    assert result.exit_code == 2 and message in plain(result.output)
+
+
+GOLD = ["run", "gold", "--as-of", "2025-03-03T00:00:00Z"]
+
+
+def test_run_gold_builds_the_dimensions_and_skips_a_finished_run(
+    silver_lake: Lake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HIRESTREAM_PII_SALT", TEST_SALT)
+    rows = {
+        "candidates": [candidate("c1", "ann@x.example", datetime(2025, 3, 1))],
+        "requisitions": [requisition("r1", datetime(2025, 3, 1))],
+    }
+    land(silver_lake, EXTRACTED, rows, mode="full")
+    assert runner.invoke(app, [*ATS, "--run-id", "ats-1"]).exit_code == 0
+    window = {"sim_start": "2025-01-01", "sim_end": "2025-03-31"}
+    silver_lake.write_new_json("_runs/backfill/manifest.json", {"window": window})
+    monkeypatch.delenv("HIRESTREAM_PII_SALT")  # gold reads silver only: it needs no salt
+    result = runner.invoke(app, [*GOLD, "--run-id", "gold-1"])
+    assert result.exit_code == 0, result.output
+    out = plain(result.output)
+    assert "run_id=gold-1 mode=incremental as_of=2025-03-03T00:00:00Z" in out
+    assert "dim_date: 486 rows · version gold-1 (published)" in out  # 30 + 90 + 365 + unknown
+    assert "dim_source_channel: 6 rows · version gold-1 (published)" in out
+    assert "dim_requisition: 2 rows · version gold-1 (published)" in out
+    assert "dim_candidate: 2 rows · version gold-1 (published)" in out
+    assert "window: 2025-01-01 .. 2025-03-31" in out
+    assert "ats silver: version ats-1, as of its extract 2025-03-02T00:00:00Z" in out
+    again = plain(runner.invoke(app, [*GOLD, "--run-id", "gold-1"]).output)
+    assert "(already finished: nothing to do)" in again and "(published)" not in again
+    assert silver_lake.exists("state/gold_runs/gold-1.json")
+
+
+def test_run_gold_builds_only_the_tables_asked_for(silver_lake: Lake) -> None:
+    result = runner.invoke(app, [*GOLD, "--tables", "dim_source_channel, dim_source_channel"])
+    assert result.exit_code == 0, result.output
+    out = plain(result.output)
+    run_id = out.split()[0].removeprefix("run_id=")
+    assert re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-gold-[0-9a-f]{4}", run_id)
+    assert out.count("dim_source_channel: 6 rows") == 1
+    assert "window:" not in out and "ats silver:" not in out  # it read neither
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        ("dim_requisition", "run `hirestream run silver --source ats` first"),
+        ("dim_date", "exactly one generator run in _runs/, found none"),
+    ],
+)
+def test_run_gold_without_its_inputs(silver_lake: Lake, table: str, message: str) -> None:
+    result = runner.invoke(app, [*GOLD, "--tables", table])
+    assert result.exit_code == 1 and message in plain(result.output)
+    assert not silver_lake.exists(f"state/current/gold/{table}.json")
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--tables", "dim_date,dim_colour"], "no such gold table: dim_colour"),
+        (["--mode", "bulk"], "choose from incremental, full"),
+        (["--as-of", "yesterday"], "not an ISO-8601 time"),
+        (["--reprocess-days", "-1"], "-1 is not in the range x>=0"),
+    ],
+)
+def test_run_gold_rejects_bad_arguments(args: list[str], message: str) -> None:
+    result = runner.invoke(app, ["run", "gold", *args])
     assert result.exit_code == 2 and message in plain(result.output)
