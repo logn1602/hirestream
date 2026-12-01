@@ -166,21 +166,27 @@ def stream_source(spark: SparkSession) -> StreamSource:
         table=TABLE,
         schema=SCHEDULING_EVENTS_SCHEMA,
         quarantine_schema=quarantine_table_schema(PARTITION),
-        build=lambda lines, run: build(lines, rules, zones, run),
+        build=lambda lines, run, partitions: build(lines, rules, zones, run, partitions=partitions),
         partition=PARTITION,
     )
 
 
 def build(
-    lines: DataFrame, rules: SourceRules, zone_ids: tuple[str, ...], run: RunContext
+    lines: DataFrame,
+    rules: SourceRules,
+    zone_ids: tuple[str, ...],
+    run: RunContext,
+    *,
+    partitions: int | None = None,
 ) -> tuple[DataFrame, DataFrame]:
     """(silver rows, quarantine rows) for a batch of bronze lines from `Lake.read_lines`.
 
-    Rows are deduplicated within the batch: one per `event_id`, the earliest copy. Quarantine has
-    one row per rejected line, before deduplication, so every bad copy is accounted for.
+    Rows are deduplicated within the batch: one per `event_id`, the earliest copy, over
+    `partitions` tasks (`earliest_copy`). Quarantine has one row per rejected line, before
+    deduplication, so every bad copy is accounted for.
     """
     classified = classify(lines, rules, zone_ids)
-    return events(classified, run), quarantine(classified, run)
+    return events(classified, run, partitions=partitions), quarantine(classified, run)
 
 
 def classify(lines: DataFrame, rules: SourceRules, zone_ids: tuple[str, ...]) -> DataFrame:
@@ -258,10 +264,15 @@ def _check(fields: DataFrame, rules: SourceRules, zone_ids: tuple[str, ...]) -> 
     )
 
 
-def events(classified: DataFrame, run: RunContext) -> DataFrame:
+def events(classified: DataFrame, run: RunContext, *, partitions: int | None = None) -> DataFrame:
     """The kept lines as silver rows, one per event_id (the earliest copy), in schema order."""
     return kept_events(
-        classified, run, SCHEDULING_EVENTS_SCHEMA, event_ts="event_ts", partition=PARTITION
+        classified,
+        run,
+        SCHEDULING_EVENTS_SCHEMA,
+        event_ts="event_ts",
+        partition=PARTITION,
+        partitions=partitions,
     )
 
 

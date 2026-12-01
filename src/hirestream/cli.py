@@ -348,6 +348,9 @@ def run_silver(
     head = f"run_id={record.run_id} source={source} mode={record.mode}"
     typer.echo(f"{head} as_of={_iso(record.as_of)}{note}")
     typer.echo(_counts_line(record.counts))
+    if result.partitions is not None:
+        bronze = sum(f.size for f in record.objects) / 2**20
+        typer.echo(f"dedup: {result.partitions:,} partitions for {bronze:,.1f} MiB of bronze")
     touched = record.touched
     span = f" ({touched[0]} .. {touched[-1]})" if touched else ""
     typer.echo(

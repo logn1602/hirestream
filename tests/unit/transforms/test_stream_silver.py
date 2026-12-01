@@ -1,22 +1,29 @@
 """The stream silver runner on hand-made scheduling bronze. One module-scoped history drives most
 tests: three hourly batches, a late object, a retried run and a crashed one, then a bulk rebuild of
-the same bronze in a second lake. Each run is a dozen small Spark jobs, so runs are shared."""
+the same bronze in a second lake. Each run is a dozen small Spark jobs, so runs are shared.
+
+Bulk and incremental runs write through separate code (`_rebuild`, `_merge`), so the history
+records which one each run used: incremental runs equalling one bulk run is what keeps the two
+from drifting apart. Every run in it also runs with caching disabled (ADR-0019, amended
+2026-11-30)."""
 
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 from pyspark.sql import SparkSession
+from pyspark.sql.classic.dataframe import DataFrame as ClassicDataFrame
 
 from hirestream.transforms import silver_jobboard, silver_scheduling
 from hirestream.transforms.common import manifest, stream_silver
-from hirestream.transforms.common.lake import Lake, LakePaths
+from hirestream.transforms.common.lake import FileInfo, Lake, LakePaths
 from hirestream.transforms.common.lineage import RunContext, content_fingerprint
 from hirestream.transforms.common.manifest import BronzeChangedError, Mode
-from hirestream.transforms.common.stream_silver import SilverRun, StreamSource
+from hirestream.transforms.common.stream_silver import SilverRun, StreamSource, dedup_partitions
 from tests.unit.transforms.bronze import event_at, example, put_object, view_at
 
 H1 = datetime(2025, 3, 1, 10, tzinfo=UTC)
@@ -34,6 +41,25 @@ class History:
     keys: dict[str, str]
     runs: dict[str, SilverRun]
     fingerprints: dict[str, tuple[str, str]]  # moment -> (silver, quarantine)
+    writers: dict[str, tuple[str, ...]]  # run -> the writers it called: "bulk", "incremental"
+
+
+def refusing(why: str) -> Callable[..., NoReturn]:
+    def refuse(*args: object, **kwargs: object) -> NoReturn:
+        raise AssertionError(why)
+
+    return refuse
+
+
+refuse_to_cache = refusing("stream silver must not cache a frame (ADR-0019, amended 2026-11-30)")
+
+
+def recording(writer: Callable[..., Any], label: str, log: list[str]) -> Callable[..., Any]:
+    def recorded(*args: Any, **kwargs: Any) -> Any:
+        log.append(label)
+        return writer(*args, **kwargs)
+
+    return recorded
 
 
 def run(
@@ -57,6 +83,28 @@ def tables(lake: Lake, source: StreamSource) -> tuple[str, str]:
 
 @pytest.fixture(scope="module")
 def history(spark: SparkSession, tmp_path_factory: pytest.TempPathFactory) -> History:
+    with pytest.MonkeyPatch.context() as mp:
+        for method in ("persist", "cache"):
+            mp.setattr(ClassicDataFrame, method, refuse_to_cache)
+        with pytest.raises(AssertionError, match="must not cache"):
+            spark.range(1).cache()  # the guard bites the frames Spark really returns
+        log: list[str] = []
+        mp.setattr(stream_silver, "_rebuild", recording(stream_silver._rebuild, "bulk", log))
+        mp.setattr(stream_silver, "_merge", recording(stream_silver._merge, "incremental", log))
+        return _history(spark, tmp_path_factory, log)
+
+
+def _history(
+    spark: SparkSession, tmp_path_factory: pytest.TempPathFactory, log: list[str]
+) -> History:
+    writers: dict[str, tuple[str, ...]] = {}
+
+    def track(name: str, result: SilverRun) -> SilverRun:
+        """`result` as runs[name], noting the writers it called since the last run."""
+        writers[name] = tuple(log)
+        log.clear()
+        return result
+
     lake = Lake(spark, LakePaths.from_root(tmp_path_factory.mktemp("incremental")))
     source = silver_scheduling.stream_source(spark)
     e = {name: event_at(H1 + timedelta(minutes=5 * i)) for i, name in enumerate("abc", start=1)}
@@ -75,29 +123,31 @@ def history(spark: SparkSession, tmp_path_factory: pytest.TempPathFactory) -> Hi
         "h3": put_object(lake, H3, [e["d"]]),
     }
     runs = {
-        "r1": run(lake, source, "r1", "incremental", H1 + timedelta(hours=1)),
-        "r2": run(lake, source, "r2", "incremental", H2 + timedelta(hours=1)),
+        "r1": track("r1", run(lake, source, "r1", "incremental", H1 + timedelta(hours=1))),
+        "r2": track("r2", run(lake, source, "r2", "incremental", H2 + timedelta(hours=1))),
     }
     # An object lands in H1's prefix after r2 listed it, as Firehose can deliver late. Its mtime
     # is when it was written, so it is also the latest copy of anything it repeats.
     keys["late"] = put_object(lake, H1, [e["e"], e["c"]], part=1, arrived=H2 + timedelta(hours=1.5))
-    runs["r3"] = run(lake, source, "r3", "incremental", H3 + timedelta(hours=1), window=24)
-    runs["r3-retry"] = run(lake, source, "r3", "incremental", H3 + timedelta(hours=1), window=24)
+
+    def r3() -> SilverRun:
+        return run(lake, source, "r3", "incremental", H3 + timedelta(hours=1), window=24)
+
+    runs["r3"] = track("r3", r3())
+    runs["r3-retry"] = track("r3-retry", r3())
     fingerprints = {"before-crash": tables(lake, source)}
     # A crash after the writes but before the commit: no record, no touched file.
     lake.delete_tree(manifest.record_key(lake, source.name, "r3"))
     lake.delete_tree(lake.paths.state("touched_partitions", "r3"))
-    runs["r3-after-crash"] = run(
-        lake, source, "r3", "incremental", H3 + timedelta(hours=1), window=24
-    )
+    runs["r3-after-crash"] = track("r3-after-crash", r3())
     fingerprints["after-crash"] = tables(lake, source)
 
     bulk_root = Path(tmp_path_factory.mktemp("bulk"))
     shutil.copytree(Path(lake.paths.root.removeprefix("file:")) / "bronze", bulk_root / "bronze")
     bulk_lake = Lake(spark, LakePaths.from_root(bulk_root))
-    runs["b1"] = run(bulk_lake, source, "b1", "bulk", H3 + timedelta(hours=1))
+    runs["b1"] = track("b1", run(bulk_lake, source, "b1", "bulk", H3 + timedelta(hours=1)))
     fingerprints["bulk"] = tables(bulk_lake, source)
-    return History(lake, bulk_lake, source, e, keys, runs, fingerprints)
+    return History(lake, bulk_lake, source, e, keys, runs, fingerprints, writers)
 
 
 def test_each_run_takes_only_the_objects_it_has_not_seen(history: History) -> None:
@@ -161,8 +211,90 @@ def test_a_run_retried_after_a_crash_adds_nothing_twice(history: History) -> Non
 
 
 def test_incremental_runs_equal_one_bulk_run(history: History) -> None:
+    # Bulk writes through its own code, so this equality is what keeps the two from drifting.
+    assert history.writers["b1"] == ("bulk",)
+    incremental = ("r1", "r2", "r3", "r3-after-crash")
+    assert {history.writers[name] for name in incremental} == {("incremental",)}
+    assert history.writers["r3-retry"] == ()  # it had finished: nothing ran
     assert history.runs["b1"].record.counts["written"] == 5
     assert history.fingerprints["bulk"] == history.fingerprints["after-crash"]
+
+
+def test_bulk_counts_and_touches_everything_it_wrote(history: History) -> None:
+    b1 = history.runs["b1"]
+    assert b1.record.counts == {
+        "objects": 4,
+        "lines": 10,
+        "written": 5,
+        "duplicates": 3,
+        "quarantined": {"INVALID_ENUM": 1, "MALFORMED_JSON": 1},
+    }
+    assert b1.record.touched == (date(2025, 3, 1), date(2025, 3, 2))
+    assert history.bulk_lake.read_json(
+        history.bulk_lake.paths.state("touched_partitions", "b1", "scheduling.json")
+    )["event_dates"] == ["2025-03-01", "2025-03-02"]
+
+
+def test_the_merge_gives_the_session_its_settings_back(
+    spark: SparkSession, history: History
+) -> None:
+    # Incremental runs plan without constraint propagation, which ran the planner out of memory
+    # on these very batches (ADR-0019, amended 2026-11-30); the session keeps its own setting.
+    assert "r1" in history.runs
+    assert spark.conf.get("spark.sql.constraintPropagation.enabled") == "true"
+
+
+def test_a_setting_that_was_set_comes_back_after_the_merge(spark: SparkSession) -> None:
+    key = "spark.sql.constraintPropagation.enabled"
+    spark.conf.set(key, "true")
+    try:
+        with stream_silver._confs(spark, stream_silver.MERGE_CONFS):
+            assert spark.conf.get(key) == "false"
+        assert spark.conf.get(key) == "true"
+    finally:
+        spark.conf.unset(key)
+
+
+def test_each_run_reports_its_dedup_partitions(spark: SparkSession, history: History) -> None:
+    cores = spark.sparkContext.defaultParallelism  # these batches are far below 2 MiB
+    assert {r.partitions for name, r in history.runs.items() if name != "r3-retry"} == {cores}
+    assert history.runs["r3-retry"].partitions is None  # it ran nothing
+
+
+def test_dedup_partitions_follow_the_batchs_bronze_bytes() -> None:
+    def batch(*sizes: int) -> list[FileInfo]:
+        return [FileInfo(f"bronze/x/{i}.jsonl.gz", size, 0) for i, size in enumerate(sizes)]
+
+    mib = 1024 * 1024
+    assert 2 * mib == stream_silver.BYTES_PER_TASK
+    assert dedup_partitions(batch(), cores=10) == 10
+    assert dedup_partitions(batch(mib, mib), cores=1) == 1  # exactly 2 MiB
+    assert dedup_partitions(batch(mib, mib, 1), cores=1) == 2
+    # The seed-1602 batches measured in the ADR-0019 amendment, on 10 cores.
+    assert dedup_partitions(batch(112_982_733), cores=10) == 54  # job board, dev
+    assert dedup_partitions(batch(1_416_984_611), cores=10) == 676  # job board, full
+    assert dedup_partitions(batch(6_965_142), cores=10) == 10  # scheduling, dev
+    assert dedup_partitions(batch(66_077_217), cores=10) == 32  # scheduling, full
+
+
+def test_a_run_without_objects_commits_zeros_and_writes_nothing(
+    spark: SparkSession, tmp_path: Path
+) -> None:
+    lake = Lake(spark, LakePaths.from_root(tmp_path))
+    source = silver_scheduling.stream_source(spark)
+    modes: tuple[Mode, ...] = ("bulk", "incremental")
+    for mode in modes:
+        result = run(lake, source, f"empty-{mode}", mode, H1)
+        assert result.record.counts == {
+            "objects": 0,
+            "lines": 0,
+            "written": 0,
+            "duplicates": 0,
+            "quarantined": {},
+        }
+        assert result.record.touched == ()
+    assert not lake.exists(lake.paths.silver(source.table))
+    assert not lake.exists(lake.paths.quarantine(source.name))
 
 
 def test_a_null_partition_holds_lines_without_a_date(history: History) -> None:
@@ -204,7 +336,7 @@ def test_an_unexpected_bronze_key_stops_the_run(spark: SparkSession, tmp_path: P
 
 
 def test_the_job_board_runs_through_the_same_runner(
-    spark: SparkSession, tmp_path_factory: pytest.TempPathFactory
+    spark: SparkSession, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     lake = Lake(spark, LakePaths.from_root(tmp_path_factory.mktemp("jobboard")))
     source = silver_jobboard.stream_source(spark)
@@ -227,5 +359,6 @@ def test_the_job_board_runs_through_the_same_runner(
         Path(lake.paths.root.removeprefix("file:")) / "bronze",
         Path(bulk.paths.root.removeprefix("file:")) / "bronze",
     )
+    monkeypatch.setattr(stream_silver, "_merge", refusing("bulk must not merge"))
     run(bulk, source, "jb", "bulk", H3 + timedelta(hours=1))
     assert tables(bulk, source) == tables(lake, source)

@@ -170,14 +170,26 @@ def first_reason(
 
 
 def kept_events(
-    classified: DataFrame, run: RunContext, schema: StructType, *, event_ts: str, partition: str
+    classified: DataFrame,
+    run: RunContext,
+    schema: StructType,
+    *,
+    event_ts: str,
+    partition: str,
+    partitions: int | None = None,
 ) -> DataFrame:
     """The lines without a reason code as silver rows: one per event_id (the earliest copy), with
-    the run's lineage and `partition`, the UTC date of `event_ts`, in `schema`'s order."""
+    the run's lineage and `partition`, the UTC date of `event_ts`, in `schema`'s order.
+
+    Only the table's columns reach the deduplication, so the raw line never enters its shuffle.
+    `partitions` is passed on to `earliest_copy`.
+    """
     kept = classified.where(F.col("reason_code").isNull()).withColumns(
         {"schema_version": F.col("schema_version").cast("int"), partition: F.to_date(event_ts)}
     )
-    return with_run_lineage(earliest_copy(kept), run).select(*schema.fieldNames())
+    columns = [name for name in schema.fieldNames() if name in kept.columns]
+    deduplicated = earliest_copy(kept.select(*columns), partitions=partitions)
+    return with_run_lineage(deduplicated, run).select(*schema.fieldNames())
 
 
 def rejected_lines(
@@ -198,11 +210,21 @@ def rejected_lines(
     )
 
 
-def earliest_copy(rows: DataFrame, key: str = "event_id") -> DataFrame:
+def earliest_copy(
+    rows: DataFrame, key: str = "event_id", *, partitions: int | None = None
+) -> DataFrame:
     """One row per `key`: the copy that arrived first, then the lowest file key, then the lowest
-    line. Every copy of an event carries the same bytes, so this only picks the lineage."""
+    line. Every copy of an event carries the same bytes, so this only picks the lineage.
+
+    With `partitions`, the rows are first spread by `key` over that many tasks, so each task's
+    sort holds its share of the batch. Without it, Spark sizes the window's shuffle from the
+    session (`shuffle_partitions`, 8 locally), which put a dev batch of the job board through 8
+    sorts too big for a 1 GB heap (ADR-0019). An explicit count also keeps AQE from coalescing
+    the partitions again.
+    """
+    spread = rows if partitions is None else rows.repartition(partitions, key)
     order = Window.partitionBy(key).orderBy(ARRIVAL_TS, SOURCE_FILE, SOURCE_LINE)
-    ranked = rows.withColumn("_copy", F.row_number().over(order))
+    ranked = spread.withColumn("_copy", F.row_number().over(order))
     return ranked.where(F.col("_copy") == 1).drop("_copy")
 
 
