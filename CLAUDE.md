@@ -1,12 +1,12 @@
-# CLAUDE.md — HireStream
+# CLAUDE.md: HireStream
 
 ## Project
 HireStream is Shubh Dave's portfolio data-engineering project (GitHub: **logn1602**, repo `logn1602/hirestream`). It simulates the recruiting and internal-mobility systems of **Halcyon**, a fictional 25,000-person company, and builds the data platform behind them: multi-source event ingestion, a medallion lake (bronze/silver/gold), a Kimball warehouse, data-quality gates, WBR-style metrics, query tuning, and an AWS deployment via CDK.
 
 Sources of truth, in order:
-1. `docs/SPEC.md` — requirements and design. Read the sections a task references (§N) before touching code.
-2. `docs/PROGRESS.md` — task checklist, current state, session log. Update it in every task branch.
-3. `config/generator/base.yaml` — simulation parameters. Changing a probability, distribution, or calibration target requires an ADR.
+1. `docs/SPEC.md`: requirements and design. Read the sections a task references (§N) before touching code.
+2. `docs/PROGRESS.md`: task checklist, current state, session log. Update it in every task branch.
+3. `config/generator/base.yaml`: simulation parameters. Changing a probability, distribution, or calibration target requires an ADR.
 
 If the spec is wrong, ambiguous, or out of date (library versions, AWS APIs), stop and propose an ADR in `docs/decisions/` instead of silently deviating. Verify versions against official docs at build time rather than trusting memory.
 
@@ -18,20 +18,20 @@ If the spec is wrong, ambiguous, or out of date (library versions, AWS APIs), st
 
 ## Commands
 Created in T0.2; keep this list current as targets are added.
-- `make setup` — `uv sync` + `pre-commit install`
+- `make setup`: `uv sync` + `pre-commit install`
 - `make fmt` / `make lint` / `make test` / `make e2e`
-- `uv run pre-commit run --all-files` — every hook on the whole tree (first run builds hook envs)
-- `make up` / `make down` / `make ps` — local stack (needs `.env`: `cp .env.example .env`); ats-db `localhost:15432`, warehouse-db `localhost:15433`, Metabase `localhost:3000`
-- `make generate PRESET=tiny|dev|full [SEED=N]` — `hirestream generate backfill --overwrite`: **replaces** generated source data under `data/lake/` (HRIS in `bronze/hris/`, manifest, `ground_truth.json` and `generation_report.md` in `_runs/<run_id>/`)
-- `make calibrate PRESET=dev [SEEDS="1 2"]` — `hirestream generate calibrate`: backfills five seeds (default: `meta.seed` and the next four) into throwaway lakes and prints every calibration target per seed with its min and max; never touches `data/lake` or ats-db (ADR-0016)
-- `HIRESTREAM_FULL_LAKE=<lake root> uv run pytest -m full` — contracts checked on a full backfill's bronze lines (ADR-0017); ~11 min
+- `uv run pre-commit run --all-files`: every hook on the whole tree (first run builds hook envs)
+- `make up` / `make down` / `make ps`: the local stack (needs `.env`: `cp .env.example .env`); ats-db `localhost:15432`, warehouse-db `localhost:15433`, Metabase `localhost:3000`
+- `make generate PRESET=tiny|dev|full [SEED=N]` runs `hirestream generate backfill --overwrite`, which **replaces** generated source data under `data/lake/` (HRIS in `bronze/hris/`, manifest, `ground_truth.json` and `generation_report.md` in `_runs/<run_id>/`)
+- `make calibrate PRESET=dev [SEEDS="1 2"]` runs `hirestream generate calibrate`, which backfills five seeds (default: `meta.seed` and the next four) into throwaway lakes and prints every calibration target per seed with its min and max; it never touches `data/lake` or ats-db (ADR-0016)
+- `HIRESTREAM_FULL_LAKE=<lake root> uv run pytest -m full`: contracts checked on a full backfill's bronze lines (ADR-0017); ~11 min
 - `uv run hirestream run silver --source scheduling|jobboard --mode bulk`: rebuild `silver.scheduling_events` or `silver.jobboard_events` (+ quarantine, manifest) from all of that source's bronze, as a new version published when it finishes; without `--mode bulk`, process objects new in the 48 h before `--as-of` into the live version (ADR-0019, ADR-0020, ADR-0024; RUNBOOK "Versioned silver tables", "Silver from stream bronze")
-- `uv run --env-file .env hirestream run silver --source ats [--mode bulk]` — rebuild the five `silver.ats_*` tables from the current extract baseline (incremental: only when a new extract has arrived); needs `HIRESTREAM_PII_SALT` (ADR-0022; RUNBOOK "ATS silver", "PII salt")
+- `uv run --env-file .env hirestream run silver --source ats [--mode bulk]`: rebuild the five `silver.ats_*` tables from the current extract baseline (incremental: only when a new extract has arrived); needs `HIRESTREAM_PII_SALT` (ADR-0022; RUNBOOK "ATS silver", "PII salt")
 - `uv run --env-file .env hirestream run silver --source hris [--mode bulk]`: rebuild `silver.hris_snapshots` (+ quarantine) for each snapshot date with a new file, from that date's latest revision (`employees_YYYYMMDD_rN.csv.gz` supersedes); needs `HIRESTREAM_PII_SALT` (ADR-0023; RUNBOOK "HRIS silver")
-- `uv run --env-file .env hirestream ingest ats [--full]` — extract the ats-db into `bronze/ats/` by watermark; one write-once record per extract in `state/ats_watermarks/`; after `make generate` replaces the ats-db, `--full` starts a new baseline (ADR-0021; RUNBOOK "ATS extract")
+- `uv run --env-file .env hirestream ingest ats [--full]`: extract the ats-db into `bronze/ats/` by watermark; one write-once record per extract in `state/ats_watermarks/`; after `make generate` replaces the ats-db, `--full` starts a new baseline (ADR-0021; RUNBOOK "ATS extract")
 - `uv run hirestream run gold [--tables dim_date,dim_candidate]`: build gold tables (so far the four T2.6 dimensions, rebuilt in full), each into a new version published by `state/current/gold/<table>.json` after its key check; reads the generator's run manifest and the live ATS silver version, no salt; an open requisition's `days_open` counts to the extract's watermark, the data's newest change, so re-extracting the same data gives the same gold (ADR-0025; RUNBOOK "Gold dimensions")
 - `make pipeline PRESET=dev`
-- `make cloud-*` — billable; see guardrails below
+- `make cloud-*`: billable; see the guardrails below
 
 ## Session protocol (every task)
 1. Verify identity: `git var GIT_AUTHOR_IDENT` must show `logn1602 <90748064+logn1602@users.noreply.github.com>`, and `gh auth status` must show `logn1602`. If not, stop and tell Shubh.
@@ -71,4 +71,4 @@ Slash commands in `.claude/commands/` wrap this loop: `/next-task`, `/ship`, `/m
 - Tests: pytest; PySpark tests use the shared session fixture; slow tests are marked `slow`; coverage ≥ 85% on `src/hirestream` (infra excluded), enforced in CI from T2.15.
 
 ## Explain as you go
-Shubh has to defend every decision in interviews. End each task report with **What to understand**: the key concept, the alternative you rejected and why, and one likely interview question with a strong answer. Add durable items to `docs/TALKING_POINTS.md`. Log real problems you hit (symptom → root cause → fix) in `docs/NOTES.md` — honest, not polished.
+Shubh has to defend every decision in interviews. End each task report with **What to understand**: the key concept, the alternative you rejected and why, and one likely interview question with a strong answer. Add durable items to `docs/TALKING_POINTS.md`. Log real problems you hit (symptom → root cause → fix) in `docs/NOTES.md`, honestly and without polish.

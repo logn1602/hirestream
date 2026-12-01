@@ -117,7 +117,7 @@ acceptance by days-to-offer bucket (HT4), and no-starts.
 
 | Preset | Applications | Offers | Hires (internal) | No-starts | Backfill wall time | Peak memory |
 |---|---|---|---|---|---|---|
-| tiny | 3,881 | 50 | 15 (0) | 0 | ~5 s | — |
+| tiny | 3,881 | 50 | 15 (0) | 0 | ~5 s | not measured |
 | dev | 26,118 | 524 | 377 (82) | 14 | 37 s | 114 MB |
 
 - **Calibration gaps for T1.10** (dev):

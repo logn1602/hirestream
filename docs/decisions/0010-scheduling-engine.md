@@ -90,15 +90,15 @@ Building it also showed that, with the selection rule as written, HT1 cannot be 
 - **Pools:** rebuilt once per day from numpy arrays; a new hire can interview from their second
   day.
 
-**A — a trained pool.** `trained_share: 0.10` of employees are trained interviewers, a stable
+**A: a trained pool.** `trained_share: 0.10` of employees are trained interviewers, a stable
 trait drawn with popularity. Only they are picked. If no trained candidate accepts, any eligible
 employee steps in, and the req's hiring manager last.
 
-**B — a compounding penalty.** A candidate whose load is at or past the cap is accepted with
+**B: a compounding penalty.** A candidate whose load is at or past the cap is accepted with
 probability `over_cap_weight_multiplier`^(load − cap + 1). That is ×0.3 at the cap, ×0.09 one past
 it, and ×0.027 two past it. The multiplier is now validated to lie in (0, 1].
 
-**C — slowness spread over popularity.** Among trained interviewers, chronic slowness is assigned
+**C: slowness spread over popularity.** Among trained interviewers, chronic slowness is assigned
 by systematic sampling down the popularity ranking from a random start. Each interviewer is still
 slow with probability `chronic_slow_share`, but every popularity band holds its share of slow
 people. Untrained employees still draw slowness independently.

@@ -1,4 +1,4 @@
-# METRICS — HireStream
+# METRICS: HireStream
 
 **Source of truth** for metric definitions (SPEC §13). SQL lives in `sql/metrics/`. Weeks are ISO
 weeks (Monday start, UTC). Filled in T2.13; SPEC §13 is the starting draft.

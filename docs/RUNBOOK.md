@@ -1,4 +1,4 @@
-# RUNBOOK — HireStream
+# RUNBOOK: HireStream
 
 Alert → diagnosis → fix. Every DQ alert links to an anchor here. Anchors use the check ID
 (e.g. `#s-jb-01`).
@@ -145,7 +145,7 @@ bypass actors.
 - **Emergency disable** (admin only; re-enable straight after):
   `gh api -X PUT repos/logn1602/hirestream/rulesets/<id> -f enforcement=disabled`
 
-**Symptom:** every PR shows "Expected — Waiting for status to be reported" on a check and can't merge.
+**Symptom:** every PR shows a check as "Expected", with "Waiting for status to be reported", and can't merge.
 **Cause:** a CI job was renamed or removed, so the required check name never reports.
 **Fix:** rename a job in `ci.yml` and the context in `main.json` in the same PR, then reapply the
 ruleset once it merges. Adding a required check (e.g. `e2e-tiny` in T2.15, `infra` in T4.1) follows

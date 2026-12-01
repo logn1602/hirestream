@@ -93,7 +93,7 @@ the team manager. If the team has emptied by then, no req opens.
 - **Identity:**
   - IDs are `R` + 6 digits in open order (go-live reqs sorted by open date).
   - Titles come from a built-in word list per role family plus a level prefix
-    (Associate / — / Senior / Staff / Principal / Senior Principal).
+    (Associate, no prefix, Senior, Staff, Principal, Senior Principal).
   - Dates are kept per day. T1.6 adds times of day when it writes the ATS tables.
 - **Random stream:** the existing `requisitions` stream. Workforce and HRIS output are unchanged.
 
