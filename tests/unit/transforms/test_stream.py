@@ -1,3 +1,5 @@
+import re
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -5,15 +7,18 @@ from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
 from hirestream.transforms.common.event_rules import SourceRules
+from hirestream.transforms.common.lineage import ARRIVAL_TS, SOURCE_FILE, SOURCE_LINE
 from hirestream.transforms.common.quarantine import HRIS_PRECEDENCE, PRECEDENCE, ReasonCode
 from hirestream.transforms.common.stream import (
     contract_field,
+    earliest_copy,
     first_reason,
     flagged,
     invalid_values,
     known_zone_ids,
     read_contract_fields,
 )
+from tests.unit.transforms.plans import exchanges
 
 
 def test_first_reason_needs_a_check_for_every_code(spark: SparkSession) -> None:
@@ -51,6 +56,26 @@ def test_flagged_keeps_the_labels_of_true_flags(spark: SparkSession) -> None:
         [(F.lit(True), F.lit("a")), (F.lit(None), F.lit("b")), (F.lit(True), F.lit("c"))]
     )
     assert spark.range(1).select(labels, flagged([])).first() == (["a", "c"], [])
+
+
+def test_earliest_copy_sorts_each_share_of_an_explicit_shuffle(spark: SparkSession) -> None:
+    t0 = datetime(2025, 3, 1, tzinfo=UTC)
+    copies = spark.createDataFrame(
+        [
+            ("e1", t0 + timedelta(hours=1), "a", 1),
+            ("e1", t0, "z", 9),  # arrived first: wins over a lower file key
+            ("e2", t0, "a", 2),
+            ("e2", t0, "a", 1),  # same arrival and file: the lower line wins
+        ],
+        f"event_id string, {ARRIVAL_TS} timestamp, {SOURCE_FILE} string, {SOURCE_LINE} int",
+    )
+    kept = earliest_copy(copies, partitions=7)
+    # One shuffle, the explicit one: the window's distribution is satisfied by it, so Spark adds
+    # no shuffle of its own (whose size would come from the session's shuffle partitions).
+    [shuffle] = exchanges(kept)
+    assert re.search(r"hashpartitioning\(event_id#\d+, 7\), REPARTITION_BY_NUM", shuffle)
+    found = {(r.event_id, r[SOURCE_FILE], r[SOURCE_LINE]) for r in kept.collect()}
+    assert found == {("e1", "z", 9), ("e2", "a", 1)}
 
 
 def test_known_zone_ids_are_the_jvms_region_ids(spark: SparkSession) -> None:

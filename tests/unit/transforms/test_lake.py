@@ -6,12 +6,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pyspark.sql import SparkSession
+from pyspark.sql import Observation, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import DateType, LongType, StringType, StructField, StructType
 
 from hirestream.transforms.common.lake import LINE_SCHEMA, FileInfo, Lake, LakePaths
 from hirestream.transforms.common.lineage import ARRIVAL_TS, SOURCE_FILE, SOURCE_LINE
+from hirestream.transforms.common.observed import observed_metrics
 
 ARRIVAL_MS = 1_767_229_200_000  # 2026-01-01T01:00:00Z
 TABLE = StructType(
@@ -299,6 +300,18 @@ def test_write_partitioned_over_more_tasks_keeps_the_layout(
     assert [k.split("/")[2] for k in files] == [f"event_date={d}" for d in days]  # one file each
     part = spark.read.parquet(lake.paths.uri(files[0]))
     assert [r.event_id for r in part.collect()] == ["e11", "e12"]  # sorted within the file
+
+
+def test_write_partitioned_observes_the_rows_it_writes(spark: SparkSession, lake: Lake) -> None:
+    days = [date(2026, 1, 1), date(2026, 1, 2)]
+    df = spark.createDataFrame([("a", 1, days[0]), ("b", 2, days[1]), ("c", 3, days[1])], TABLE)
+    seen = Observation("written")
+    metrics = [F.count(F.lit(1)).alias("rows"), F.collect_set("event_date").alias("dates")]
+    lake.write_partitioned(
+        df, lake.paths.silver("events"), ["event_date"], ["event_id"], observe=(seen, metrics)
+    )
+    found = observed_metrics(seen, {"rows": 0, "dates": []})
+    assert found["rows"] == 3 and sorted(found["dates"]) == days
 
 
 def test_write_partitioned_needs_partition_columns(spark: SparkSession, lake: Lake) -> None:

@@ -283,6 +283,7 @@ class Lake:
         partition_by: Sequence[str],
         sort_by: Sequence[str] = (),
         tasks: int | None = None,
+        observe: tuple[Observation, Sequence[Column]] | None = None,
     ) -> None:
         """Replace the partitions `df` contains and leave every other partition alone.
 
@@ -291,15 +292,22 @@ class Lake:
         partitions: about one per table partition keeps each task's sort in memory. A few tasks
         holding many partitions each spill, and merging many spill files on a 1 GB heap ran it
         out of memory at the HRIS full preset (ADR-0023).
+
+        `observe` is (observation, metrics) over the rows as they are written. The metrics are
+        computed in the write's own tasks, which Spark applies once per successful task; one
+        observed before the write's shuffle would count again if that stage were re-run.
         """
         if not partition_by:
             raise ValueError("partition_by is empty: an overwrite would replace the whole table")
         spread = (
             df.repartition(*partition_by) if tasks is None else df.repartition(tasks, *partition_by)
         )
+        ordered = spread.sortWithinPartitions(*partition_by, *sort_by)
+        if observe is not None:
+            observation, metrics = observe
+            ordered = ordered.observe(observation, *metrics)
         (
-            spread.sortWithinPartitions(*partition_by, *sort_by)
-            .write.option("partitionOverwriteMode", "dynamic")  # per write, not only per session
+            ordered.write.option("partitionOverwriteMode", "dynamic")  # per write, not per session
             .mode("overwrite")
             .partitionBy(*partition_by)
             .parquet(self.paths.uri(key))

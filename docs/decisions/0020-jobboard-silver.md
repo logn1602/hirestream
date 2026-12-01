@@ -88,3 +88,6 @@ job (`fct_jobboard_event.is_suspected_bot`, T2.10).
   wrong unit is a contract break that should be seen in quarantine, not silently repaired.
 - **Rejected:** keeping `context` as a struct column. SPEC §9.2 asks for it flattened, and gold reads
   single columns.
+- **Amended 2026-11-30:** above tiny, the shared runner ran Spark's default 1 GB heap out of
+  memory, the job board first. It no longer caches, and bulk writes directly (ADR-0019's
+  amendment, with dev and full results).

@@ -76,6 +76,7 @@ from hirestream.transforms.common.manifest import (
     RunRecord,
     record_key,
 )
+from hirestream.transforms.common.observed import observed_metrics
 from hirestream.transforms.common.pii import PiiKey
 from hirestream.transforms.common.quarantine import (
     HRIS_PRECEDENCE,
@@ -310,8 +311,9 @@ def _rebuild(
         [PARTITION],
         [SOURCE_FILE, SOURCE_LINE],
     )
-    rows_written = _observed(written, ["rows"])["rows"]
-    quarantined = {c: n for c, n in _observed(reasons, [c.value for c in ReasonCode]).items() if n}
+    rows_written = int(observed_metrics(written, {"rows": 0})["rows"])
+    every = observed_metrics(reasons, dict.fromkeys((c.value for c in ReasonCode), 0))
+    quarantined = {c: int(n) for c, n in every.items() if n}
     counts = {
         "lines": data_lines,
         "written": rows_written,
@@ -319,16 +321,6 @@ def _rebuild(
         "quarantined": quarantined,
     }
     return counts, headers
-
-
-def _observed(observation: Observation, names: Sequence[str]) -> dict[str, int]:
-    """An observation's counts after its write, zeros when the write saw no rows. For some
-    plans with no input rows, Spark 4.1.1 reports an empty metrics row with no schema, and
-    `Observation.get` then fails an assertion instead of returning zeros (ADR-0023)."""
-    metrics = observation._jo  # set by `observe`; the public API has no emptiness check
-    if metrics is not None and metrics.getRow().length() == 0:
-        return dict.fromkeys(names, 0)
-    return {name: int(observation.get[name] or 0) for name in names}
 
 
 def _headers(lines: DataFrame, read: Sequence[SnapshotFile]) -> tuple[dict[str, Header], int]:

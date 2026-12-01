@@ -217,8 +217,114 @@ Probing Spark 4.1.1 on 2026-11-02 found the following:
 - **T3.2/T3.3:** Airflow passes `--run-id` and `--as-of`. A retried task reuses its run id, so it
   either does nothing or completes the crashed attempt.
 
+## Amendment (2026-11-30): runs within Spark's default 1 GB heap
+How a run executes changed; what it writes did not. The bulk and incremental runs above still
+produce the same tables, and the runner's tests check that.
+
+### Problem
+The first runs above tiny, in bulk on Spark's default 1 GB local heap (seed 1602, main at
+`726d13f`), mostly ran out of memory:
+
+| | dev | full |
+|---|---|---|
+| scheduling | finished, 35 s | out of memory after 67 s |
+| job board | out of memory after 92 s | out of memory after 30 s |
+
+- **Where:** the job board's dev stack ends in `UnsafeSorterSpillReader.<init>` under
+  `WindowGroupLimitExec`: the dedup window's sort, opening its spill files to merge them.
+  Scheduling's full stack ends in `columnar.STRING.extract`, reading the cache.
+- **Why:** the runner cached the raw lines, the rows and the rejects (`MEMORY_AND_DISK`) so that
+  each was computed once for its ten or so actions. The cached blocks took the heap the dedup
+  sorts needed. The window's shuffle had the session's 8 partitions, so 8 sorts held a whole
+  batch between them, spilled into many files, and merging those allocates a 1 MB read buffer
+  per file that Spark's memory manager doesn't count. ADR-0023 found the same at HRIS dev.
+
+### Decision
+1. **Nothing is cached.** Each job reads the batch's bronze again.
+2. **Bulk writes directly.** The tables were just deleted, so the anti-join has nothing to merge
+   against: the rows go straight into silver and the rejected lines straight into quarantine, in
+   two jobs that each read bronze once. Through the merge, uncached, it would be six.
+3. **Counts are observed metrics** of jobs that run anyway (`stream_silver._counts`).
+   - The line count is observed on the rows' first job; written rows, touched dates
+     (`collect_set`) and counts per reason are observed at the writes, in the write's own tasks,
+     which Spark applies once per successful task. Duplicates are still lines - written -
+     quarantined.
+   - **Known limit:** the line count is observed before a shuffle, so a re-run map stage would
+     count its lines again. Local runs don't re-run stages; on EMR an executor lost mid-job could
+     (T4.3).
+4. **The dedup window gets an explicit exchange,** `repartition(n, event_id)`, with
+   n = max(cores, ⌈bronze bytes / 2 MiB⌉), and only the table's columns enter it (the raw line is
+   dropped first). The bulk silver write uses n tasks too. Measured on 10 cores:
+
+   | | bronze (gzip) | lines | gzip bytes a line | n | lines a task |
+   |---|--:|--:|--:|--:|--:|
+   | scheduling, dev | 6,965,142 | 58,211 | 119.7 | 10 (cores) | 5,821 |
+   | scheduling, full | 66,077,217 | 780,880 | 84.6 | 32 | 24,402 |
+   | job board, dev | 112,982,733 | 1,795,141 | 62.9 | 54 | 33,243 |
+   | job board, full | 1,416,984,611 | 22,507,977 | 63.0 | 676 | 33,296 |
+
+   The job board's lines compress the same at both sizes, so a task sorts about 33,000 rows at
+   either. Scheduling's objects are small (7 lines each at dev), so they compress worse, and the
+   same rule gives it smaller tasks, never larger ones.
+5. **The incremental merge plans without constraint propagation**
+   (`spark.sql.constraintPropagation.enabled=false`, for the merge's jobs only).
+   - Uncached, the merge's union of a partition's rows with the batch's new rows plans through
+     the classification's dozens of aliased checks. Inferring constraints across that union grew
+     without bound: it ran a 4 GB heap out of memory on a four-line batch. With the flag off,
+     the same run took 10 s, 1.5 s of it in the optimizer.
+   - The flag only stops the optimizer from adding filters it would have inferred, so results
+     can't change. Bulk has no union and plans in 0.7 s with it on.
+
+### Results
+Bulk, Spark's default 1 GB heap, seed 1602, on a 10-core Mac. Written and quarantined equal the
+ground truth (`expected_silver_events`, `expected_quarantine`) in every row. Heap is in use after
+a collection, the highest after any and after a mixed one; the second is the nearer to live data.
+
+| | lines | written | quarantined | duplicates | n | time | heap: any | heap: mixed | full GCs |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| scheduling, dev | 58,211 | 57,301 | 77 | 833 | 10 | 30 s | 870 MB | 329 MB | 0 |
+| scheduling, full | 780,880 | 768,413 | 954 | 11,513 | 32 | 151 s | 988 MB | 517 MB | 0 |
+| job board, dev | 1,795,141 | 1,766,720 | 1,772 | 26,649 | 54 | 221 s | 915 MB | 578 MB | 0 |
+| job board, full | 22,507,977 | 22,153,165 | 22,767 | 332,045 | 676 | 5,389 s | 918 MB | 827 MB | 1 |
+
+- **The one full collection,** in the job board's full run, left 173 MB in use: the heap was
+  full of garbage, not of live data.
+- **Duplicates** are lines - written - quarantined. The ground truth's duplicate counts are
+  higher by 1, 30, 60 and 687, because it counts a malformed copy of an event both as a
+  duplicate and as quarantined. That is the generator's to fix.
+- **The merge at size:** after the dev bulk runs, an incremental replay of the last 48 h with the
+  bulk record removed (as after a crash) wrote nothing, counted every line as a duplicate or a
+  reject, and left both tables' fingerprints unchanged: scheduling's 27 objects in 6.7 s, the job
+  board's 48 in 8.4 s.
+
+### Alternatives considered
+- **Raise `driver_memory`.** Rejected, as in ADR-0023: it hides the plan's problem until the next
+  size up, and EMR's executors are bounded too.
+- **Cache on disk only, or checkpoint.** Rejected. It keeps every line off the heap, but it is
+  still a copy of the whole batch, and bulk would still pay the merge's six actions. Writing
+  directly is less work and less code.
+- **Let adaptive execution size the shuffle.** Rejected. It coalesces toward 64 MB of shuffle
+  data a partition, which is what starved the sorts. An explicit count is never coalesced.
+- **Turn constraint propagation off for the whole session.** Rejected: only the merge needs it,
+  and other jobs keep the filters it infers.
+
+### Consequences
+- **Two writers:** bulk and incremental now run different code. The runner's history test
+  records which writer each run used and checks that incremental runs equal one bulk run, which
+  is what keeps them from drifting.
+- **The CLI prints n:** `dedup: 676 partitions for 1,351.3 MiB of bronze`.
+- **Known cost, not memory:** the job board takes 221 s at dev and 90 min at full.
+  - Spark's event log puts nearly all of it in the two jobs' classification stages, at 480 to
+    700 µs of CPU a line, far more than one JSON parse.
+  - The optimized filter that keeps or rejects lines carries the reason code's whole expression,
+    with `parseJson` in it 133 times.
+  - Neither filter pushdown nor constraint propagation puts it there: excluding either or both
+    changed neither the copies nor the time (184 to 226 s at dev).
+  - It predates this change (T2.3's tiny bulk took 193 s). Finding what does inline it, and
+    keeping the filters from it, is a follow-up.
+
 ## References
 - `docs/SPEC.md` §7, §8, §9.1, §9.2, §12.2, §20
-- ADR-0011, ADR-0012, ADR-0014 §5, ADR-0015, ADR-0018
+- ADR-0011, ADR-0012, ADR-0014 §5, ADR-0015, ADR-0018, ADR-0023
 - Spark 4.1 SQL functions: `try_parse_json`, `try_variant_get`, `try_to_timestamp`,
   `to_utc_timestamp`

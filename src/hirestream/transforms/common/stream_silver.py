@@ -1,40 +1,62 @@
-"""Running a stream source's silver job: discovery, the merge, and the run's records (ADR-0019).
+"""Running a stream source's silver job: discovery, the writes, and the run's records (ADR-0019).
 
 A run, in order:
 1. If its manifest record exists, it already finished: make sure its touched-partitions file
    exists, and stop.
 2. Bulk only: delete the source's silver table, quarantine and manifest, which a rebuild replaces.
-3. Discover new objects, read their lines once, and build rows and quarantine rows.
-4. Silver: anti-join the batch's rows against the rows already in the partitions they fall in,
-   then rewrite only the partitions that gained a row. A row already in silver wins.
-5. Quarantine: the same, keyed on the line (`_source_file`, `_source_line`).
-6. Commit the manifest record (objects, counts, touched partitions), then write the touched
+3. Discover new objects, and build rows and quarantine rows from their lines.
+4. Bulk: write the rows and the quarantine rows straight into the emptied tables, one job each.
+   Incremental: anti-join the batch's rows against the rows already in the partitions they fall
+   in, then rewrite only the partitions that gained a row (a row already in silver wins); the
+   same for quarantine, keyed on the line (`_source_file`, `_source_line`).
+5. Commit the manifest record (objects, counts, touched partitions), then write the touched
    partitions file from it.
 
-A crash before step 6 leaves no record, so a retry processes the objects again. The merges make
+A crash before step 5 leaves no record, so a retry processes the objects again. The merges make
 that harmless: nothing is added twice, and the touched set is a function of the batch.
+
+Nothing is cached: caching the lines and the rows built from them ran Spark's default 1 GB heap
+out of memory on the job board's dev batch. Every job reads the batch's bronze again instead, so
+bulk writes each table in one job, and the counts are observed metrics of jobs that run anyway
+(ADR-0019, amended 2026-11-30).
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import math
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from functools import reduce
-from typing import Any
+from typing import Any, Final
 
-from pyspark import StorageLevel
-from pyspark.sql import Column, DataFrame
+from pyspark.sql import Column, DataFrame, Observation, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import StructType
 
 from hirestream.transforms.common import manifest
-from hirestream.transforms.common.lake import Lake
+from hirestream.transforms.common.lake import FileInfo, Lake
 from hirestream.transforms.common.lineage import SOURCE_FILE, SOURCE_LINE, RunContext
 from hirestream.transforms.common.manifest import Mode, RunRecord
+from hirestream.transforms.common.observed import observed_metrics
+from hirestream.transforms.common.quarantine import ReasonCode
 
-Build = Callable[[DataFrame, RunContext], tuple[DataFrame, DataFrame]]
-_SPILL = StorageLevel.MEMORY_AND_DISK
+# (lines, run, dedup partitions) -> (rows deduplicated within the batch, quarantine rows)
+Build = Callable[[DataFrame, RunContext, int], tuple[DataFrame, DataFrame]]
+
+# Bronze bytes per task of the deduplication's sort. Job board bronze is 63 gzip bytes a line at
+# both dev and full, so a task sorts about 33,000 rows: its share of a 1 GB heap with 10 tasks
+# running (ADR-0019, amended 2026-11-30).
+BYTES_PER_TASK: Final = 2 * 1024 * 1024
+
+# The incremental merge unions a partition's rows with the batch's new rows, whose lineage runs
+# back, uncached, through the classification's dozens of aliased checks. Inferring constraints
+# across that union grew without bound: it ran even a 4 GB heap out of memory planning a
+# four-line batch. Off, the optimizer only skips filters it would have inferred, so results are
+# the same (ADR-0019, amended 2026-11-30). Bulk has no union and plans in under a second with it on.
+MERGE_CONFS: Final[Mapping[str, str]] = {"spark.sql.constraintPropagation.enabled": "false"}
 
 
 @dataclass(frozen=True)
@@ -45,7 +67,7 @@ class StreamSource:
     table: str  # the silver table, e.g. "scheduling_events"
     schema: StructType  # the silver table, partition column last
     quarantine_schema: StructType  # the quarantine table, partition column last
-    build: Build  # lines -> (rows deduplicated within the batch, quarantine rows)
+    build: Build
     key: str = "event_id"
     partition: str = "event_date"
 
@@ -54,6 +76,24 @@ class StreamSource:
 class SilverRun:
     record: RunRecord
     skipped: bool  # the run had already finished: nothing was done
+    partitions: int | None = None  # the deduplication's tasks; None when skipped
+
+
+@dataclass(frozen=True)
+class _Batch:
+    """A batch's rows and quarantine rows, built twice from the same lines so that only the rows'
+    jobs carry the line count."""
+
+    rows: DataFrame
+    rejected: DataFrame
+    lines: Observation  # the lines read, filled by the first job that runs the rows
+    partitions: int
+
+
+def dedup_partitions(objects: Sequence[FileInfo], cores: int) -> int:
+    """How many tasks the deduplication's sort is spread over: one per BYTES_PER_TASK of the
+    batch's bronze, and at least one per core."""
+    return max(cores, math.ceil(sum(f.size for f in objects) / BYTES_PER_TASK))
 
 
 def run(
@@ -78,16 +118,12 @@ def run(
         ):
             lake.delete_tree(key)
     objects = manifest.discover(lake, source.name, mode=mode, as_of=as_of, window=window)
-    # Bronze is read once, and the batch's rows and rejects are computed once: each is used by
-    # several actions (dates, anti-join, count, write).
-    lines = lake.read_lines([f.key for f in objects]).persist(_SPILL)
-    rows, rejected = source.build(lines, run_context)
-    rows, rejected = rows.persist(_SPILL), rejected.persist(_SPILL)
-    try:
-        counts, touched = _merge(lake, source, lines, rows, rejected)
-    finally:
-        for df in (rows, rejected, lines):
-            df.unpersist()
+    partitions = dedup_partitions(objects, lake.spark.sparkContext.defaultParallelism)
+    counts: dict[str, Any] = {"lines": 0, "written": 0, "duplicates": 0, "quarantined": {}}
+    touched: tuple[date, ...] = ()
+    if objects:
+        batch = _batch(lake, source, objects, run_context, partitions)
+        counts, touched = (_rebuild if mode == "bulk" else _merge)(lake, source, batch)
     record = RunRecord(
         run_id=run_context.run_id,
         source=source.name,
@@ -99,44 +135,100 @@ def run(
     )
     lake.write_new_json(committed, record.to_json())  # the commit point
     _write_touched(lake, source, record)
-    return SilverRun(record, skipped=False)
+    return SilverRun(record, skipped=False, partitions=partitions)
+
+
+def _batch(
+    lake: Lake,
+    source: StreamSource,
+    objects: Sequence[FileInfo],
+    run_context: RunContext,
+    partitions: int,
+) -> _Batch:
+    lines = lake.read_lines([f.key for f in objects])
+    seen = _observation(source, "lines")
+    counted = lines.observe(seen, F.count(F.lit(1)).alias("lines"))
+    rows, _ = source.build(counted, run_context, partitions)
+    _, rejected = source.build(lines, run_context, partitions)
+    return _Batch(rows, rejected, seen, partitions)
+
+
+def _rebuild(
+    lake: Lake, source: StreamSource, batch: _Batch
+) -> tuple[dict[str, Any], tuple[date, ...]]:
+    """Bulk: the tables are empty, so the rows and the quarantine rows go straight in."""
+    written = _observation(source, "rows")
+    lake.write_partitioned(
+        batch.rows,
+        lake.paths.silver(source.table),
+        [source.partition],
+        [source.key],
+        tasks=batch.partitions,  # a few dates a task; Spark's 8 would sort a whole batch in 8
+        observe=(
+            written,
+            [F.count(F.lit(1)).alias("rows"), F.collect_set(source.partition).alias("dates")],
+        ),
+    )
+    reasons = _observation(source, "rejects")
+    lake.write_partitioned(
+        batch.rejected,
+        lake.paths.quarantine(source.name),
+        [source.partition],
+        [SOURCE_FILE, SOURCE_LINE],
+        observe=(reasons, _by_reason()),
+    )
+    rows = observed_metrics(written, {"rows": 0, "dates": []})
+    dates = sorted(d for d in rows["dates"] if d is not None)
+    return _counts(batch, rows["rows"], reasons), tuple(dates)
 
 
 def _merge(
-    lake: Lake, source: StreamSource, lines: DataFrame, rows: DataFrame, rejected: DataFrame
+    lake: Lake, source: StreamSource, batch: _Batch
 ) -> tuple[dict[str, Any], tuple[date, ...]]:
-    batch_dates = _dates(rows, source.partition)
+    """Incremental: add what silver and quarantine don't have yet."""
+    with _confs(lake.spark, MERGE_CONFS):
+        return _merge_batch(lake, source, batch)
+
+
+def _merge_batch(
+    lake: Lake, source: StreamSource, batch: _Batch
+) -> tuple[dict[str, Any], tuple[date, ...]]:
+    batch_dates = _dates(batch.rows, source.partition)  # the first job on the rows
     new_rows = _add(
         lake,
         lake.paths.silver(source.table),
         source.schema,
-        rows,
+        batch.rows,
         on=[source.key],
         partition=source.partition,
         sort_by=[source.key],
         dates=batch_dates,
     )
-    quarantined = {
-        r.reason_code: int(r["count"]) for r in rejected.groupBy("reason_code").count().collect()
-    }
+    reasons = _observation(source, "rejects")
+    rejected_dates = _dates(batch.rejected.observe(reasons, *_by_reason()), source.partition)
     _add(
         lake,
         lake.paths.quarantine(source.name),
         source.quarantine_schema,
-        rejected,
+        batch.rejected,
         on=[SOURCE_FILE, SOURCE_LINE],
         partition=source.partition,
         sort_by=[SOURCE_FILE, SOURCE_LINE],
-        dates=_dates(rejected, source.partition),
+        dates=rejected_dates,
     )
-    read = lines.count()
-    counts = {
+    return _counts(batch, new_rows, reasons), tuple(d for d in batch_dates if d is not None)
+
+
+def _counts(batch: _Batch, written: int, reasons: Observation) -> dict[str, Any]:
+    read = observed_metrics(batch.lines, {"lines": 0})["lines"]
+    every = observed_metrics(reasons, dict.fromkeys((code.value for code in ReasonCode), 0))
+    quarantined = {code: n for code, n in sorted(every.items()) if n}
+    return {
         "lines": read,
-        "written": new_rows,
-        "duplicates": read - sum(quarantined.values()) - new_rows,
-        "quarantined": dict(sorted(quarantined.items())),
+        "written": written,
+        "duplicates": read - sum(quarantined.values()) - written,
+        "quarantined": quarantined,
     }
-    return counts, tuple(d for d in batch_dates if d is not None)
 
 
 def _add(
@@ -156,16 +248,38 @@ def _add(
         return 0
     existing = lake.read_parquet(key, schema).where(_in(F.col(partition), dates))
     new = batch.join(existing.select(*on), on=on, how="left_anti").select(*schema.fieldNames())
-    new = new.persist(_SPILL)
+    added = Observation(f"stream-added-{uuid.uuid4().hex}")
+    gained = _dates(new.observe(added, F.count(F.lit(1)).alias("rows")), partition)
+    if not gained:
+        return 0
+    keep = existing.where(_in(F.col(partition), gained))
+    tasks = max(len(gained), lake.spark.sparkContext.defaultParallelism)  # about one per date
+    lake.write_partitioned(keep.unionByName(new), key, [partition], sort_by, tasks=tasks)
+    return int(observed_metrics(added, {"rows": 0})["rows"])
+
+
+@contextmanager
+def _confs(spark: SparkSession, confs: Mapping[str, str]) -> Iterator[None]:
+    """Runtime SQL settings for the jobs planned inside, then whatever was there before."""
+    before = {key: spark.conf.get(key, None) for key in confs}
+    for key, value in confs.items():
+        spark.conf.set(key, value)
     try:
-        added = new.count()
-        if added:
-            gained = _dates(new, partition)
-            keep = existing.where(_in(F.col(partition), gained))
-            lake.write_partitioned(keep.unionByName(new), key, [partition], sort_by)
+        yield
     finally:
-        new.unpersist()
-    return added
+        for key, previous in before.items():
+            if previous is None:
+                spark.conf.unset(key)
+            else:
+                spark.conf.set(key, previous)
+
+
+def _observation(source: StreamSource, what: str) -> Observation:
+    return Observation(f"{source.name}-{what}-{uuid.uuid4().hex}")
+
+
+def _by_reason() -> list[Column]:
+    return [F.count_if(F.col("reason_code") == code.value).alias(code.value) for code in ReasonCode]
 
 
 def _dates(df: DataFrame, partition: str) -> list[date | None]:

@@ -136,19 +136,22 @@ def stream_source(spark: SparkSession) -> StreamSource:
         table=TABLE,
         schema=JOBBOARD_EVENTS_SCHEMA,
         quarantine_schema=quarantine_table_schema(PARTITION),
-        build=lambda lines, run: build(lines, rules, run),
+        build=lambda lines, run, partitions: build(lines, rules, run, partitions=partitions),
         partition=PARTITION,
     )
 
 
-def build(lines: DataFrame, rules: SourceRules, run: RunContext) -> tuple[DataFrame, DataFrame]:
+def build(
+    lines: DataFrame, rules: SourceRules, run: RunContext, *, partitions: int | None = None
+) -> tuple[DataFrame, DataFrame]:
     """(silver rows, quarantine rows) for a batch of bronze lines from `Lake.read_lines`.
 
-    Rows are deduplicated within the batch: one per `event_id`, the earliest copy. Quarantine has
-    one row per rejected line, before deduplication, so every bad copy is accounted for.
+    Rows are deduplicated within the batch: one per `event_id`, the earliest copy, over
+    `partitions` tasks (`earliest_copy`). Quarantine has one row per rejected line, before
+    deduplication, so every bad copy is accounted for.
     """
     classified = classify(lines, rules)
-    return events(classified, run), quarantine(classified, run)
+    return events(classified, run, partitions=partitions), quarantine(classified, run)
 
 
 def classify(lines: DataFrame, rules: SourceRules) -> DataFrame:
@@ -205,10 +208,15 @@ def _epoch_floor(rules: SourceRules) -> int:
     return int(minimum)
 
 
-def events(classified: DataFrame, run: RunContext) -> DataFrame:
+def events(classified: DataFrame, run: RunContext, *, partitions: int | None = None) -> DataFrame:
     """The kept lines as silver rows, one per event_id (the earliest copy), in schema order."""
     return kept_events(
-        classified, run, JOBBOARD_EVENTS_SCHEMA, event_ts="event_ts_utc", partition=PARTITION
+        classified,
+        run,
+        JOBBOARD_EVENTS_SCHEMA,
+        event_ts="event_ts_utc",
+        partition=PARTITION,
+        partitions=partitions,
     )
 
 

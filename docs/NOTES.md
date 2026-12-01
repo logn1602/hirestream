@@ -695,3 +695,47 @@ Entry template:
   expensive expression in the physical plan (`executedPlan().toString()`) instead of trusting
   the code to say how often it runs. Stream silver still caches its lines; T2.15's `make
   pipeline PRESET=dev` will show whether it needs the same treatment.
+
+## 2026-11-30: stream silver ran out of memory above tiny (T2.3 fix)
+- **Symptom:** the first runs of stream silver above tiny, in bulk on Spark's default 1 GB heap.
+  At dev the job board died after 92 s with `OutOfMemoryError: Java heap space`; at full, on
+  main, the job board died after 30 s and scheduling after 67 s. Only scheduling at dev
+  finished, and its heap came close to full between collections. Stream silver had only ever
+  been run at tiny (ADR-0019, ADR-0020); T2.5's note above flagged the risk.
+- **Where:** the job board's dev stack ended in `UnsafeSorterSpillReader.<init>` under
+  `WindowGroupLimitExec`: the dedup window's sort opening its spill files, in the first action,
+  which builds the caches. In the GC log, young collections at 984 to 997 MB freed almost
+  nothing; the thread gave up after its GCLocker retries, and a full collection 50 ms later got
+  the heap down to 682 MB. On the code before #28 the same run failed sooner (18 s), while
+  building the cache, so #28's line numbering had only moved the failure.
+- **Root cause:** the HRIS pattern again. The runner cached the raw lines, the rows and the
+  rejects, and the cached blocks took the heap the dedup sorts needed. The window's shuffle had
+  the session's 8 partitions, so 8 sorts held a whole batch, spilled into many files, and the
+  merge's read buffers (1 MB a file, uncounted by Spark's memory manager) did the rest.
+- **Fix:** no cache; bulk writes each table in one job straight from bronze; counts from
+  observed metrics; `repartition(n, event_id)` before the window with n = one task per 2 MiB of
+  the batch's bronze (54 for the job board at dev, 676 at full); the bulk write over n tasks.
+- **The fix broke the planner:** with nothing cached, the incremental merge's union planned
+  through the whole classification, and a four-line unit test ran the heap out of memory, even
+  at 4 GB. The stack was all `transformUp`: an optimizer rule rewriting ever-larger expressions.
+  With `spark.sql.constraintPropagation.enabled=false` the same run took 10 s, and
+  `RuleExecutor.dumpTimeSpent()` put the optimizer at 1.5 s.
+  Constraint propagation infers filters from every alias and predicate, and across a union of
+  the classification's dozens of aliased checks it grew without bound. The merge now sets it for
+  its own jobs; bulk, with no union, plans in 0.7 s with it on.
+- **Results:** both sources finish at dev and full on the 1 GB heap, written and quarantined
+  equal to the ground truth: scheduling in 30 s and 151 s, the job board in 221 s and 5,389 s.
+  No full collection ran except one in the job board's full run, which left 173 MB in use. An
+  incremental replay of dev's last 48 h, as after a crash, wrote nothing and left both tables'
+  fingerprints unchanged.
+- **Also found, not fixed:** the job board's 90 minutes at full.
+  - The event log puts it in the classification stages, at 480 to 700 µs of CPU a line.
+  - The optimized filter that keeps or rejects lines carries the reason code's whole
+    expression, with 133 copies of the JSON parse.
+  - My first guess was filter pushdown, as with HRIS's split. Excluding pushdown, constraint
+    propagation, or both changed neither the copies nor the time (184 to 226 s at dev), so
+    neither is the cause. Spark's plan change log truncates plans this size, so it can't name
+    the rule either. A follow-up.
+- **Lesson:** a cache is also a plan boundary. Removing one makes every action plan the whole
+  lineage, and the optimizer has its own memory limits: test the uncached plan on the smallest
+  input too, not only the largest.

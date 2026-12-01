@@ -11,7 +11,7 @@ from pyspark.sql import SparkSession
 from hirestream.contracts import load_contract
 from hirestream.transforms.common.event_rules import SourceRules
 from hirestream.transforms.common.lake import LINE_SCHEMA
-from hirestream.transforms.common.lineage import RunContext
+from hirestream.transforms.common.lineage import INGESTED_AT, RUN_ID, RunContext
 from hirestream.transforms.common.quarantine import PRECEDENCE, ReasonCode
 from hirestream.transforms.silver_jobboard import (
     BRONZE,
@@ -27,6 +27,7 @@ from hirestream.transforms.silver_jobboard import (
 )
 from tests.unit.transforms.bronze import DROP, epoch_ms, jobboard_example
 from tests.unit.transforms.cases import Cases, Line, Result, json_text, rejected, rows_of
+from tests.unit.transforms.plans import exchanges, input_columns
 
 RULES = SourceRules.load(SOURCE)
 RUN = RunContext("run-1", datetime(2026, 1, 1, tzinfo=UTC))
@@ -61,6 +62,19 @@ def test_rows_have_the_silver_schema(spark: SparkSession) -> None:
     expected = [(f.name, f.dataType) for f in JOBBOARD_EVENTS_SCHEMA.fields]
     assert [(f.name, f.dataType) for f in built.schema.fields] == expected
     assert tuple(quarantined.columns) == QUARANTINE_COLUMNS
+
+
+def test_only_the_tables_columns_enter_the_dedup_shuffle(spark: SparkSession) -> None:
+    line = (json_text(example("job_view")), "bronze/jobboard/a.jsonl.gz", 1, RUN.started_at)
+    built, _ = build(spark.createDataFrame([line], LINE_SCHEMA), RULES, RUN, partitions=7)
+    [shuffle] = [b for b in exchanges(built) if "REPARTITION_BY_NUM" in b]
+    assert "hashpartitioning(event_id#" in shuffle and ", 7)" in shuffle
+    # Not the raw line (about 520 bytes a line at dev) or the reason columns: only what silver
+    # keeps, before the run's lineage is stamped on.
+    assert set(input_columns(shuffle)) == set(JOBBOARD_EVENTS_SCHEMA.fieldNames()) - {
+        RUN_ID,
+        INGESTED_AT,
+    }
 
 
 END_OF_FEBRUARY = datetime(2025, 2, 28, 23, 59, 59, 999_000, tzinfo=UTC)

@@ -301,8 +301,9 @@ def test_run_silver_builds_scheduling_and_skips_a_finished_run(silver_lake: Lake
     assert "run_id=cli-1 source=scheduling mode=bulk as_of=2025-03-02T00:00:00Z" in out
     assert "lines: 2 · written: 1 · duplicates: 0 · quarantined: 1 (MALFORMED_JSON 1)" in out
     assert "touched: 1 event_date partition (2025-03-01 .. 2025-03-01)" in out
+    assert re.search(r"dedup: \d+ partitions for 0\.0 MiB of bronze", out)
     again = plain(runner.invoke(app, [*SILVER, "--mode", "bulk", "--run-id", "cli-1"]).output)
-    assert "(already finished: nothing to do)" in again
+    assert "(already finished: nothing to do)" in again and "dedup:" not in again
     assert silver_lake.exists("state/touched_partitions/cli-1/scheduling.json")
 
 
