@@ -1,6 +1,6 @@
 # PROGRESS — HireStream
 
-**Current phase:** 2 · **Next task:** T2.6 · **Last updated:** 2026-11-30 (T2.3 perf)
+**Current phase:** 2 · **Next task:** T2.6 · **Last updated:** 2026-11-30 (versioned silver)
 
 How this works: Claude Code takes the first unchecked task (or the one Shubh names), follows `CLAUDE.md`, and ticks the box inside that task's own PR. Branches are `<type>/<task-id>-<slug>`. `§N` refers to `docs/SPEC.md`.
 
@@ -52,6 +52,7 @@ Exit: determinism test green; calibration in range at dev and full; `full` ≥ 1
 - [ ] **T2.10** `fct_jobboard_event` + bot rules + `agg_jobboard_req_daily`.
 - [ ] **T2.11** DQ framework + Phase 2 catalog (§12.2) + `ops.dq_results` + circuit breaker + alert sinks.
 - [ ] **T2.12** Postgres warehouse DDL + loader (staging, MERGE / delete-insert, verification, ANALYZE) + ops tables.
+  - Also: read every table through its live version (`versions.live_key`) and point pyarrow at that version's folder, never the table's root, which Spark and pyarrow both read as empty (ADR-0024). pyarrow moves from a dev dependency to a runtime one.
 - [ ] **T2.13** Metrics SQL M01–M11 + `metrics` views + ground-truth checks (§13.2).
 - [ ] **T2.14** Metabase bootstrap: WBR and Pipeline Health dashboards; screenshots in `docs/img/`.
 - [ ] **T2.15** `make e2e` (tiny) in CI + `make pipeline PRESET=dev`; enforce the 85% coverage gate; add `e2e-tiny` to required checks (ask first); README quickstart.
@@ -73,6 +74,7 @@ Exit: 14 consecutive simulated days through Airflow with no manual steps.
 - [ ] **T4.1** CDK app + six stacks; `cdk synth` job in CI (no credentials, no lookups); add `infra` to required checks (ask first).
 - [ ] **T4.2** Cost guardrails (budget, Redshift usage limit, EMR caps ≤ account vCPU quota (ADR-0003 G9) + auto-stop, lifecycle rules, tags) + COST.md estimate — before any deploy.
 - [ ] **T4.3** Spark packaging (`requirements-spark.txt`, zip) + `hirestream cloud submit` for EMR Serverless.
+  - Also: check whether S3A supports S3's conditional writes (`If-Match`, `If-None-Match`) for the version pointer. If it doesn't, publish the pointer through the AWS SDK, with `If-Match` on the current pointer's ETag (`If-None-Match: *` for a source's first), so publishing is a real compare-and-swap instead of check-then-replace (ADR-0024).
 - [ ] **T4.4** Redshift baseline DDL + Data API loader (`hirestream cloud load`) + verification.
 - [ ] **T4.5** `deploy.yml` / `destroy.yml` (OIDC, environment approval) + RUNBOOK cloud section.
 - [ ] **T4.6** Cloud demo run with Shubh present: deploy → full backfill to S3 → EMR silver/gold → Redshift → DQ → metrics sanity → live-tail through Kinesis / Firehose → micro-batch → destroy → verify nothing tagged remains → log actual cost the next day. Check every parity gap G1–G12 in ADR-0003.
@@ -131,3 +133,4 @@ Exit: ≥ 4 measured experiments; COE-001 closed with merged action items.
 | 2026-11-30 | T2.3 (fix) | [#30](https://github.com/logn1602/hirestream/pull/30) | Stream silver within Spark's default 1 GB heap (ADR-0019 amended): no cache; bulk writes each table in one job; counts are observed metrics, taken at the writes; `repartition(n, event_id)` before the dedup window, one task per 2 MiB of bronze (job board n = 54 at dev, 676 at full); the incremental merge plans without constraint propagation, which ran the planner out of memory on four lines; both sources equal the ground truth at dev and full, where main failed three of the four runs; the job board's 90 min at full is a known cost |
 | 2026-11-30 | T1.10 (fix) | [#31](https://github.com/logn1602/hirestream/pull/31) | Ground truth `expected_duplicates` (ADR-0015 §8, version 2): the copies silver drops, an event's usable copies beyond the first. `duplicates` counts delivered copies, so a duplicated copy that chaos also malformed was counted twice (seed 1602: 1 and 60 lines at dev, 30 and 687 at full). Now lines = expected events + expected duplicates + expected quarantine, equal to silver at dev and full; a chaos test fails against the old count |
 | 2026-11-30 | T2.3 (perf) | [#32](https://github.com/logn1602/hirestream/pull/32) | Each stream line is parsed once (ADR-0019 amended): pushing the keep and reject filters through the classification substituted the JSON parse into them 133 times (`PushDownPredicates` and its standalone `PushPredicateThroughNonJoin`, found by excluding rules in combination); the sources now observe the classified lines between the classification and the filters, a floor Spark never pushes a filter below; the job board's full bulk 5,389 s → 221 s, scheduling's 151 s → 42 s, all equal the ground truth on the 1 GB heap; a test counts the parse in the optimized plans; `_confs` applies settings inside its `try` |
+| 2026-11-30 | T2.2 (follow-up) | [#33](https://github.com/logn1602/hirestream/pull/33) | Versioned silver tables (ADR-0024): a bulk run, every ATS rebuild and a source's first run fill a version folder (`_v_<run_id>`, which Spark and pyarrow skip at a table's root) and publish it by replacing `state/current/<source>.json` (one `os.replace` locally, one PUT on S3); a failed run leaves the old version live; the replaced version is kept for a rollback; incremental runs write into the live version; pre-versioning lakes need one bulk run; Iceberg stays §23's stretch; dev bulk times unchanged and equal to the ground truth; pyarrow added as a dev dependency for the load-path test |

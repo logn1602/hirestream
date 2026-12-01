@@ -146,6 +146,8 @@ Probing Spark 4.1.1 on 2026-11-02 found the following:
   skips objects already in the manifest.
 - **Bulk mode:** rebuilds the source. It deletes the source's silver table, quarantine and manifest,
   then processes all of its bronze. That is what is needed after `make generate` replaces bronze.
+  (ADR-0024 replaced the delete: a bulk run fills a new version and publishes it when it
+  finishes, so a failed run leaves the old tables live.)
 
 ## Results (T2.2a, tiny)
 - **Lines:** 4,624 bronze scheduling lines in 1,378 objects became 4,541 events, the ground truth's
