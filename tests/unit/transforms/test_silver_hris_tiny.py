@@ -20,6 +20,7 @@ from hirestream.transforms.common.lake import Lake, LakePaths
 from hirestream.transforms.common.lineage import RunContext
 from hirestream.transforms.silver_hris import QUARANTINE, SCHEMA, HrisSilverRun
 from tests.pii import TEST_KEY, expected_email_hash
+from tests.unit.transforms import live
 from tests.unit.transforms.test_silver_hris import AS_OF, STARTED
 
 pytestmark = pytest.mark.no_cover  # coverage comes from the hand-made tests
@@ -43,8 +44,8 @@ def tiny(
     shutil.copytree(source / "bronze" / "hris", root / "bronze" / "hris")  # never write into it
     lake = Lake(spark, LakePaths.from_root(root))
     result = silver_hris.run(lake, TEST_KEY, RunContext("t1", STARTED), mode="bulk", as_of=AS_OF)
-    rows = lake.read_parquet(lake.paths.silver(silver_hris.TABLE), SCHEMA).collect()
-    rejected = lake.read_parquet(lake.paths.quarantine("hris"), QUARANTINE).collect()
+    rows = live.table(lake, "hris", lake.paths.silver(silver_hris.TABLE), SCHEMA).collect()
+    rejected = live.table(lake, "hris", lake.paths.quarantine("hris"), QUARANTINE).collect()
     files = {}
     for entry in backfill.simulation.files:
         text = gzip.decompress((source / entry.path).read_bytes()).decode()

@@ -308,6 +308,7 @@ def run_silver(
     from hirestream.transforms.common.lineage import RunContext
     from hirestream.transforms.common.manifest import BronzeChangedError
     from hirestream.transforms.common.session import build_spark_session
+    from hirestream.transforms.common.versions import VersionConflictError
 
     try:
         config = load_pipeline_config()
@@ -340,7 +341,7 @@ def run_silver(
             as_of=moment,
             window=config.listing_window_hours,
         )
-    except (BronzeChangedError, ValueError) as exc:
+    except (BronzeChangedError, VersionConflictError, ValueError) as exc:
         typer.echo(f"run silver --source {source}: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     record = result.record
@@ -356,6 +357,7 @@ def run_silver(
     typer.echo(
         f"touched: {len(touched)} event_date partition{'' if len(touched) == 1 else 's'}{span}"
     )
+    _version_line(result.version, result.published)
 
 
 def _run_silver_ats(
@@ -364,10 +366,11 @@ def _run_silver_ats(
     """ATS silver: the five tables rebuilt from the current baseline (ADR-0022)."""
     from hirestream.transforms import silver_ats
     from hirestream.transforms.common.pii import PiiKeyError
+    from hirestream.transforms.common.versions import VersionConflictError
 
     try:
         result = silver_ats.run(lake, key, context, mode=mode, as_of=moment)
-    except (silver_ats.AtsSilverError, PiiKeyError, ValueError) as exc:
+    except (silver_ats.AtsSilverError, PiiKeyError, VersionConflictError, ValueError) as exc:
         typer.echo(f"run silver --source ats: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     record = result.record
@@ -387,6 +390,7 @@ def _run_silver_ats(
     days = sorted({d for dates in record.touched.values() for d in dates})
     span = f" ({days[0]} .. {days[-1]})" if days else ""
     typer.echo(f"touched: {len(days)} date{'' if len(days) == 1 else 's'}{span}")
+    _version_line(result.version, result.published)
 
 
 def _run_silver_hris(
@@ -396,10 +400,12 @@ def _run_silver_hris(
     from hirestream.transforms import silver_hris
     from hirestream.transforms.common.manifest import BronzeChangedError
     from hirestream.transforms.common.pii import PiiKeyError
+    from hirestream.transforms.common.versions import VersionConflictError
 
+    errors = (silver_hris.HrisSilverError, BronzeChangedError, PiiKeyError, VersionConflictError)
     try:
         result = silver_hris.run(lake, key, context, mode=mode, as_of=moment)
-    except (silver_hris.HrisSilverError, BronzeChangedError, PiiKeyError, ValueError) as exc:
+    except (*errors, ValueError) as exc:
         typer.echo(f"run silver --source hris: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     record = result.record
@@ -419,6 +425,13 @@ def _run_silver_hris(
     days = record.touched
     span = f" ({days[0]} .. {days[-1]})" if days else ""
     typer.echo(f"touched: {len(days)} snapshot_date partition{'' if len(days) == 1 else 's'}{span}")
+    _version_line(result.version, result.published)
+
+
+def _version_line(version: str | None, published: bool) -> None:
+    """Which version of the source's tables the run wrote, and whether it published it."""
+    if version is not None:
+        typer.echo(f"version: {version}{' (published)' if published else ''}")
 
 
 def _as_of(text: str | None) -> datetime:

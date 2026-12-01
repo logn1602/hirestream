@@ -302,6 +302,7 @@ def test_run_silver_builds_scheduling_and_skips_a_finished_run(silver_lake: Lake
     assert "lines: 2 · written: 1 · duplicates: 0 · quarantined: 1 (MALFORMED_JSON 1)" in out
     assert "touched: 1 event_date partition (2025-03-01 .. 2025-03-01)" in out
     assert re.search(r"dedup: \d+ partitions for 0\.0 MiB of bronze", out)
+    assert "version: cli-1 (published)" in out  # a bulk run publishes its own version
     again = plain(runner.invoke(app, [*SILVER, "--mode", "bulk", "--run-id", "cli-1"]).output)
     assert "(already finished: nothing to do)" in again and "dedup:" not in again
     assert silver_lake.exists("state/touched_partitions/cli-1/scheduling.json")
@@ -322,7 +323,8 @@ def test_run_silver_builds_the_job_board(silver_lake: Lake) -> None:
     out = plain(result.output)
     assert "run_id=cli-2 source=jobboard mode=bulk as_of=2025-03-02T00:00:00Z" in out
     assert "lines: 3 · written: 3 · duplicates: 0 · quarantined: 0" in out
-    assert silver_lake.exists("silver/jobboard_events")
+    assert "version: cli-2 (published)" in out
+    assert silver_lake.exists("silver/jobboard_events/_v_cli-2")
     assert silver_lake.exists("state/touched_partitions/cli-2/jobboard.json")
 
 

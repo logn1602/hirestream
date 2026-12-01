@@ -8,15 +8,17 @@ import shutil
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import Any, NoReturn
 
 import pytest
 from pyspark.sql import Row, SparkSession
 
 from hirestream.transforms import silver_ats
+from hirestream.transforms.common import versions
 from hirestream.transforms.common.ats import TABLES, ExtractRecord, bronze_key
 from hirestream.transforms.common.lake import Lake, LakePaths
 from hirestream.transforms.common.lineage import RunContext, content_fingerprint
-from hirestream.transforms.common.manifest import Mode, record_key
+from hirestream.transforms.common.manifest import Mode, manifest_root, record_key
 from hirestream.transforms.common.pii import PiiKey, PiiKeyError
 from hirestream.transforms.silver_ats import (
     SCHEMAS,
@@ -26,6 +28,7 @@ from hirestream.transforms.silver_ats import (
     AtsSilverRun,
 )
 from tests.pii import TEST_KEY, expected_email_hash
+from tests.unit.transforms import live
 from tests.unit.transforms.ats_bronze import (
     application,
     candidate,
@@ -64,6 +67,7 @@ class History:
     runs: dict[str, AtsSilverRun]
     tables: dict[str, Tables]  # moment -> silver table -> key -> row
     fingerprints: dict[str, dict[str, str]]
+    records: dict[str, Any]  # run (or moment) -> its record as written
 
 
 def run(
@@ -76,16 +80,24 @@ def tables(lake: Lake) -> Tables:
     out = {}
     for table in TABLES:
         name = SILVER_TABLES[table.name]
-        rows = lake.read_parquet(lake.paths.silver(name), SCHEMAS[table.name]).collect()
+        rows = live.table(lake, "ats", lake.paths.silver(name), SCHEMAS[table.name]).collect()
         out[name] = {row[table.key]: row for row in rows}
     return out
 
 
-def fingerprints(lake: Lake) -> dict[str, str]:
-    return {
-        name: content_fingerprint(lake.read_parquet(lake.paths.silver(name), SCHEMAS[source]))
-        for source, name in SILVER_TABLES.items()
-    }
+def fingerprints(lake: Lake, version: versions.Version | None = None) -> dict[str, str]:
+    """The live version's tables, or `version`'s when given."""
+
+    def read(source: str, name: str) -> Any:
+        if version is None:
+            return live.table(lake, "ats", lake.paths.silver(name), SCHEMAS[source])
+        return lake.read_parquet(version.key(lake.paths.silver(name)), SCHEMAS[source])
+
+    return {name: content_fingerprint(read(s, name)) for s, name in SILVER_TABLES.items()}
+
+
+def fail_to_publish(*args: object, **kwargs: object) -> NoReturn:
+    raise RuntimeError("the publish failed")
 
 
 @pytest.fixture(scope="module")
@@ -120,6 +132,7 @@ def history(spark: SparkSession, tmp_path_factory: pytest.TempPathFactory) -> Hi
     runs["s2"] = run(lake, "s2")
     snapshots["s2"] = tables(lake)
     prints["s2"] = fingerprints(lake)
+    records = {"s2": lake.read_json(live.record_key(lake, "ats", "s2"))}
     runs["s3"] = run(lake, "s3")  # no new extract
     prints["s3"] = fingerprints(lake)
 
@@ -127,13 +140,18 @@ def history(spark: SparkSession, tmp_path_factory: pytest.TempPathFactory) -> Hi
         "offers": [offer("o1", t(12), status="accepted")],
         "application_stage_changes": [change(4, datetime(2025, 3, 2, 1))],
     })  # fmt: skip
+    # A crash after the rebuild and its record, before the publish: readers keep s3's version.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(versions, "publish", fail_to_publish)
+        with pytest.raises(RuntimeError, match="the publish failed"):
+            run(lake, "s4")
+    prints["s4-crashed-live"] = fingerprints(lake)
+    crashed = versions.Version("s4")
+    prints["s4-crashed"] = fingerprints(lake, crashed)
+    folder = crashed.key(manifest_root(lake, "ats"))
+    records["s4-crashed"] = lake.read_json(record_key(folder, "s4"))
     runs["s4"] = run(lake, "s4")
     prints["s4"] = fingerprints(lake)
-    # A crash after the writes but before the commit: no record, no touched file.
-    lake.delete_tree(record_key(lake, "ats", "s4"))
-    lake.delete_tree(lake.paths.state("touched_partitions", "s4"))
-    runs["s4-after-crash"] = run(lake, "s4")
-    prints["s4-after-crash"] = fingerprints(lake)
 
     # The same bronze and extract records (orphan included), rebuilt in bulk in a second lake.
     root = Path(lake.paths.root.removeprefix("file:"))
@@ -151,7 +169,7 @@ def history(spark: SparkSession, tmp_path_factory: pytest.TempPathFactory) -> Hi
     }, mode="full")  # fmt: skip
     runs["s5"] = run(lake, "s5")
     snapshots["s5"] = tables(lake)
-    return History(lake, bulk_lake, extracts, runs, snapshots, prints)
+    return History(lake, bulk_lake, extracts, runs, snapshots, prints, records)
 
 
 def test_the_first_run_builds_every_table_from_the_full_extract(history: History) -> None:
@@ -280,22 +298,27 @@ def test_a_finished_run_is_not_run_again(history: History) -> None:
 
 
 def test_a_run_retried_after_a_crash_rebuilds_the_same_tables(history: History) -> None:
-    rerun = history.runs["s4-after-crash"]
-    assert not rerun.skipped
-    assert rerun.record == history.runs["s4"].record  # same new extract, counts and touched dates
-    assert history.fingerprints["s4-after-crash"] == history.fingerprints["s4"]
+    # Until the publish, readers saw s3's tables: the crash never reached them.
+    assert history.fingerprints["s4-crashed-live"] == history.fingerprints["s3"]
+    retried = history.runs["s4"]
+    assert not retried.skipped and retried.published
+    crashed = AtsSilverRecord.from_json(history.records["s4-crashed"])
+    assert retried.record == crashed  # same new extract, counts and touched dates
+    assert history.fingerprints["s4"] == history.fingerprints["s4-crashed"]
 
 
 def test_incremental_runs_equal_one_bulk_run(history: History) -> None:
     bulk = history.runs["b1"].record
     assert bulk.new_extracts == (ID["e1"], ID["e2"], ID["e3"]) and bulk.baseline_changed
-    assert history.fingerprints["bulk"] == history.fingerprints["s4-after-crash"]
+    assert history.fingerprints["bulk"] == history.fingerprints["s4"]
 
 
 def test_stage_changes_are_partitioned_by_change_date(history: History) -> None:
     lake = history.bulk_lake
-    files = [f.key for f in lake.list_files(lake.paths.silver("ats_stage_changes"))]
-    parts = sorted({key.split("/")[2] for key in files if key.endswith(".parquet")})
+    table = versions.live_key(lake, "ats", lake.paths.silver("ats_stage_changes"))
+    assert table is not None
+    files = [f.key.removeprefix(f"{table}/") for f in lake.list_files(table)]
+    parts = sorted({key.split("/")[0] for key in files if key.endswith(".parquet")})
     assert parts == ["change_date=2025-02-28", "change_date=2025-03-01", "change_date=2025-03-02"]
 
 
@@ -316,16 +339,18 @@ def test_a_new_baseline_replaces_everything(history: History) -> None:
 def test_the_record_round_trips(history: History) -> None:
     record = history.runs["s2"].record
     assert AtsSilverRecord.from_json(record.to_json()) == record
-    on_disk = history.lake.read_json(record_key(history.lake, "ats", "s2"))
+    on_disk = history.records["s2"]
     assert on_disk == record.to_json() and on_disk["as_of"] == "2025-03-02T06:00:00Z"
     with pytest.raises(ValueError, match="unknown ATS silver record version"):
         AtsSilverRecord.from_json({**on_disk, "version": 99})
 
 
 def test_another_salt_is_refused_before_anything_is_written(history: History) -> None:
+    lake = history.lake
     with pytest.raises(PiiKeyError, match="not the salt"):
-        run(history.lake, "s6", key=OTHER_KEY)
-    assert not history.lake.exists(record_key(history.lake, "ats", "s6"))
+        run(lake, "s6", key=OTHER_KEY)
+    assert not lake.exists(live.record_key(lake, "ats", "s6"))
+    assert all("_v_s6" not in lake.children(root) for root in silver_ats.roots(lake))
 
 
 def test_a_lake_with_no_extract_has_nothing_to_build(lake: Lake) -> None:
@@ -338,8 +363,9 @@ def test_a_bulk_run_with_another_salt_deletes_nothing(history: History) -> None:
     lake = history.bulk_lake
     with pytest.raises(PiiKeyError):
         run(lake, "b2", "bulk", key=OTHER_KEY)
-    assert history.runs["b1"].record.rebuilt and lake.exists(lake.paths.silver("ats_offers"))
-    assert lake.exists(record_key(lake, "ats", "b1"))
+    offers = versions.live_key(lake, "ats", lake.paths.silver("ats_offers"))
+    assert history.runs["b1"].record.rebuilt and offers is not None and lake.exists(offers)
+    assert lake.exists(live.record_key(lake, "ats", "b1"))
 
 
 def test_bronze_that_disagrees_with_its_record_stops_the_run(

@@ -1,19 +1,23 @@
 """Running a stream source's silver job: discovery, the writes, and the run's records (ADR-0019).
 
-A run, in order:
-1. If its manifest record exists, it already finished: make sure its touched-partitions file
-   exists, and stop.
-2. Bulk only: delete the source's silver table, quarantine and manifest, which a rebuild replaces.
+The source's table, quarantine and manifest are versioned together (`versions`, ADR-0024). A
+run, in order:
+1. If the live version holds its manifest record, it already finished: make sure its
+   touched-partitions file exists, and stop.
+2. Choose the version to write: a new one, named after the run, for bulk or before the source's
+   first publish; the live one otherwise. A new version's folders are emptied first.
 3. Discover new objects, and build rows and quarantine rows from their lines.
-4. Bulk: write the rows and the quarantine rows straight into the emptied tables, one job each.
+4. Bulk: write the rows and the quarantine rows straight into the new version, one job each.
    Incremental: anti-join the batch's rows against the rows already in the partitions they fall
    in, then rewrite only the partitions that gained a row (a row already in silver wins); the
    same for quarantine, keyed on the line (`_source_file`, `_source_line`).
-5. Commit the manifest record (objects, counts, touched partitions), then write the touched
-   partitions file from it.
+5. Write the manifest record (objects, counts, touched partitions) into the version. A new
+   version is then published, the commit point of a bulk run, and the versions before the one
+   it replaced are deleted. Last, the touched partitions file.
 
-A crash before step 5 leaves no record, so a retry processes the objects again. The merges make
-that harmless: nothing is added twice, and the touched set is a function of the batch.
+A crash before step 5 leaves no record in the live version, so a retry processes the objects
+again. The merges make that harmless: nothing is added twice, and the touched set is a function
+of the batch. A bulk run that crashes before publishing leaves the old version live and whole.
 
 Nothing is cached: caching the lines and the rows built from them ran Spark's default 1 GB heap
 out of memory on the job board's dev batch. Every job reads the batch's bronze again instead, so
@@ -36,7 +40,7 @@ from pyspark.sql import Column, DataFrame, Observation, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import StructType
 
-from hirestream.transforms.common import manifest
+from hirestream.transforms.common import manifest, versions
 from hirestream.transforms.common.lake import FileInfo, Lake
 from hirestream.transforms.common.lineage import SOURCE_FILE, SOURCE_LINE, RunContext
 from hirestream.transforms.common.manifest import Mode, RunRecord
@@ -79,6 +83,8 @@ class SilverRun:
     record: RunRecord
     skipped: bool  # the run had already finished: nothing was done
     partitions: int | None = None  # the deduplication's tasks; None when skipped
+    version: str | None = None  # the version the run wrote into (or found it had, if skipped)
+    published: bool = False  # the run published that version: it was new
 
 
 @dataclass(frozen=True)
@@ -106,25 +112,27 @@ def run(
     as_of: datetime,
     window: int,
 ) -> SilverRun:
-    committed = manifest.record_key(lake, source.name, run_context.run_id)
-    if lake.exists(committed):
-        record = RunRecord.from_json(lake.read_json(committed))
-        _write_touched(lake, source, record)
-        return SilverRun(record, skipped=True)
-    if mode == "bulk":
-        for key in (
-            lake.paths.silver(source.table),
-            lake.paths.quarantine(source.name),
-            lake.paths.state("bronze_manifest", source.name),
-        ):
-            lake.delete_tree(key)
-    objects = manifest.discover(lake, source.name, mode=mode, as_of=as_of, window=window)
+    silver, quarantine, manifests = all_roots = roots(lake, source)
+    live = versions.live(lake, source.name)
+    if live is not None:
+        committed = manifest.record_key(live.key(manifests), run_context.run_id)
+        if lake.exists(committed):
+            record = RunRecord.from_json(lake.read_json(committed))
+            _write_touched(lake, source, record)
+            return SilverRun(record, skipped=True, version=live.name)
+    if mode != "bulk" and live is None:
+        versions.require_versioned(lake, all_roots)  # an older lake: only bulk can start over
+    version = versions.target(lake, all_roots, run_context.run_id, live, new=mode == "bulk")
+    keys = (version.key(silver), version.key(quarantine))
+    objects = manifest.discover(
+        lake, source.name, mode=mode, as_of=as_of, window=window, manifest=version.key(manifests)
+    )
     partitions = dedup_partitions(objects, lake.spark.sparkContext.defaultParallelism)
     counts: dict[str, Any] = {"lines": 0, "written": 0, "duplicates": 0, "quarantined": {}}
     touched: tuple[date, ...] = ()
     if objects:
         batch = _batch(lake, source, objects, run_context, partitions)
-        counts, touched = (_rebuild if mode == "bulk" else _merge)(lake, source, batch)
+        counts, touched = (_rebuild if mode == "bulk" else _merge)(lake, source, batch, *keys)
     record = RunRecord(
         run_id=run_context.run_id,
         source=source.name,
@@ -134,9 +142,27 @@ def run(
         counts={"objects": len(objects), **counts},
         touched=touched,
     )
-    lake.write_new_json(committed, record.to_json())  # the commit point
+    # The commit point: the record, in a live version; the publish, for a new one.
+    lake.write_new_json(
+        manifest.record_key(version.key(manifests), run_context.run_id), record.to_json()
+    )
+    published = version != live
+    if published:
+        versions.publish(lake, source.name, version, replacing=live)
+        versions.prune(lake, all_roots, keep=(version, live))
     _write_touched(lake, source, record)
-    return SilverRun(record, skipped=False, partitions=partitions)
+    return SilverRun(
+        record, skipped=False, partitions=partitions, version=version.name, published=published
+    )
+
+
+def roots(lake: Lake, source: StreamSource) -> tuple[str, str, str]:
+    """The folders a source's versions live in: its silver table, quarantine and manifest."""
+    return (
+        lake.paths.silver(source.table),
+        lake.paths.quarantine(source.name),
+        manifest.manifest_root(lake, source.name),
+    )
 
 
 def _batch(
@@ -151,13 +177,13 @@ def _batch(
 
 
 def _rebuild(
-    lake: Lake, source: StreamSource, batch: _Batch
+    lake: Lake, source: StreamSource, batch: _Batch, silver: str, quarantine: str
 ) -> tuple[dict[str, Any], tuple[date, ...]]:
-    """Bulk: the tables are empty, so the rows and the quarantine rows go straight in."""
+    """Bulk: the new version is empty, so the rows and the quarantine rows go straight in."""
     written = _observation(source, "rows")
     lake.write_partitioned(
         batch.rows,
-        lake.paths.silver(source.table),
+        silver,
         [source.partition],
         [source.key],
         tasks=batch.partitions,  # a few dates a task; Spark's 8 would sort a whole batch in 8
@@ -169,7 +195,7 @@ def _rebuild(
     reasons = _observation(source, "rejects")
     lake.write_partitioned(
         batch.rejected,
-        lake.paths.quarantine(source.name),
+        quarantine,
         [source.partition],
         [SOURCE_FILE, SOURCE_LINE],
         observe=(reasons, _by_reason()),
@@ -180,20 +206,20 @@ def _rebuild(
 
 
 def _merge(
-    lake: Lake, source: StreamSource, batch: _Batch
+    lake: Lake, source: StreamSource, batch: _Batch, silver: str, quarantine: str
 ) -> tuple[dict[str, Any], tuple[date, ...]]:
-    """Incremental: add what silver and quarantine don't have yet."""
+    """Incremental: add what the version's silver and quarantine don't have yet."""
     with _confs(lake.spark, MERGE_CONFS):
-        return _merge_batch(lake, source, batch)
+        return _merge_batch(lake, source, batch, silver, quarantine)
 
 
 def _merge_batch(
-    lake: Lake, source: StreamSource, batch: _Batch
+    lake: Lake, source: StreamSource, batch: _Batch, silver: str, quarantine: str
 ) -> tuple[dict[str, Any], tuple[date, ...]]:
     batch_dates = _dates(batch.rows, source.partition)  # the first job on the rows
     new_rows = _add(
         lake,
-        lake.paths.silver(source.table),
+        silver,
         source.schema,
         batch.rows,
         on=[source.key],
@@ -205,7 +231,7 @@ def _merge_batch(
     rejected_dates = _dates(batch.rejected.observe(reasons, *_by_reason()), source.partition)
     _add(
         lake,
-        lake.paths.quarantine(source.name),
+        quarantine,
         source.quarantine_schema,
         batch.rejected,
         on=[SOURCE_FILE, SOURCE_LINE],

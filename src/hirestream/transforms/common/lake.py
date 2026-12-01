@@ -16,6 +16,7 @@ import os
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Final
 
 from pyspark.sql import Column, DataFrame, Observation, SparkSession, Window
@@ -188,6 +189,46 @@ class Lake:
         except FileExistsError:
             if self.read_text(key) != _json_text(value):
                 raise
+
+    def replace_json(self, key: str, value: Any) -> None:
+        """Replace a small file so that a reader sees the old content or the new, never a mix
+        or nothing: the pointer to a source's live version (ADR-0024).
+
+        - **Local (`file:`):** the text goes to a hidden temp file beside the target, then one
+          `os.replace` puts it in place, which is atomic on a POSIX file system. Hadoop's own
+          rename refuses to replace a file, and replacing by delete-then-rename leaves a gap.
+        - **S3 (`s3a:`):** S3A uploads on close, so the object appears whole in one PUT, and S3
+          reads are strongly consistent. Nothing relies on a rename (ADR-0003 G2).
+        """
+        text = _json_text(value)
+        if self.paths.root.startswith("file:"):
+            target = Path(self.paths.uri(key).removeprefix("file:"))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                temp.write_text(text, encoding="utf-8")
+                # A checksum Hadoop wrote for an older copy would fail every later read.
+                target.with_name(f".{target.name}.crc").unlink(missing_ok=True)
+                os.replace(temp, target)
+            finally:
+                temp.unlink(missing_ok=True)
+        elif self.paths.root.startswith("s3a:"):
+            fs, path = self._resolve(key)
+            out = fs.create(path, True)
+            try:
+                out.write(bytearray(text.encode("utf-8")))
+            finally:
+                out.close()
+        else:
+            raise ValueError(f"replacing {key!r} atomically needs a file: or s3a: lake root")
+
+    def children(self, key: str) -> list[str]:
+        """The names directly under `key`, sorted, hidden ones included (versions are hidden,
+        ADR-0024); empty when `key` doesn't exist. Hadoop's checksum files are left out."""
+        fs, path = self._resolve(key)
+        if not fs.exists(path) or not fs.getFileStatus(path).isDirectory():
+            return []
+        return sorted(str(status.getPath().getName()) for status in fs.listStatus(path))
 
     def read_json_files(self, prefix: str) -> list[Any]:
         """The value of every visible `.json` file under `prefix`, in key order, read in one Spark

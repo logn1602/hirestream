@@ -68,13 +68,20 @@ class RunRecord:
         )
 
 
-def record_key(lake: Lake, source: str, run_id: str) -> str:
-    return lake.paths.state("bronze_manifest", source, f"{run_id}.json")
+def manifest_root(lake: Lake, source: str) -> str:
+    """The source's manifest folder; its records live in version folders under it (ADR-0024)."""
+    return lake.paths.state("bronze_manifest", source)
 
 
-def records(lake: Lake, source: str) -> list[RunRecord]:
-    """Every committed record of `source`, read in one Spark job rather than one call per file."""
-    files = lake.list_files(lake.paths.state("bronze_manifest", source))
+def record_key(manifest: str, run_id: str) -> str:
+    """A run's record in a manifest folder, a version's (`versions.Version.key`)."""
+    return f"{manifest}/{run_id}.json"
+
+
+def records(lake: Lake, manifest: str) -> list[RunRecord]:
+    """Every committed record in a manifest folder, read in one Spark job rather than one call
+    per file."""
+    files = lake.list_files(manifest)
     if not files:
         return []
     # wholetext as text()'s own argument: text() passes its default (False) over any .option().
@@ -83,9 +90,9 @@ def records(lake: Lake, source: str) -> list[RunRecord]:
     return sorted(found, key=lambda record: record.run_id)
 
 
-def processed(lake: Lake, source: str) -> dict[str, FileInfo]:
-    """Every object a committed record lists, by key."""
-    return {f.key: f for record in records(lake, source) for f in record.objects}
+def processed(lake: Lake, manifest: str) -> dict[str, FileInfo]:
+    """Every object a record in the manifest folder lists, by key."""
+    return {f.key: f for record in records(lake, manifest) for f in record.objects}
 
 
 def window_hours(as_of: datetime, hours: int) -> list[datetime]:
@@ -116,13 +123,14 @@ def hour_of(key: str, source: str) -> datetime:
 
 
 def discover(
-    lake: Lake, source: str, *, mode: Mode, as_of: datetime, window: int
+    lake: Lake, source: str, *, mode: Mode, as_of: datetime, window: int, manifest: str
 ) -> list[FileInfo]:
     """The objects a run should process, sorted by key.
 
     Bulk lists all of the source's bronze and ignores the manifest, because a bulk run rebuilds
     everything. Incremental lists the day folders around the trailing `window` hours, keeps the
-    objects whose hour prefix falls inside it, and drops those a record already lists.
+    objects whose hour prefix falls inside it, and drops those a record in `manifest` (the live
+    version's manifest folder) already lists.
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
@@ -134,7 +142,7 @@ def discover(
     hours = set(window_hours(as_of, window))
     days = sorted({f"{lake.paths.bronze(source)}/{h:yyyy=%Y/mm=%m/dd=%d}" for h in hours})
     listed = [f for f in lake.list_files(days) if hour_of(f.key, source) in hours]
-    seen = processed(lake, source)
+    seen = processed(lake, manifest)
     changed = [f.key for f in listed if f.key in seen and seen[f.key] != f]
     if changed:
         raise BronzeChangedError(

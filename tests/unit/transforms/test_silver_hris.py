@@ -11,14 +11,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pyspark.sql import Row, SparkSession
+from pyspark.sql import DataFrame, Row, SparkSession
 from pyspark.sql import functions as F
 
 from hirestream.generator.hris import COLUMNS as GENERATOR_COLUMNS
 from hirestream.transforms import silver_hris
 from hirestream.transforms.common.lake import FileInfo, Lake, LakePaths
 from hirestream.transforms.common.lineage import RunContext, content_fingerprint
-from hirestream.transforms.common.manifest import BronzeChangedError, Mode, record_key
+from hirestream.transforms.common.manifest import BronzeChangedError, Mode
 from hirestream.transforms.silver_hris import (
     COLUMNS,
     QUARANTINE,
@@ -29,6 +29,7 @@ from hirestream.transforms.silver_hris import (
     SnapshotFile,
 )
 from tests.pii import TEST_KEY, expected_email_hash
+from tests.unit.transforms import live
 from tests.unit.transforms.hris_bronze import csv_line, employee, put_snapshot
 
 D1, D2, D3, D4 = (date(2025, 3, d) for d in (3, 4, 5, 6))
@@ -86,17 +87,20 @@ def run(lake: Lake, run_id: str, mode: Mode = "incremental") -> HrisSilverRun:
     return silver_hris.run(lake, TEST_KEY, RunContext(run_id, STARTED), mode=mode, as_of=AS_OF)
 
 
+def frames(lake: Lake) -> tuple[DataFrame, DataFrame]:
+    """The live version's table and quarantine (ADR-0024)."""
+    silver = live.table(lake, "hris", lake.paths.silver(silver_hris.TABLE), SCHEMA)
+    return silver, live.table(lake, "hris", lake.paths.quarantine("hris"), QUARANTINE)
+
+
 def read(lake: Lake) -> tuple[Table, list[Row]]:
-    rows = lake.read_parquet(lake.paths.silver(silver_hris.TABLE), SCHEMA).collect()
-    rejected = lake.read_parquet(lake.paths.quarantine("hris"), QUARANTINE).collect()
-    return {(r.snapshot_date, r.employee_id): r for r in rows}, rejected
+    silver, rejected = frames(lake)
+    return {(r.snapshot_date, r.employee_id): r for r in silver.collect()}, rejected.collect()
 
 
 def fingerprints(lake: Lake) -> tuple[str, str]:
-    return (
-        content_fingerprint(lake.read_parquet(lake.paths.silver(silver_hris.TABLE), SCHEMA)),
-        content_fingerprint(lake.read_parquet(lake.paths.quarantine("hris"), QUARANTINE)),
-    )
+    silver, rejected = frames(lake)
+    return content_fingerprint(silver), content_fingerprint(rejected)
 
 
 @pytest.fixture(scope="module")
@@ -108,14 +112,14 @@ def history(spark: SparkSession, tmp_path_factory: pytest.TempPathFactory) -> Hi
     keys["d2"] = put_snapshot(lake, D2, list(D2_ROWS), header=RENAMED)
     runs["r1"] = run(lake, "r1")
     tables["r1"], quarantine["r1"] = read(lake)
-    records["r1"] = lake.read_json(record_key(lake, "hris", "r1"))
+    records["r1"] = lake.read_json(live.record_key(lake, "hris", "r1"))
 
     keys["d1_r2"] = put_snapshot(lake, D1, list(D1_FIX), revision=2)
     keys["d3"] = put_snapshot(lake, D3, list(D3_ROWS))
     runs["r2"] = run(lake, "r2")
     tables["r2"], quarantine["r2"] = read(lake)
     prints["r2"] = fingerprints(lake)
-    records["r2"] = lake.read_json(record_key(lake, "hris", "r2"))
+    records["r2"] = lake.read_json(live.record_key(lake, "hris", "r2"))
     records["r2-touched"] = lake.read_json(
         lake.paths.state("touched_partitions", "r2", "hris.json")
     )
@@ -124,13 +128,13 @@ def history(spark: SparkSession, tmp_path_factory: pytest.TempPathFactory) -> Hi
     keys["d4"] = put_snapshot(lake, D4, list(D4_ROWS))
     runs["r3"] = run(lake, "r3")
     prints["r3"] = fingerprints(lake)
-    records["r3"] = lake.read_json(record_key(lake, "hris", "r3"))
+    records["r3"] = lake.read_json(live.record_key(lake, "hris", "r3"))
     # A crash before the commit: the partitions were written, the record wasn't.
-    lake.delete_tree(record_key(lake, "hris", "r3"))
+    lake.delete_tree(live.record_key(lake, "hris", "r3"))
     lake.delete_tree(lake.paths.state("touched_partitions", "r3"))
     runs["r3-replay"] = run(lake, "r3")
     replay = fingerprints(lake)
-    records["r3-replay"] = lake.read_json(record_key(lake, "hris", "r3"))
+    records["r3-replay"] = lake.read_json(live.record_key(lake, "hris", "r3"))
     tables["r3"], quarantine["r3"] = read(lake)
 
     bulk_lake = Lake(spark, LakePaths.from_root(root / "bulk"))
@@ -274,6 +278,15 @@ def test_incremental_runs_equal_one_bulk_run(history: History) -> None:
     bulk = history.runs["bulk"]
     assert bulk.record.touched == (D1, D2, D3, D4)
     assert bulk.superseded == (history.keys["d1"],)
+
+
+def test_a_bulk_run_publishes_a_version_beside_the_one_it_replaced(history: History) -> None:
+    runs, lake = history.runs, history.lake
+    assert (runs["r1"].version, runs["r1"].published) == ("r1", True)  # the first run
+    assert (runs["r3"].version, runs["r3"].published) == ("r1", False)
+    assert (runs["r5"].version, runs["r5"].published) == ("r5", True)
+    for root in silver_hris.roots(lake):  # the table, quarantine and records switch together
+        assert lake.children(root) == ["_v_r1", "_v_r5"], root
 
 
 def test_the_touched_file_names_the_rebuilt_dates(history: History) -> None:
