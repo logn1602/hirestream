@@ -820,3 +820,44 @@ Entry template:
 - **Lesson:** moving a commit point moves where crashes can happen. Crash tests have to fail at
   the new points (before the publish, between the record and the publish), not delete state to
   imitate the old ones.
+
+## 2026-12-01: gold dimensions (T2.6)
+- **The key guard caught a collision for the wrong reason.**
+  - **Symptom:** the first guard required exactly one row keyed -1. A test that made a real
+    requisition hash to -1 failed with "1 row(s) share a requisition_sk", not with the -1
+    message.
+  - **Cause:** the unknown member is always in the table, so a real -1 is first of all a
+    duplicate of it. The result was right but the message was wrong, and it hid a gap: a build
+    that left out its unknown row would have passed a real row keyed -1 as the unknown member.
+  - **Fix:** the guard also checks that the -1 row is the one row without a natural key, and
+    names a real row keyed -1 directly.
+  - **Found on the way:** xxhash64 of a null is the seed, 42, not null. A null natural key would
+    get a real-looking key; the same check catches it, as a second row without a natural key.
+- **Open requisitions looked 335 days old.**
+  - **Symptom:** in the sized check at dev, open requisitions' `days_open` ran from 335 to 851
+    days, against 14 to 180 (median 57) for closed ones.
+  - **Cause:** `days_open` counted to the time the latest extract ran, which is the ats-db's
+    clock: today, 335 days after dev's `sim_end`. That clock also moves when the same data is
+    extracted again, so the same data gave a different table.
+  - **Fix:** count to the extract's watermark instead, the data's newest change. Watermarks come
+    from the data, so a re-extract leaves them alone.
+    - A test extracts the same rows a week later and compares the dimensions. With the old
+      as-of time, the open requisition's row differs.
+    - At dev, three extracts gave the same `dim_requisition` (fingerprint `8ae9eb54f0327bfe`):
+      full, full again, and incremental with its 1 h overlap.
+    - Open requisitions now read 0.49 to 516.5 days (median 55.07).
+- **Every read of a version logs "All paths were ignored".** Spark's `DataSource` warns when
+  every path it is given has a hidden name (`_v_…` starts with `_`), then reads them anyway. It
+  has been in the logs since ADR-0024; gold's CLI output is where it showed. The RUNBOOK says it
+  is harmless. Silencing it takes a log4j setting, left for later.
+- **A finished run claimed it had published.**
+  - **Symptom:** rerunning a finished gold run printed "(published)" for each table.
+  - **Cause:** the tables were read back from the record.
+  - **Fix:** silver marks only what the call itself published, and gold now does too. It also
+    lists the tables in `TABLES` order, not the record's sorted keys.
+- **Lessons:**
+  - Test a guard with the failure it exists for, and check the message, not only that it raised.
+    The first version raised for the collision, but only as a side effect of how the table was
+    built.
+  - Take a derived value's as-of time from the data, not from when the data was read. Then a
+    re-extract changes nothing, and a test can say so.

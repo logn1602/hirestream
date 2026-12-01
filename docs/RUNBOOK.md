@@ -337,6 +337,59 @@ Needs HRIS bronze (`make generate`) and the PII salt (below).
   163 s at full (14.3 M rows). A run with nothing new takes 3 to 5 s. Silver at full is 1.1 GB,
   most of it email hashes, which don't compress.
 
+### Gold dimensions (T2.6; ADR-0025)
+`dim_date` needs the generator's run manifest (`make generate`). `dim_requisition` and
+`dim_candidate` need ATS silver (above). Gold reads silver only, so it needs no salt.
+
+- **Build every gold table:**
+
+  ```bash
+  uv run hirestream run gold
+  ```
+
+  Each table is built into `gold/<table>/_v_<run_id>/`, its keys are checked, and it is published
+  by replacing `state/current/gold/<table>.json`, one table at a time. `--tables
+  dim_date,dim_candidate` builds only those. The four dimensions rebuild in full every run.
+  `--mode`, `--reprocess-days` and `--as-of` are recorded for the facts (T2.8 on) and change
+  nothing here.
+- **What a run prints:**
+  - per table, its rows and version, with `(published)` when this run published it;
+  - the simulation window `dim_date` used;
+  - the ATS silver version the SCD1 dimensions read, its latest extract, and the newest change
+    that extract saw (`data as of`), which an open requisition's `days_open` counts to.
+- **Read a gold table** from its live version, as for silver: `cat
+  state/current/gold/dim_candidate.json` gives the version, and `gold/dim_candidate/_v_<version>/`
+  is the table.
+- **When to rerun:** after a new ATS silver version (`run silver --source ats` reported
+  "rebuilt"), and after `make generate` (a new window for `dim_date`). Extracting unchanged data
+  again (`ingest ats --full` on the same ats-db) gives the same gold: `days_open` counts to the
+  data's newest change, not to when the extract ran.
+- **"no ATS silver yet":** run `ingest ats`, then `run silver --source ats`.
+- **"needs the simulation window from exactly one generator run":** `_runs/` holds no run
+  manifest, or several. `make generate` leaves exactly one.
+- **A `GoldKeyError`** (for example "1 row(s) with a req_id have requisition_sk -1, the unknown
+  member's key", or "share a candidate_sk"):
+  - the table was not published, and the old version stays live;
+  - a real natural key hashed to -1, or two hashed to the same key (xxhash64; about 6 in a
+    billion at full);
+  - or silver let a null or duplicate natural key through. Look at the silver rows first.
+  - A collision needs a code change (ADR-0025); don't edit the pointer by hand.
+- **`VersionConflictError`:** another gold run published the same table while this one built it.
+  Check that no other gold job is running, then rerun.
+- **Retrying:** the same command with the same `--run-id`. A finished run says "already finished:
+  nothing to do" and prints what it built. A crashed one keeps the tables it had published and
+  builds the rest.
+- **State on disk:**
+  - `state/gold_runs/<run_id>.json`, write-once: per table, its version, rows and `published`;
+    the inputs; mode, as-of and reprocess days;
+  - `state/current/gold/<table>.json`: each table's live version.
+- **`WARN DataSource: All paths were ignored: …/_v_<version>`** is harmless. Spark warns when an
+  explicit path's name starts with `_`, then reads it anyway. Every read of a versioned table
+  logs it.
+- **Speed (a 10-core Mac, dev):** all four take 5.5 s, most of it Spark starting, with a peak heap
+  of 285 MB: 761 dates, 6 channels, 405 requisitions and 36,726 candidates, each count including
+  the unknown member.
+
 ### PII salt (ADR-0022)
 `HIRESTREAM_PII_SALT` keys every `email_hash`. Set it once per lake and never change it.
 

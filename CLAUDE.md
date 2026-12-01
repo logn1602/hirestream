@@ -29,6 +29,7 @@ Created in T0.2; keep this list current as targets are added.
 - `uv run --env-file .env hirestream run silver --source ats [--mode bulk]` — rebuild the five `silver.ats_*` tables from the current extract baseline (incremental: only when a new extract has arrived); needs `HIRESTREAM_PII_SALT` (ADR-0022; RUNBOOK "ATS silver", "PII salt")
 - `uv run --env-file .env hirestream run silver --source hris [--mode bulk]`: rebuild `silver.hris_snapshots` (+ quarantine) for each snapshot date with a new file, from that date's latest revision (`employees_YYYYMMDD_rN.csv.gz` supersedes); needs `HIRESTREAM_PII_SALT` (ADR-0023; RUNBOOK "HRIS silver")
 - `uv run --env-file .env hirestream ingest ats [--full]` — extract the ats-db into `bronze/ats/` by watermark; one write-once record per extract in `state/ats_watermarks/`; after `make generate` replaces the ats-db, `--full` starts a new baseline (ADR-0021; RUNBOOK "ATS extract")
+- `uv run hirestream run gold [--tables dim_date,dim_candidate]`: build gold tables (so far the four T2.6 dimensions, rebuilt in full), each into a new version published by `state/current/gold/<table>.json` after its key check; reads the generator's run manifest and the live ATS silver version, no salt; an open requisition's `days_open` counts to the extract's watermark, the data's newest change, so re-extracting the same data gives the same gold (ADR-0025; RUNBOOK "Gold dimensions")
 - `make pipeline PRESET=dev`
 - `make cloud-*` — billable; see guardrails below
 

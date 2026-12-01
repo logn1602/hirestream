@@ -360,6 +360,84 @@ def run_silver(
     _version_line(result.version, result.published)
 
 
+@run_app.command("gold")
+def run_gold(
+    tables: Annotated[
+        str | None, typer.Option(help="Comma-separated gold tables, e.g. dim_date. Default: all.")
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option(help="incremental or full; the dimensions so far rebuild in full either way."),
+    ] = "incremental",
+    reprocess_days: Annotated[
+        int | None,
+        typer.Option(
+            min=0, help="Trailing days facts reprocess (SPEC §10.5). Default: config/pipeline/."
+        ),
+    ] = None,
+    as_of: Annotated[
+        str | None,
+        typer.Option(help="The UTC time the run is for, ISO-8601. Default: now, to the hour."),
+    ] = None,
+    run_id: Annotated[str | None, typer.Option(help="Default: <UTC time>-gold-<4 hex>.")] = None,
+) -> None:
+    """Build gold tables from silver (SPEC §10, ADR-0025). Settings come from config/pipeline/."""
+    moment = _as_of(as_of)
+    # Spark is imported here, not at the top, so `generate` never pays for it.
+    from hirestream.config import PipelineConfigError, load_pipeline_config
+    from hirestream.transforms import gold
+    from hirestream.transforms.common.lake import Lake
+    from hirestream.transforms.common.lineage import RunContext
+    from hirestream.transforms.common.session import build_spark_session
+    from hirestream.transforms.common.versions import VersionConflictError
+
+    if mode not in gold.MODES:
+        raise typer.BadParameter(f"choose from {', '.join(gold.MODES)}", param_hint="--mode")
+    names = None if tables is None else [t.strip() for t in tables.split(",") if t.strip()]
+    if names is not None and (unknown := [n for n in names if n not in gold.TABLES]):
+        raise typer.BadParameter(
+            f"no such gold table: {', '.join(unknown)}; choose from {', '.join(gold.TABLES)}",
+            param_hint="--tables",
+        )
+    try:
+        config = load_pipeline_config()
+    except PipelineConfigError as exc:
+        raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
+    days = config.reprocess_days if reprocess_days is None else reprocess_days
+    started = datetime.now(UTC)
+    context = RunContext(run_id or f"{started:%Y%m%dT%H%M%SZ}-gold-{secrets.token_hex(2)}", started)
+    spark = build_spark_session(config.spark_settings(app_name="gold"))
+    lake = Lake(spark, config.lake_paths())
+    errors = (gold.GoldInputError, gold.GoldKeyError, VersionConflictError)
+    try:
+        result = gold.run(
+            lake,
+            context,
+            tables=names,
+            mode=cast("gold.GoldMode", mode),
+            as_of=moment,
+            reprocess_days=days,
+        )
+    except (*errors, ValueError) as exc:
+        typer.echo(f"run gold: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    record = result.record
+    note = " (already finished: nothing to do)" if result.skipped else ""
+    typer.echo(f"run_id={result.run_id} mode={record['mode']} as_of={record['as_of']}{note}")
+    for name, built in result.tables.items():
+        published = " (published)" if built.published else ""
+        rows = f"{built.rows:,} row{'' if built.rows == 1 else 's'}"
+        typer.echo(f"{name}: {rows} · version {built.version}{published}")
+    window, ats = record["inputs"]["window"], record["inputs"]["ats"]
+    if window is not None:
+        typer.echo(f"window: {window['sim_start']} .. {window['sim_end']}")
+    if ats is not None:
+        typer.echo(
+            f"ats silver: version {ats['version']}, extract {ats['extract']}, "
+            f"data as of {ats['data_as_of']}"
+        )
+
+
 def _run_silver_ats(
     lake: Lake, key: PiiKey, context: RunContext, mode: Mode, moment: datetime
 ) -> None:
