@@ -4,17 +4,19 @@ A source's transform is these steps with its own columns and time parsing:
 1. `read_contract_fields`: parse each line and read every contract field, cast to its type.
 2. `shared_checks` plus the source's own time checks, combined by `first_reason` into one reason
    code per line.
-3. `kept_events` (one row per event, the earliest copy) and `rejected_lines` (quarantine).
+3. `counted`: observe the classified lines, which keeps the JSON parse at one per line.
+4. `kept_events` (one row per event, the earliest copy) and `rejected_lines` (quarantine).
 
 Also here: `earliest_copy`, `flagged`, and the timezones the JVM knows.
 """
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from typing import Final
+from typing import Final, NamedTuple
 
-from pyspark.sql import Column, DataFrame, SparkSession, Window
+from pyspark.sql import Column, DataFrame, Observation, SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import StructType
 
@@ -34,6 +36,28 @@ PARSED: Final = "_json"  # the line as a VARIANT; null when it isn't a JSON obje
 CONTRACT_KEY: Final = "_key"  # the line's contract key, e.g. "interview_scheduled:v2"
 CLOCK_SKEW_HOURS: Final = 1  # how far event_ts may run ahead of its object's arrival
 Check = tuple[Column, Column]  # (failed, reason_detail)
+
+
+class Built(NamedTuple):
+    """A source's batch: its silver rows, its quarantine rows, and how many lines it read."""
+
+    rows: DataFrame
+    rejected: DataFrame
+    lines: Observation  # "lines"; set by the first action that runs either frame
+
+
+def counted(classified: DataFrame) -> tuple[DataFrame, Observation]:
+    """The classified lines with an observed count of them, and that observation.
+
+    It is also a floor for the filters that keep and reject lines: Spark never pushes a filter
+    below observed metrics, because that would change them. So those filters test the
+    classification's computed `reason_code`. Pushed below the classification, they had its
+    definition substituted into them, the JSON parse 133 times in each of the job board's
+    filters, and Spark evaluated every copy: the job board took 90 minutes at full
+    (ADR-0019, amended 2026-11-30).
+    """
+    lines = Observation(f"lines-{uuid.uuid4().hex}")
+    return classified.observe(lines, F.count(F.lit(1)).alias("lines")), lines
 
 
 def parse_lines(lines: DataFrame) -> DataFrame:

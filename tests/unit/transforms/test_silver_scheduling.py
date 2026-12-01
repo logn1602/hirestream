@@ -60,7 +60,7 @@ def test_every_contract_example_becomes_one_row(results: dict[str, Result]) -> N
 
 def test_rows_have_the_silver_schema(spark: SparkSession) -> None:
     empty = spark.createDataFrame([], LINE_SCHEMA)
-    built, quarantined = build(empty, RULES, known_zone_ids(spark), RUN)
+    built, quarantined, _ = build(empty, RULES, known_zone_ids(spark), RUN)
     expected = [(f.name, f.dataType) for f in SCHEDULING_EVENTS_SCHEMA.fields]
     assert [(f.name, f.dataType) for f in built.schema.fields] == expected
     assert tuple(quarantined.columns) == QUARANTINE_COLUMNS

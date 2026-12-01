@@ -16,6 +16,11 @@ def formatted_plan(df: DataFrame) -> str:
     )
 
 
+def optimized_plan(df: DataFrame) -> str:
+    """The optimized logical plan, as the optimizer left it (before physical planning)."""
+    return str(df._jdf.queryExecution().optimizedPlan().toString())
+
+
 def exchanges(df: DataFrame) -> list[str]:
     """The detail blocks of the plan's shuffles, each starting `(N) Exchange`, in plan order."""
     blocks = formatted_plan(df).split("\n\n")

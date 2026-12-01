@@ -42,9 +42,11 @@ from hirestream.transforms.common.lineage import SOURCE_FILE, SOURCE_LINE, RunCo
 from hirestream.transforms.common.manifest import Mode, RunRecord
 from hirestream.transforms.common.observed import observed_metrics
 from hirestream.transforms.common.quarantine import ReasonCode
+from hirestream.transforms.common.stream import Built
 
-# (lines, run, dedup partitions) -> (rows deduplicated within the batch, quarantine rows)
-Build = Callable[[DataFrame, RunContext, int], tuple[DataFrame, DataFrame]]
+# (lines, run, dedup partitions) -> rows deduplicated within the batch, quarantine rows, and the
+# observed count of the lines (`stream.counted`)
+Build = Callable[[DataFrame, RunContext, int], Built]
 
 # Bronze bytes per task of the deduplication's sort. Job board bronze is 63 gzip bytes a line at
 # both dev and full, so a task sorts about 33,000 rows: its share of a 1 GB heap with 10 tasks
@@ -81,12 +83,11 @@ class SilverRun:
 
 @dataclass(frozen=True)
 class _Batch:
-    """A batch's rows and quarantine rows, built twice from the same lines so that only the rows'
-    jobs carry the line count."""
+    """A batch's rows and quarantine rows, and what the runner needs to count and write them."""
 
     rows: DataFrame
     rejected: DataFrame
-    lines: Observation  # the lines read, filled by the first job that runs the rows
+    lines: Observation  # the lines read, filled by the first job that runs either frame
     partitions: int
 
 
@@ -145,12 +146,8 @@ def _batch(
     run_context: RunContext,
     partitions: int,
 ) -> _Batch:
-    lines = lake.read_lines([f.key for f in objects])
-    seen = _observation(source, "lines")
-    counted = lines.observe(seen, F.count(F.lit(1)).alias("lines"))
-    rows, _ = source.build(counted, run_context, partitions)
-    _, rejected = source.build(lines, run_context, partitions)
-    return _Batch(rows, rejected, seen, partitions)
+    built = source.build(lake.read_lines([f.key for f in objects]), run_context, partitions)
+    return _Batch(built.rows, built.rejected, built.lines, partitions)
 
 
 def _rebuild(
@@ -260,14 +257,21 @@ def _add(
 
 @contextmanager
 def _confs(spark: SparkSession, confs: Mapping[str, str]) -> Iterator[None]:
-    """Runtime SQL settings for the jobs planned inside, then whatever was there before."""
+    """Runtime SQL settings for the jobs planned inside, then whatever was there before.
+
+    Settings are applied inside the `try`, and only the ones applied are put back: if Spark
+    refuses one, those already set still come back, and the refused one is left alone.
+    """
     before = {key: spark.conf.get(key, None) for key in confs}
-    for key, value in confs.items():
-        spark.conf.set(key, value)
+    applied: list[str] = []
     try:
+        for key, value in confs.items():
+            spark.conf.set(key, value)
+            applied.append(key)
         yield
     finally:
-        for key, previous in before.items():
+        for key in reversed(applied):
+            previous = before[key]
             if previous is None:
                 spark.conf.unset(key)
             else:
