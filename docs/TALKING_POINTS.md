@@ -650,6 +650,48 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
     every reader go through the pointer, and name the version folders so a scan of the table's
     root finds nothing rather than every version.
 
+### Hash surrogate keys need a guard and an unknown member (T2.6, ADR-0025)
+- **Concept:** a surrogate key that is `xxhash64(natural key)` is the same on every rebuild, and
+  a fact computes it from its own copy of the natural key, with no lookup join.
+  - The cost: two keys can collide, or a real one can equal the unknown member's -1. That is rare
+    (about 6 in a billion at full), but silent: a fact would join to the wrong row.
+  - So every dimension is checked before it is published: no null or shared keys, and -1 only
+    on the unknown member, the one row with no natural key.
+  - The unknown member's text says "unknown", so reports group unresolved facts under a label.
+    Its ids stay null, so nothing joins through it.
+- **Rejected alternative:** sequence keys (`row_number`). They can't collide, but they change on
+  every rebuild, so every fact must be re-keyed, and facts need a lookup to find them.
+- **Interview question:** "Why hash keys instead of an identity column, and what can go wrong?"
+  - **Strong answer:** hash keys are deterministic.
+    - Rebuild a dimension and every key stays, so yesterday's facts still join.
+    - A fact can derive a key without reading the dimension, so facts and dimensions can build
+      in parallel.
+    - What can go wrong is a collision. With 64 bits and half a million keys the odds are about
+      one in 170 million, but don't rely on odds: check uniqueness on every build and fail
+      loudly.
+    - Check that no real row hits the reserved key (-1 for unknown).
+    - Know that Spark's xxhash64 of a null is its seed, 42, so null natural keys must be caught
+      too.
+
+### Durations as of the data, not as of today (T2.6, ADR-0025)
+- **Concept:** an open requisition's `days_open` counts to the as-of time of the extract the
+  table was built from, not to now.
+  - The same silver gives the same table on any day, and the age agrees with the status that
+    extract reported.
+  - The cost shows in a lake replayed from a past simulation. The extract runs today, so open
+    requisitions look 335 days older there.
+- **Rejected alternative:** `current_timestamp()`. The table would change every day with no new
+  data, so reruns couldn't be compared, and a backfill's answer would depend on when it ran.
+- **Interview question:** "A dashboard shows how long open requisitions have been open. Where do
+  you compute that?"
+  - **Strong answer:**
+    - Store the age as of the data's snapshot in the table, where it is deterministic and
+      testable.
+    - Compute the age as of today in the view or the BI layer, if the business wants a clock
+      that moves (`current_date - opened_date`).
+    - Keep "as of" explicit in the column's definition. The two differ whenever the data is
+      stale, and that difference is itself a freshness signal.
+
 ## Phase 3 — Orchestration and incremental processing
 
 ## Phase 4 — AWS
