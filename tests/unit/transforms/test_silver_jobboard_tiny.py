@@ -71,6 +71,8 @@ def test_quarantine_and_event_counts_equal_the_ground_truth(tiny: Tiny) -> None:
     assert counts == truth["expected_quarantine"][SOURCE]
     assert len(tiny.rows) == truth["streams"][SOURCE]["expected_silver_events"]
     assert len({row.event_id for row in tiny.rows}) == len(tiny.rows)
+    dropped = len(tiny.bronze.lines) - len(tiny.rows) - len(tiny.rejected)
+    assert dropped == truth["streams"][SOURCE]["expected_duplicates"]
 
 
 def test_each_quarantined_line_gets_the_reference_verdict(tiny: Tiny, contracts: Contracts) -> None:

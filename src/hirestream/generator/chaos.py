@@ -63,6 +63,10 @@ class ChaosTruth:
     event_types: Counter[tuple[str, str]] = field(default_factory=Counter)  # (source, event_type)
     lines: Counter[str] = field(default_factory=Counter)  # lines delivered, duplicates included
     duplicates: Counter[tuple[str, str]] = field(default_factory=Counter)  # (source, regular|storm)
+    # Copies silver drops as duplicates: an event's usable copies beyond the first. Unlike
+    # `duplicates`, a copy that silver quarantines (malformed, or a start without its timezone)
+    # is not one, so lines = (events - unusable) + silver_duplicates + quarantined lines.
+    silver_duplicates: Counter[str] = field(default_factory=Counter)
     malformed: Counter[tuple[str, str]] = field(default_factory=Counter)  # (source, kind)
     lost: Counter[str] = field(default_factory=Counter)  # events whose every copy is malformed
     unusable: Counter[str] = field(default_factory=Counter)  # no copy silver can keep (ADR-0015)
@@ -226,6 +230,8 @@ class ChaosLayer:
             truth.lines[source] += len(copies) - 1  # the one copy is counted below
             truth.lost[source] += bad == len(copies)
             unusable += missing_tz or bad == len(copies)  # every kept copy would be quarantined
+            usable = 0 if missing_tz else len(copies) - bad
+            truth.silver_duplicates[source] += max(usable - 1, 0)
         truth.lines[source] += n
         truth.renamed[source] += renamed
         truth.unresolvable_timezone[source] += unresolvable

@@ -75,6 +75,8 @@ def test_quarantine_and_event_counts_equal_the_ground_truth(tiny: Tiny) -> None:
     assert counts == tiny.bronze.truth["expected_quarantine"][SOURCE]
     assert len(tiny.rows) == tiny.bronze.truth["streams"][SOURCE]["expected_silver_events"]
     assert len({row.event_id for row in tiny.rows}) == len(tiny.rows)
+    dropped = len(tiny.bronze.lines) - len(tiny.rows) - len(tiny.rejected)
+    assert dropped == tiny.bronze.truth["streams"][SOURCE]["expected_duplicates"]
 
 
 def kept_copies(tiny: Tiny) -> dict[str, list[Copy]]:

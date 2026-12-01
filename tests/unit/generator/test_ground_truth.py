@@ -118,6 +118,12 @@ def test_stream_counts_and_expected_quarantine(
             sum(n for (s, _), n in chaos.malformed.items() if s == source)
             + chaos.unresolvable_timezone[source]
         )
+        # Every delivered line is kept, dropped as a duplicate or quarantined: once each.
+        assert section["lines"] == (
+            section["expected_silver_events"]
+            + section["expected_duplicates"]
+            + sum(reasons.values())
+        ), source
     bug = truth["streams"]["scheduling-service"]["timezone_bug"]
     assert bug["naive_starts"] == dict(backfill.simulation.scheduling_truth.naive_starts)
 

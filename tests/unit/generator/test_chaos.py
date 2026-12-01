@@ -184,6 +184,49 @@ def test_unresolvable_timezones_count_well_formed_copies(cfg: GeneratorConfig) -
     assert truth.unusable[SCHEDULING] == 20_000  # no copy of any event can be placed in time
 
 
+def _usable(line: bytes) -> str | None:
+    """The event id of a well-formed `_jobboard` line, None for a line chaos broke."""
+    try:
+        body = json.loads(line)
+    except json.JSONDecodeError:
+        return None  # truncated_json
+    if not all(k in body for k in ("event_id", "event_type", "event_ts")):
+        return None  # missing_required_field
+    context = body["context"]
+    if "session_id" not in context:
+        return None
+    enums = [body["event_type"], *(v for v in context.values() if isinstance(v, str))]
+    return None if any(v.isupper() for v in enums) else body["event_id"]  # invalid_enum
+
+
+def test_silver_duplicates_leave_out_the_copies_silver_quarantines(
+    raw_config: dict[str, Any], write_config: WriteConfig
+) -> None:
+    # Every event is duplicated and a third of all copies are broken, so many duplicated events
+    # have a copy that silver quarantines rather than drops as a duplicate.
+    cfg = _config(raw_config, write_config, malformed_rate=0.3, duplicate_rate=1.0)
+    layer, target = _layer(cfg)
+    layer.write(_jobboard(4_000))
+    layer.write(_scheduling(2_000, timezone=False))
+    truth = layer.truth
+    for source in (JOBBOARD, SCHEDULING):
+        quarantined = (
+            sum(n for (s, _), n in truth.malformed.items() if s == source)
+            + truth.unresolvable_timezone[source]
+        )
+        kept = truth.events[source] - truth.unusable[source]
+        assert truth.lines[source] == kept + truth.silver_duplicates[source] + quarantined
+        delivered = sum(n for (s, _), n in truth.duplicates.items() if s == source)
+        assert truth.silver_duplicates[source] < delivered  # what the old count got wrong
+    usable = Counter(
+        event_id
+        for d in target.deliveries
+        if d.source == JOBBOARD and (event_id := _usable(d.line)) is not None
+    )
+    assert truth.silver_duplicates[JOBBOARD] == sum(n - 1 for n in usable.values())
+    assert truth.silver_duplicates[SCHEDULING] == 0  # without a timezone no copy is kept
+
+
 def _first_copies(target: Collect) -> tuple[Counter[str], dict[str, int]]:
     """Copies per event id, and each event's first arrival (malformed lines skipped)."""
     copies: Counter[str] = Counter()
