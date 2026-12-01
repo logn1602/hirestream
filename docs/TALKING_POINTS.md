@@ -617,6 +617,23 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
     buckets must sum to the input. That sum found a double count that field-by-field checks had
     passed since T1.10, and a test that forces the rare case keeps it from returning.
 
+### One parse, copied 133 times by filter pushdown (T2.3 perf, ADR-0019 amendment)
+- **Concept:** pushing a filter below a projection substitutes the aliases it reads with their
+  definitions, with no cost check. The job board's keep and reject filters read a reason code
+  built from dozens of fields extracted from the parsed line, so each filter held the JSON parse
+  133 times, and Spark ran every copy: 90 minutes at full. Observing the classified lines puts a
+  floor under the filters, because Spark never pushes a filter below observed metrics. The
+  parse now runs once, and full takes 221 s.
+- **Rejected alternative:** excluding the two pushdown rules for these jobs. It is a session
+  setting rather than a property of the plan, so any other caller, or a Spark release that moves
+  the substitution, would bring the copies back.
+- **Interview question:** "A Spark job is CPU-bound and the code computes each value once. How
+  do you find the waste?"
+  - **Strong answer:** count the expensive expression in the optimized plan, not in the code.
+    Then exclude optimizer rules to find the one that copies it, in combination as well as one
+    at a time, since Spark composes rules and runs some twice. Fix the plan's structure rather
+    than turning rules off, and keep a test that counts the expression.
+
 ## Phase 3 — Orchestration and incremental processing
 
 ## Phase 4 — AWS

@@ -313,15 +313,80 @@ a collection, the highest after any and after a mixed one; the second is the nea
   records which writer each run used and checks that incremental runs equal one bulk run, which
   is what keeps them from drifting.
 - **The CLI prints n:** `dedup: 676 partitions for 1,351.3 MiB of bronze`.
-- **Known cost, not memory:** the job board takes 221 s at dev and 90 min at full.
-  - Spark's event log puts nearly all of it in the two jobs' classification stages, at 480 to
-    700 µs of CPU a line, far more than one JSON parse.
-  - The optimized filter that keeps or rejects lines carries the reason code's whole expression,
-    with `parseJson` in it 133 times.
-  - Neither filter pushdown nor constraint propagation puts it there: excluding either or both
-    changed neither the copies nor the time (184 to 226 s at dev).
-  - It predates this change (T2.3's tiny bulk took 193 s). Finding what does inline it, and
-    keeping the filters from it, is a follow-up.
+- **Known cost, resolved the same day:** the job board took 221 s at dev and 90 min at full,
+  because the JSON parse was substituted into its filters 133 times. The next amendment has the
+  cause and the fix. The first version of this bullet said filter pushdown was not the cause:
+  that experiment excluded only `PushDownPredicates`, and Spark also runs
+  `PushPredicateThroughNonJoin` on its own, which did the same.
+
+## Amendment (2026-11-30): each line is parsed once
+### Problem
+After the first amendment, the job board took 221 s at dev and 5,389 s (90 min) at full. Spark's
+event log put nearly all of it in the classification stages, at 480 to 700 µs of CPU a line, and
+the optimized filters that keep and reject lines each held the JSON parse 133 times.
+
+### Diagnosis
+Optimizer rules excluded one set at a time (`spark.sql.optimizer.excludedRules`), counting the
+parse in the job board's optimized plans:
+
+| excluded | parse copies (in the filters) |
+|---|--:|
+| nothing | 134 (133) |
+| `CollapseProject` | 134 (133) |
+| `PushDownPredicates` | 134 (133) |
+| `PushPredicateThroughNonJoin` | 134 (133) |
+| `InferFiltersFromConstraints` | 134 (133) |
+| `ColumnPruning` | 134 (133) |
+| `PushDownPredicates` and `PushPredicateThroughNonJoin` | 1 (0) |
+
+- **Filter pushdown:** pushing a filter through a projection replaces each alias it reads with
+  the alias's definition. The filters read `reason_code`, whose checks read dozens of fields, each
+  an extraction from the parsed line, so the parse was copied into the filter once per reference.
+  Spark has no cost check on that substitution, and its generated filter code ran every copy.
+- **Why one exclusion changed nothing:** `PushDownPredicates` includes `PushPredicateThroughNonJoin`,
+  and Spark also runs that one on its own in another batch, so either does the substitution
+  when the other is excluded. Spark's plan change log, with `spark.sql.debug.maxToStringFields`
+  raised so it doesn't truncate, names `PushDownPredicates` first and then, with it excluded,
+  `PushPredicateThroughNonJoin`.
+- **The cost:** with both excluded, the job board's dev bulk took 37 s instead of 221 s.
+
+### Decision
+Each source's `build` counts its classified lines with an observed metric (`stream.counted`)
+between the classification and the filters that keep and reject lines.
+- Spark never pushes a filter below observed metrics, because that would change them. The
+  filters stay above the classification and test its computed `reason_code`, and the parse runs
+  once a line.
+- The count is the run's line count, which the runner already needed. It used to be observed on
+  the raw lines, with the frames built twice so that only the rows' jobs carried it; `build` now
+  returns it with the frames (`stream.Built`).
+- A test counts the parse in both optimized plans of both sources and expects one. With the old
+  plan it finds 214 in scheduling's and 134 in the job board's.
+
+### Results
+Bulk, seed 1602, 10-core Mac, Spark's default 1 GB heap, Spark's event log on. Lines, written,
+duplicates and quarantined by reason all equal the ground truth (`expected_silver_events`,
+`expected_duplicates`, `expected_quarantine`, ADR-0015 §8) in every row. Heap is as in the first
+amendment.
+
+| | n | time (first amendment) | time | heap: any | heap: mixed | full GCs |
+|---|--:|--:|--:|--:|--:|--:|
+| scheduling, dev | 10 | 30 s | 24 s | 744 MB | 247 MB | 0 |
+| scheduling, full | 32 | 151 s | 42 s | 887 MB | 451 MB | 0 |
+| job board, dev | 54 | 221 s | 42 s | 903 MB | 529 MB | 0 |
+| job board, full | 676 | 5,389 s | 221 s | 919 MB | 734 MB | 0 |
+
+- **Same output:** the dev tables' content fingerprints equal those of the first amendment's
+  runs.
+- **The merge at size:** the incremental replay of dev's last 48 h again wrote nothing and left
+  both tables unchanged, in 6.5 s and 7.5 s.
+
+### Alternatives considered
+- **Exclude both pushdown rules in the runner's jobs.** Rejected. It is a setting, not a property
+  of the plan: code that builds the frames outside the runner gets the copies back, and so would a
+  Spark release that moves the substitution into another rule.
+- **Keep the filters above the dedup window, as ADR-0023 did.** Rejected. It works for the rows,
+  but the rejects don't pass through that window, and routing them through it would shuffle every
+  raw line (about 13 GB at full) to keep 22,767 of them.
 
 ## References
 - `docs/SPEC.md` §7, §8, §9.1, §9.2, §12.2, §20
