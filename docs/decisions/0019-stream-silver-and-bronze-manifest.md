@@ -289,9 +289,9 @@ a collection, the highest after any and after a mixed one; the second is the nea
 
 - **The one full collection,** in the job board's full run, left 173 MB in use: the heap was
   full of garbage, not of live data.
-- **Duplicates** are lines - written - quarantined. The ground truth's duplicate counts are
-  higher by 1, 30, 60 and 687, because it counts a malformed copy of an event both as a
-  duplicate and as quarantined. That is the generator's to fix.
+- **Duplicates** are lines - written - quarantined, and equal the ground truth's
+  `expected_duplicates` in every row (ADR-0015 §8, version 2). Version 1 had only
+  `duplicates`, which also counts a copy silver quarantines: 1, 30, 60 and 687 lines here.
 - **The merge at size:** after the dev bulk runs, an incremental replay of the last 48 h with the
   bulk record removed (as after a crash) wrote nothing, counted every line as a duplicate or a
   reject, and left both tables' fingerprints unchanged: scheduling's 27 objects in 6.7 s, the job
