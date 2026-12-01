@@ -48,6 +48,11 @@ LAUNCH_CONFS: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 _SHUFFLE_PARTITIONS = "spark.sql.shuffle.partitions"
+# Spark's DataSource logs this warning whenever every path it is given has a name starting with
+# "_", then reads those paths anyway. Every read of a table version (`_v_<run_id>/`, ADR-0024)
+# is such a read, so the session drops this one message; the logger's other warnings still print.
+DATA_SOURCE_LOGGER: Final = "org.apache.spark.sql.execution.datasources.DataSource"
+IGNORED_PATHS_WARNING: Final = "All paths were ignored"
 _RESERVED = frozenset({*PIPELINE_CONFS, *LAUNCH_CONFS, _SHUFFLE_PARTITIONS})
 
 
@@ -113,6 +118,7 @@ def build_spark_session(settings: SparkSettings) -> SparkSession:
         builder = builder.config(key, value)
     spark = builder.getOrCreate()
     verify_session(spark)
+    drop_ignored_paths_warning(spark)
     return spark
 
 
@@ -155,3 +161,26 @@ def jvm(spark: SparkSession) -> Any:
 
 def jvm_default_timezone(spark: SparkSession) -> str:
     return str(jvm(spark).java.util.TimeZone.getDefault().getID())
+
+
+def drop_ignored_paths_warning(spark: SparkSession) -> None:
+    """Add a log4j2 filter to Spark's DataSource logger that drops IGNORED_PATHS_WARNING and
+    passes every other message. Adds it once, however often it is called."""
+    core = jvm(spark).org.apache.logging.log4j.core
+    context = core.LoggerContext.getContext(False)
+    config = context.getConfiguration()
+    logger = config.getLoggerConfig(DATA_SOURCE_LOGGER)
+    if logger.getName() != DATA_SOURCE_LOGGER:  # it shares an ancestor's: give it its own
+        logger = core.config.LoggerConfig(DATA_SOURCE_LOGGER, None, True)
+        config.addLogger(DATA_SOURCE_LOGGER, logger)
+    elif IGNORED_PATHS_WARNING in str(logger.getFilter()):  # a string filter prints its text
+        return
+    result = getattr(core, "Filter$Result")
+    logger.addFilter(
+        core.filter.StringMatchFilter.newBuilder()
+        .setMatchString(IGNORED_PATHS_WARNING)
+        .setOnMatch(result.DENY)
+        .setOnMismatch(result.NEUTRAL)
+        .build()
+    )
+    context.updateLoggers()

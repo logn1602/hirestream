@@ -848,8 +848,8 @@ Entry template:
     - Open requisitions now read 0.49 to 516.5 days (median 55.07).
 - **Every read of a version logs "All paths were ignored".** Spark's `DataSource` warns when
   every path it is given has a hidden name (`_v_…` starts with `_`), then reads them anyway. It
-  has been in the logs since ADR-0024; gold's CLI output is where it showed. The RUNBOOK says it
-  is harmless. Silencing it takes a log4j setting, left for later.
+  has been in the logs since ADR-0024; gold's CLI output is where it showed. The session drops
+  it now (next entry).
 - **A finished run claimed it had published.**
   - **Symptom:** rerunning a finished gold run printed "(published)" for each table.
   - **Cause:** the tables were read back from the record.
@@ -861,3 +861,26 @@ Entry template:
     built.
   - Take a derived value's as-of time from the data, not from when the data was read. Then a
     re-extract changes nothing, and a test can say so.
+
+## 2026-12-01: dropping one Spark warning without the rest of its logger (T2.6 follow-up)
+- **Symptom:** every read of a table version logged `WARN DataSource: All paths were ignored`,
+  then read the folder anyway.
+- **Root cause:** Spark warns when every path it is given has a hidden name, and `_v_<run_id>`
+  starts with `_` on purpose (ADR-0024).
+- **What else that logger says:**
+  - Setting the whole `DataSource` logger to ERROR would have been one line.
+  - The class has other messages too, such as "Multiple sources found for …" and "Falling back
+    to inferred dataType", which can matter.
+  - Finding those took a detour. macOS `strings` refuses `.class` files: their `CAFEBABE` magic
+    is also the Mach-O "fat binary" magic, so it reports a truncated fat file. A few lines of
+    Python pulled the text out instead.
+- **Fix:** the session adds a log4j2 `StringMatchFilter` on that logger that drops only this
+  message, once however often a session is built.
+  - A test reads a `_v_` folder and checks what the logger wrote: nothing about ignored paths,
+    while another warning sent through the same logger still arrives.
+  - Without the filter, the test sees the warning.
+- **One worry that didn't happen:** Spark's console filter for PySpark sessions hides INFO. I
+  thought it might let a logger's INFO through once that logger has its own configuration, which
+  the filter needs. A real `run gold` printed no `DataSource` INFO lines.
+- **Lesson:** to silence noise, filter the message, not the logger. A logger's other messages are
+  why it exists.

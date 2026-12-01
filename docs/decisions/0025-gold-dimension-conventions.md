@@ -149,9 +149,10 @@
     `days_open` should hide by counting to the clock.
 - **The guard runs on every build,** so a collision at full is a failed run with a message,
   never a wrong join.
-- **Reading a version logs a Spark warning.** Reading any `_v_` folder directly logs `WARN
-  DataSource: All paths were ignored`. Spark warns because the name starts with `_`, then reads
-  the path anyway: harmless, but noisy (NOTES).
+- **Reading a version made Spark warn.** Reading any `_v_` folder directly logged `WARN
+  DataSource: All paths were ignored`: Spark warns because the name starts with `_`, then reads
+  the path anyway. The session now drops that one message, and the logger's other warnings
+  still print (NOTES).
 - **Follow-ups:**
   - T2.7 adds `dim_employee` to `gold.TABLES`; its SCD2 history does need incremental runs.
   - T2.8 on: facts use `keys` and resolve unmatched keys to -1.
