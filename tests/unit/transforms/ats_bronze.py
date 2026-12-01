@@ -71,10 +71,18 @@ def candidate(
             internal, datetime(2025, 1, 1), updated)  # fmt: skip
 
 
-def requisition(req_id: str, updated: datetime, *, title: str = "Engineer") -> Row:
-    opened = datetime(2025, 1, 2)
-    return (req_id, title, "engineering", "L4", "Platform", "Data", "Seattle", 2, "E100", None,
-            "open", False, False, opened, None, opened, updated)  # fmt: skip
+def requisition(
+    req_id: str,
+    updated: datetime,
+    *,
+    title: str = "Engineer",
+    status: str = "open",
+    opened: datetime = datetime(2025, 1, 2),
+    closed: datetime | None = None,
+    recruiter: str | None = None,
+) -> Row:
+    return (req_id, title, "engineering", "L4", "Platform", "Data", "Seattle", 2, "E100", recruiter,
+            status, False, False, opened, closed, opened, updated)  # fmt: skip
 
 
 def application(
@@ -84,9 +92,10 @@ def application(
     *,
     status: str = "active",
     stage: str = "applied",
+    applied: datetime = datetime(2025, 2, 1),
 ) -> Row:
-    return (application_id, candidate_id, "r1", "career_site", datetime(2025, 2, 1), stage,
-            status, None, updated)  # fmt: skip
+    return (application_id, candidate_id, "r1", "career_site", applied, stage, status, None,
+            updated)  # fmt: skip
 
 
 def offer(offer_id: str, updated: datetime, *, status: str = "extended") -> Row:
