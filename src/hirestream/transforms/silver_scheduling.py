@@ -40,7 +40,9 @@ from hirestream.transforms.common.quarantine import (
 )
 from hirestream.transforms.common.stream import (
     CONTRACT_KEY,
+    Built,
     contract_field,
+    counted,
     first_reason,
     flagged,
     kept_events,
@@ -178,15 +180,19 @@ def build(
     run: RunContext,
     *,
     partitions: int | None = None,
-) -> tuple[DataFrame, DataFrame]:
-    """(silver rows, quarantine rows) for a batch of bronze lines from `Lake.read_lines`.
+) -> Built:
+    """Silver rows, quarantine rows and the line count for a batch of bronze lines from
+    `Lake.read_lines`.
 
     Rows are deduplicated within the batch: one per `event_id`, the earliest copy, over
     `partitions` tasks (`earliest_copy`). Quarantine has one row per rejected line, before
-    deduplication, so every bad copy is accounted for.
+    deduplication, so every bad copy is accounted for. Both come from the counted lines, which
+    keeps the JSON parse at one per line (`counted`).
     """
-    classified = classify(lines, rules, zone_ids)
-    return events(classified, run, partitions=partitions), quarantine(classified, run)
+    classified, lines_read = counted(classify(lines, rules, zone_ids))
+    return Built(
+        events(classified, run, partitions=partitions), quarantine(classified, run), lines_read
+    )
 
 
 def classify(lines: DataFrame, rules: SourceRules, zone_ids: tuple[str, ...]) -> DataFrame:

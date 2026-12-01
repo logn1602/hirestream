@@ -15,12 +15,13 @@ from typing import Any
 from pyspark.sql import DataFrame, Row, SparkSession
 
 from hirestream.transforms.common.lake import LINE_SCHEMA
+from hirestream.transforms.common.stream import Built
 
 ARRIVAL = datetime(2030, 1, 1)  # after every example's event_ts
 Body = str | dict[str, Any]
 Line = Body | tuple[Body, str, int, datetime]  # a body, or (body, file, line number, arrival)
 Result = tuple[list[Row], list[Row]]  # (silver rows, quarantine rows)
-Build = Callable[[DataFrame], tuple[DataFrame, DataFrame]]
+Build = Callable[[DataFrame], Built]
 
 
 class Cases(dict[str, list[Line]]):
@@ -45,7 +46,7 @@ class Cases(dict[str, list[Line]]):
                 )
                 key = f"bronze/{self.folder}/{name}/{file}"
                 data.append((json_text(body), key, number, arrived))
-        rows, quarantined = build(spark.createDataFrame(data, LINE_SCHEMA))
+        rows, quarantined, _ = build(spark.createDataFrame(data, LINE_SCHEMA))
         out: dict[str, Result] = {name: ([], []) for name in self}
         for row in rows.collect():
             out[row._source_file.split("/")[2]][0].append(row)

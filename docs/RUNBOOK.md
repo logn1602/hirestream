@@ -170,8 +170,8 @@ scheduling. Each source has its own table, quarantine and manifest, so they run 
   `quarantine/jobboard`, `state/bronze_manifest/jobboard`), then processes everything. Bronze is
   never touched. Tiny takes about 45 s for scheduling and about 3 min for the job board (178k
   lines in 2,225 objects). At seed 1602 on a 10-core Mac, on Spark's default 1 GB heap,
-  scheduling takes 30 s at dev and 151 s at full; the job board takes 221 s at dev and about
-  90 min at full, a known cost (ADR-0019, amended 2026-11-30).
+  scheduling takes 24 s at dev and 42 s at full, and the job board 42 s at dev and about 4 min
+  at full (ADR-0019, amended 2026-11-30).
 - **Process what is new:**
 
   ```bash

@@ -58,7 +58,7 @@ def test_every_contract_example_becomes_one_row(results: dict[str, Result]) -> N
 
 
 def test_rows_have_the_silver_schema(spark: SparkSession) -> None:
-    built, quarantined = build(spark.createDataFrame([], LINE_SCHEMA), RULES, RUN)
+    built, quarantined, _ = build(spark.createDataFrame([], LINE_SCHEMA), RULES, RUN)
     expected = [(f.name, f.dataType) for f in JOBBOARD_EVENTS_SCHEMA.fields]
     assert [(f.name, f.dataType) for f in built.schema.fields] == expected
     assert tuple(quarantined.columns) == QUARANTINE_COLUMNS
@@ -66,7 +66,7 @@ def test_rows_have_the_silver_schema(spark: SparkSession) -> None:
 
 def test_only_the_tables_columns_enter_the_dedup_shuffle(spark: SparkSession) -> None:
     line = (json_text(example("job_view")), "bronze/jobboard/a.jsonl.gz", 1, RUN.started_at)
-    built, _ = build(spark.createDataFrame([line], LINE_SCHEMA), RULES, RUN, partitions=7)
+    built, _, _ = build(spark.createDataFrame([line], LINE_SCHEMA), RULES, RUN, partitions=7)
     [shuffle] = [b for b in exchanges(built) if "REPARTITION_BY_NUM" in b]
     assert "hashpartitioning(event_id#" in shuffle and ", 7)" in shuffle
     # Not the raw line (about 520 bytes a line at dev) or the reason columns: only what silver

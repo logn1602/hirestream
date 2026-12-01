@@ -736,6 +736,9 @@ Entry template:
     propagation, or both changed neither the copies nor the time (184 to 226 s at dev), so
     neither is the cause. Spark's plan change log truncates plans this size, so it can't name
     the rule either. A follow-up.
+  - **Correction, same day:** pushdown was the cause. "Excluding pushdown" excluded only
+    `PushDownPredicates`; Spark also runs `PushPredicateThroughNonJoin` on its own, which did
+    the same substitution. See the next entry but one.
 - **Lesson:** a cache is also a plan boundary. Removing one makes every action plan the whole
   lineage, and the optimizer has its own memory limits: test the uncached plan on the smallest
   input too, not only the largest.
@@ -766,3 +769,33 @@ Entry template:
 - **Lesson:** reconcile totals with an identity in which every line appears exactly once.
   Checking each field against its own definition passed since T1.10, because each field was
   right; only their sum was wrong.
+
+## 2026-11-30: the job board's 90 minutes were one parse, copied 133 times (T2.3 perf)
+- **Symptom:** after the heap fix, the job board's bulk took 221 s at dev and 5,389 s at full.
+  The event log put it in the classification stages, at 480 to 700 µs of CPU a line, and the
+  optimized filters that keep and reject lines each held `parseJson(value)` 133 times.
+- **How I found the rule:** I excluded optimizer rules one set at a time and counted the parse in
+  the optimized plans. `CollapseProject`, `PushDownPredicates`, `PushPredicateThroughNonJoin`,
+  `InferFiltersFromConstraints` and `ColumnPruning` each alone left all 134 copies; the two
+  pushdown rules together left 1. With `spark.sql.debug.maxToStringFields` raised, the plan
+  change log names `PushDownPredicates` first, then, with it excluded,
+  `PushPredicateThroughNonJoin`.
+- **Root cause:** pushing a filter through a projection replaces each alias the filter reads
+  with its definition. `reason_code` reads dozens of extracted fields, so the parse was copied
+  into the filter once per reference, and the generated filter code ran every copy.
+  `PushDownPredicates` contains `PushPredicateThroughNonJoin`, which Spark also runs on its own,
+  so excluding either alone changes nothing. That is why my experiment in the heap fix, which
+  excluded only `PushDownPredicates`, wrongly cleared pushdown.
+- **Fix:** each source's `build` observes the classified lines (the run's line count) between the
+  classification and those filters. Spark never pushes a filter below observed metrics, since
+  that would change them, so the filters test the computed `reason_code` and the parse runs once
+  a line. A test counts it in both sources' optimized plans; with the old plan it finds 214
+  (scheduling) and 134 (job board).
+- **Results:** the job board's full bulk went from 5,389 s to 221 s and its dev bulk from 221 s
+  to 42 s; scheduling from 151 s to 42 s at full. All four runs equal the ground truth, with no
+  full collection on the 1 GB heap, and dev's tables have the same fingerprints as before.
+- **Also, from the heap fix's review:** `_confs` now applies settings inside its `try` and puts
+  back only the ones it applied, so a setting Spark refuses can't leave the others changed.
+- **Lesson:** when excluding a rule changes nothing, exclude it together with its siblings
+  before ruling it out: Spark composes rules and runs some of them twice. And count an
+  expensive expression in the optimized plan, not in the code.

@@ -7,6 +7,7 @@ records which one each run used: incremental runs equalling one bulk run is what
 from drifting apart. Every run in it also runs with caching disabled (ADR-0019, amended
 2026-11-30)."""
 
+import re
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ from hirestream.transforms.common.lineage import RunContext, content_fingerprint
 from hirestream.transforms.common.manifest import BronzeChangedError, Mode
 from hirestream.transforms.common.stream_silver import SilverRun, StreamSource, dedup_partitions
 from tests.unit.transforms.bronze import event_at, example, put_object, view_at
+from tests.unit.transforms.plans import optimized_plan
 
 H1 = datetime(2025, 3, 1, 10, tzinfo=UTC)
 H2 = H1 + timedelta(hours=1)
@@ -242,6 +244,44 @@ def test_the_merge_gives_the_session_its_settings_back(
     # on these very batches (ADR-0019, amended 2026-11-30); the session keeps its own setting.
     assert "r1" in history.runs
     assert spark.conf.get("spark.sql.constraintPropagation.enabled") == "true"
+
+
+# The JSON parse in any spelling a plan may show: the SQL function (`try_parse_json`,
+# `parse_json`) or, once optimized, the method it is replaced with (`parseJson`).
+PARSE = re.compile(r"(?:try_)?parse_json\(|parseJson\(")
+
+
+@pytest.mark.parametrize(
+    ("module", "folder", "line"),
+    [
+        (silver_scheduling, "scheduling", event_at(H1)),
+        (silver_jobboard, "jobboard", view_at(H1)),
+    ],
+)
+def test_each_line_is_parsed_once(
+    spark: SparkSession, tmp_path: Path, module: Any, folder: str, line: dict[str, Any]
+) -> None:
+    # From files, not an in-memory frame: Spark evaluates projections of in-memory rows while
+    # planning, which would leave no parse to count.
+    lake = Lake(spark, LakePaths.from_root(tmp_path))
+    key = put_object(lake, H1, [line, line, '{"event_id": "trunc'], source=folder)
+    built = module.stream_source(spark).build(lake.read_lines([key]), RunContext("p", STARTED), 3)
+    with stream_silver._confs(spark, {"spark.sql.debug.maxToStringFields": "100000"}):
+        plans = {"rows": optimized_plan(built.rows), "rejected": optimized_plan(built.rejected)}
+    # Filters pushed below the classification had the parse substituted into them: the job
+    # board's plans held it 134 times, and its full preset took 90 minutes (ADR-0019).
+    assert {name: len(PARSE.findall(plan)) for name, plan in plans.items()} == {
+        "rows": 1,
+        "rejected": 1,
+    }
+
+
+def test_a_refused_setting_leaves_the_others_as_they_were(spark: SparkSession) -> None:
+    key = "spark.sql.constraintPropagation.enabled"
+    confs = {key: "false", "spark.sql.warehouse.dir": "/elsewhere"}  # static: refused at runtime
+    with pytest.raises(Exception, match="CANNOT_MODIFY"), stream_silver._confs(spark, confs):
+        pytest.fail("the jobs ran although a setting was refused")
+    assert spark.conf.get(key) == "true"
 
 
 def test_a_setting_that_was_set_comes_back_after_the_merge(spark: SparkSession) -> None:
