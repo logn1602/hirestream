@@ -63,6 +63,7 @@ def test_layer_keys_and_their_round_trip() -> None:
     assert paths.gold("fct_interview") == "gold/fct_interview"
     assert paths.quarantine("jobboard") == "quarantine/jobboard"
     assert paths.state("bronze_manifest", "scheduling") == "state/bronze_manifest/scheduling"
+    assert paths.ops("dq_results", "r1", "silver") == "ops/dq_results/r1/silver"
     key = "bronze/hris/snapshot_date=2026-01-01/employees_20260101.csv.gz"
     assert paths.key(paths.uri(key)) == key
 
@@ -349,6 +350,8 @@ def test_delete_tree_removes_derived_data_and_refuses_bronze(lake: Lake) -> None
     put(lake, "bronze/scheduling/part-0.jsonl.gz", ["{}"])
     with pytest.raises(PermissionError, match="refusing to delete 'bronze/scheduling'"):
         lake.delete_tree("bronze/scheduling")
+    with pytest.raises(PermissionError, match="refusing to delete 'ops/dq_results'"):
+        lake.delete_tree("ops/dq_results")  # DQ results are a record: append-only too
     assert lake.exists("bronze/scheduling/part-0.jsonl.gz")
 
 

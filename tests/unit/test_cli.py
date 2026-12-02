@@ -532,3 +532,123 @@ def test_run_gold_without_its_inputs(silver_lake: Lake, table: str, message: str
 def test_run_gold_rejects_bad_arguments(args: list[str], message: str) -> None:
     result = runner.invoke(app, ["run", "gold", *args])
     assert result.exit_code == 2 and message in plain(result.output)
+
+
+DQ = ["dq", "run", "--layer", "silver", "--as-of", "2025-03-02T00:00:00Z"]
+FAILING_CHECKS = """
+- id: S-JB-01
+  layer: silver
+  table: silver.jobboard_events
+  type: unique
+  params: { columns: [event_id] }
+  severity: error
+  blocking: true
+  description: event_id is unique after dedupe
+- id: S-JB-90
+  layer: silver
+  table: silver.jobboard_events
+  type: row_count_min
+  params: { fail: 10 }
+  severity: error
+  blocking: true
+  description: at least ten events
+- id: S-JB-91
+  layer: silver
+  table: silver.jobboard_events
+  type: freshness
+  params: { column: _arrival_ts, fail: 1 }
+  severity: warn
+  blocking: false
+  description: the newest arrival is within an hour of the logical date's end
+"""
+
+
+@pytest.fixture
+def board_lake(silver_lake: Lake, monkeypatch: pytest.MonkeyPatch) -> Lake:
+    """silver_lake with its job board silver built, and no Slack webhook from the environment."""
+    monkeypatch.delenv("HIRESTREAM_SLACK_WEBHOOK", raising=False)
+    board = ["run", "silver", "--source", "jobboard", "--as-of", "2025-03-02T00:00:00Z"]
+    assert runner.invoke(app, [*board, "--mode", "bulk", "--run-id", "board-1"]).exit_code == 0
+    window = {"sim_start": "2025-01-01", "sim_end": "2025-03-31"}  # S-JB-04 reads :sim_start
+    silver_lake.write_new_json("_runs/backfill/manifest.json", {"window": window})
+    return silver_lake
+
+
+def test_dq_run_checks_a_gate_and_records_it(board_lake: Lake) -> None:
+    result = runner.invoke(app, [*DQ, "--run-id", "dq-1", "--checks", "S-JB-01, S-JB-04"])
+    assert result.exit_code == 0, result.output
+    out = plain(result.output)
+    attempt = re.search(r"attempt=([0-9]{8}T[0-9]{12}Z)", out)
+    assert attempt is not None
+    assert "run_id=dq-1 layer=silver as_of=2025-03-02T00:00:00Z logical_date=2025-03-01" in out
+    assert "S-JB-01 silver.jobboard_events: pass 0 (threshold 0)" in out
+    assert "S-JB-04 silver.jobboard_events: pass 0 (threshold 0)" in out
+    results = f"ops/dq_results/dq-1/silver/{attempt[1]}"
+    assert f"checks: 2 · pass 2 · warn 0 · fail 0 · results: {results}" in out
+    assert "DQ " not in out  # no alerts
+    assert board_lake.exists(results)
+    assert board_lake.exists(f"state/dq_runs/dq-1/silver/{attempt[1]}.json")
+
+
+def test_dq_run_names_its_own_runs(board_lake: Lake) -> None:
+    result = runner.invoke(app, [*DQ, "--checks", "S-JB-01"])
+    assert result.exit_code == 0, result.output
+    run_id = plain(result.output).split()[0].removeprefix("run_id=")
+    assert re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-dq-[0-9a-f]{4}", run_id)
+
+
+def test_dq_run_fails_a_gate_whose_blocking_check_failed(
+    board_lake: Lake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checks = tmp_path / "checks.yaml"
+    checks.write_text(FAILING_CHECKS)
+    config = cli_config(board_lake, checks)
+    monkeypatch.setattr("hirestream.config.load_pipeline_config", lambda: config)
+    hook = "http://hooks.example/services/secret-token"  # not https: Slack is left out, loudly
+    monkeypatch.setenv("HIRESTREAM_SLACK_WEBHOOK", hook)
+    result = runner.invoke(app, [*DQ, "--run-id", "dq-2"])
+    assert result.exit_code == 1
+    out = plain(result.output)
+    assert "S-JB-90 silver.jobboard_events: fail 3 (threshold 10)" in out
+    assert "S-JB-91 silver.jobboard_events [2025-03-01]: warn" in out
+    assert "checks: 3 · pass 1 · warn 1 · fail 1" in out
+    assert (
+        "DQ FAIL (blocking) S-JB-90 silver.jobboard_events: observed 3 vs threshold 10; at "
+        "least ten events · run dq-2 · docs/RUNBOOK.md#s-jb-90"
+    ) in out
+    assert "DQ WARN S-JB-91 silver.jobboard_events: observed" in out
+    assert "dq run: slack alerts off: HIRESTREAM_SLACK_WEBHOOK must be an https URL" in out
+    assert "secret-token" not in out
+    assert (
+        "dq run: 1 blocking check failed: S-JB-90 (silver.jobboard_events); what runs after "
+        "the silver gate must not"
+    ) in out
+
+
+def test_dq_run_without_its_inputs_checks_nothing(board_lake: Lake) -> None:
+    result = runner.invoke(app, ["dq", "run", "--layer", "gold", "--run-id", "dq-3"])
+    assert result.exit_code == 1
+    assert "dq run: no live version of gold.dim_employee, " in plain(result.output)
+    assert not board_lake.exists("ops/dq_results/dq-3")
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--layer", "warehouse"], "choose from silver, gold"),
+        (["--layer", "silver", "--checks", "S-JB-01,G-JB-01"], "no silver check G-JB-01"),
+        (["--layer", "silver", "--as-of", "yesterday"], "not an ISO-8601 time"),
+    ],
+)
+def test_dq_run_rejects_bad_arguments(board_lake: Lake, args: list[str], message: str) -> None:
+    result = runner.invoke(app, ["dq", "run", *args])
+    assert result.exit_code == 2 and message in plain(result.output)
+
+
+def cli_config(lake: Lake, checks: Path) -> PipelineConfig:
+    return PipelineConfig(
+        env="local",
+        lake_root=lake.paths.root.removeprefix("file:"),
+        dq_checks=checks,
+        spark=SparkConfig(master="local[2]", shuffle_partitions=2),
+    )

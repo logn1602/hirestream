@@ -26,7 +26,7 @@ from pyspark.sql.types import IntegerType, StringType, StructField, StructType, 
 from hirestream.transforms.common.lineage import ARRIVAL_TS, SOURCE_FILE, SOURCE_LINE
 from hirestream.transforms.common.session import jvm
 
-LAYERS: Final = ("bronze", "silver", "gold", "quarantine", "state")
+LAYERS: Final = ("bronze", "silver", "gold", "quarantine", "state", "ops")  # ops: DQ results
 DELETABLE: Final = ("silver", "gold", "quarantine", "state")  # never bronze (SPEC §8)
 FILE_NAME: Final = "_file_name"  # read_parquet_partitions: the file a row came from
 LINE_SCHEMA: Final = StructType(
@@ -87,6 +87,10 @@ class LakePaths:
 
     def quarantine(self, source: str) -> str:
         return self.layer("quarantine", source)
+
+    def ops(self, *parts: str) -> str:
+        """Operational records, such as DQ results (SPEC §12.1): append-only, never deleted."""
+        return self.layer("ops", *parts)
 
     def state(self, *parts: str) -> str:
         return self.layer("state", *parts)

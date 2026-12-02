@@ -417,7 +417,212 @@ Needs HRIS bronze (`make generate`) and the PII salt (below).
      then gold.
 
 ## DQ alerts
-<!-- One subsection per check ID (T2.11). -->
+`hirestream dq run` checks one gate's checks from `config/dq/checks.yaml` against the live tables
+(ADR-0030; the catalog is in `docs/DQ.md`). Each warning or failure prints an alert linking to
+its check's section below.
+
+- **Check a gate:**
+
+  ```bash
+  uv run hirestream dq run --layer silver --as-of 2026-01-01T00:00:00Z
+  uv run hirestream dq run --layer gold --as-of 2026-01-01T00:00:00Z
+  ```
+
+  - The logical date is the day before `--as-of`'s UTC date. `--as-of` defaults to now, to the
+    hour; for a backfilled lake, give the day after `sim_end` (dev: `2026-01-01T00:00:00Z`).
+  - `--checks S-JB-01,S-JB-04` runs only those. `--run-id` names the run; the DAG passes its
+    own, so both gates of one day share it.
+  - It needs every table its checks read to be live, and S-SCH-04 and S-JB-04 also need the
+    generator's run manifest (`_runs/`).
+- **What it prints:** a line per check with its status, observed value and threshold (and the
+  date, for a dated check), then the counts and where the results went. Alerts go to stderr.
+- **Exit codes:**
+  - 0: no blocking check failed, though warnings and non-blocking failures may have alerted.
+  - 1: a blocking check failed, named on the last line, so what comes after the gate must not
+    run; or a table had no live version, and nothing was checked.
+  - 2: a bad argument, or a bad `checks.yaml`, named by check id.
+- **Results on disk,** append-only:
+  - `ops/dq_results/<run_id>/<layer>/<attempt>/`: one Parquet file, a row per check, with up to
+    20 violating rows as JSON in `violations_sample` (keys and the checked columns only);
+  - `state/dq_runs/<run_id>/<layer>/<attempt>.json`, written last: the counts by status and the
+    blocking failures.
+- **Retrying:** fix the cause, then rerun the same command with the same `--run-id`. It checks
+  again under a new attempt (the time it started); earlier attempts stay, and the latest
+  recorded one is the gate's result.
+- **Slack:** set `HIRESTREAM_SLACK_WEBHOOK` (an `https://` incoming webhook) in `.env`, and run
+  with `uv run --env-file .env`. One message per gate holds every alert. The URL is a secret and
+  is never printed: a failed send says only what kind of error it was ("slack alert not sent:
+  HTTPError 404"), and the gate's result doesn't change. A non-https value prints "slack alerts
+  off".
+- **"no live version of ...":** build those tables first (`run silver`, `run gold`).
+- **A blocking check failed but the data is right:** the check is wrong. Fix it in
+  `config/dq/checks.yaml` through a PR, with tests; never by editing results or pointers. To let
+  the pipeline run while a known source problem is fixed, set the check's `blocking: false` in a
+  PR that says why, and revert it after.
+
+### S-SCH-01
+`event_id` is unique after dedupe in `silver.scheduling_events` (blocking).
+- **Means:** silver kept two copies of an event. The sample lists each `event_id` and its count.
+- **Usual causes:** an incremental run merged a copy whose first copy it didn't see, or a
+  producer reused an id for two different events.
+- **Do:** find the copies (`_source_file`, `_arrival_ts`), then rebuild with `run silver
+  --source scheduling --mode bulk`, which dedupes across all of bronze, and rerun the gate.
+
+### S-SCH-03
+Every scheduling enum (event_type, interview_type, interview_format, reason, initiated_by,
+no_show_party, recommendation) holds a value its contracts allow (blocking).
+- **Means:** a value silver should have quarantined as `INVALID_ENUM` got through.
+- **Usual causes:** a contract gained a value and `checks.yaml` didn't (a test keeps them equal),
+  or silver's enum check changed.
+- **Do:** compare the sample's values with `contracts/scheduling/`. Silver is the guard; this is
+  the second line.
+
+### S-SCH-04
+`event_ts` lies within [`sim_start` - 1 day, newest arrival + 1 day] (blocking).
+- **Means:** an event time far outside the period the data covers.
+- **Usual causes:** a time parsed in the wrong unit or zone (the scheduling timezone bug,
+  ADR-0019), or a producer's clock. Silver already quarantines times more than an hour after
+  their object arrived (`OUT_OF_RANGE_TIMESTAMP`).
+- **Do:** look up the sample's `event_id` in silver for `_source_file`, find the line in bronze,
+  and fix the parsing or the contract.
+
+### S-SCH-05
+The newest scheduling arrival is within 26 h of the logical date's end (a warning).
+- **Means:** nothing new arrived for over a day, as of the logical date's end. A negative value
+  means arrivals after it ended: normal for a backfill or a late run.
+- **Do:** compare the newest hour prefix in `bronze/scheduling/` with silver. If bronze has newer
+  objects, rerun silver (an object outside the 48 h listing window needs `--mode bulk`). If
+  bronze is stale too, the stream stopped: the generator's live tail locally, Kinesis and
+  Firehose in the cloud.
+
+### S-JB-01
+`event_id` is unique after dedupe in `silver.jobboard_events` (blocking). As S-SCH-01, with
+`--source jobboard`.
+
+### S-JB-04
+`event_ts_utc` lies within [`sim_start` - 1 day, newest arrival + 1 day] (blocking). As S-SCH-04.
+Silver already quarantines a time below the contracts' minimum or past year 9999
+(`UNPARSEABLE_TIMESTAMP`), so what reaches this check is a plausible time in the wrong place: a
+producer's clock, or old events replayed.
+
+### S-JB-05
+The newest job board arrival is within 26 h of the logical date's end (a warning). As S-SCH-05,
+with `bronze/jobboard/`.
+
+### S-JB-06
+The logical date's job board events are in line with the same weekday's last four weeks (alerts,
+doesn't block).
+- **Means:** `observed` is the robust z-score: the day's rows against the median of the four
+  weekdays before, in units of 1.4826 x their MAD (floored at 10% of the median). The sample
+  holds the day's rows, the median, the MAD and the four counts. It warns above 3 and fails
+  above 4.
+- **Usual causes:** a drop means a lost delivery or a slice quarantined (a schema change); a
+  spike means bots or duplicates getting through, or a real surge (a very popular requisition).
+- **Do:** count the day's rows by hour against the same weekday; look at the day's quarantine;
+  check G-JB-02's bot share. A real swing needs nothing: that is why it doesn't block.
+
+### S-ATS-01
+One row per primary key in each ATS silver table (blocking): `req_id`, `candidate_id`,
+`application_id`, `offer_id`, `change_id`.
+- **Means:** silver's newest-row-per-key choice let two through (ADR-0022).
+- **Do:** rebuild with `run silver --source ats --mode bulk`. If the copies persist, look at the
+  baseline's extracts in `bronze/ats/`: a source reloaded under the same ids needs `ingest ats
+  --full`, a new baseline.
+
+### S-ATS-02
+Every reference resolves (blocking): an application's candidate and requisition, an offer's
+application, a stage change's application.
+- **Means:** the sample names the column, the table it points to, and the value that isn't
+  there.
+- **Usual causes:** a row deleted in the source; watermark extracts can't see hard deletes
+  (ADR-0021). Or tables from different baselines.
+- **Do:** look the value up in the extracts in `bronze/ats/`. A full extract (`ingest ats
+  --full`) starts a consistent baseline.
+
+### S-ATS-03
+Every stage change is one the ATS state machine allows (blocking): a submission enters
+`applied`; an active application advances one stage or ends where it is; hired and
+offer_declined happen only at `offer`; a hire may become a no-start.
+- **Means:** the sample shows the change's stages and statuses.
+- **Do:** read the application's whole history in `silver.ats_stage_changes`, ordered by
+  `change_id`. If the source is right and the machine is out of date, change S-ATS-03 and the
+  generator's state machine together (SPEC §6.4).
+
+### S-HR-03
+An employee appears once per snapshot (blocking). Two checks share the id:
+- `silver.hris_snapshots`: no duplicate (snapshot_date, employee_id) in the table. Silver
+  guarantees it, so a failure is a silver bug.
+- `quarantine.hris`: no `CONFLICTING_DUPLICATE` rows. The HRIS file held an employee twice
+  with different values, so silver kept neither, and the employee is missing from that snapshot
+  (ADR-0023). The sample names the date, the employee, and the file and line of each copy.
+- **Do:** ask for a corrected file, `employees_YYYYMMDD_r2.csv.gz` in the same date's folder.
+  The next `run silver --source hris` rebuilds that date from it and the check passes. Gold
+  must not publish meanwhile: consumers keep the last good data.
+
+### G-EMP-01
+Exactly one current version per employee in `gold.dim_employee` (blocking).
+- **Means:** the sample lists employees with no current version or with several.
+- **Do:** this is the SCD2 build's invariant (ADR-0026), so look at that employee's snapshots
+  in silver and the build. `run gold --tables dim_employee --mode full` rebuilds from scratch.
+
+### G-EMP-02
+An employee's versions neither overlap nor leave gaps, and each ends after it starts (blocking).
+- **Means:** the sample shows the version, its range, and where the next one starts.
+  `effective_to` is exclusive: it equals the next version's `effective_from`.
+- **Do:** as G-EMP-01.
+
+### G-APP-01
+One row per `application_id` in `gold.fct_application_pipeline` (blocking). Gold's build
+refuses this before publishing (ADR-0027), so a failure means the live version came from
+somewhere else: check `state/current/gold/fct_application_pipeline.json`.
+
+### G-APP-02
+Milestones never go back in time: applied <= recruiter_screen <= ... <= offer_decision <=
+start, over the ones reached (blocking).
+- **Means:** the sample shows an application's milestone date keys.
+- **Usual causes:** stage changes whose `changed_at` disagree with their order, or an offer
+  decided before it was extended.
+- **Do:** compare with the application's stage changes and offer in ATS silver.
+
+### G-APP-03
+The outcome and current stage agree with the milestones (blocking). The stages reached are
+exactly those up to `current_stage`. An ended application has `outcome_stage = current_stage`.
+Hired has an offer decision and a start; offer_declined and no_start have a decision and no
+start; the others have neither.
+- **Means:** the sample shows the stage, outcome and offer milestones.
+- **Usual causes:** a stage change missing from silver (an extract gap), or a late correction
+  (a no-start) not yet merged.
+- **Do:** check the application in ATS silver, then rerun gold; a full build (`--mode full`)
+  rules out the incremental merge.
+
+### G-INT-01
+One row per (interview, interviewer) in `gold.fct_interview` (blocking). Gold's build refuses
+this before publishing (ADR-0028); see G-APP-01.
+
+### G-INT-02
+`feedback_latency_hours >= 0` (blocking). Also refused by the build. A failure means feedback
+timed before the interview ended: check the sample's interview events in scheduling silver.
+
+### G-INT-03
+At most 0.1% of interviewer keys are unresolved, -1 (alerts, doesn't block).
+- **Means:** interviewers not found in `dim_employee` on the interview's date.
+- **Usual causes:** a missing HRIS snapshot, or an interviewer id the HRIS doesn't know.
+- **Do:** look the sample's interviewer ids up in `silver.hris_snapshots` around the date.
+
+### G-JB-01
+At most 0.1% of the job board events that name a requisition leave it unresolved, -1 (alerts,
+doesn't block).
+- **Means:** events for requisitions ATS silver doesn't have.
+- **Usual causes:** an ATS extract behind the job board, or a renamed field (COE-001's
+  `requisition_id`).
+- **Do:** compare the newest extract's time with the events' times; extract and rebuild if the
+  ATS is behind.
+
+### G-JB-02
+At most 15% of job board events come from suspected bots (a warning).
+- **Means:** the bot rules flagged more than usual (dev: 11.9%, tiny: 13.0%).
+- **Do:** count by `bot_rule` in `gold.fct_jobboard_event`. A real bot storm needs nothing; a
+  rule flagging people means a rule change (ADR-0029).
 
 ## Drills
 ### `late_burst` (T3.5)
