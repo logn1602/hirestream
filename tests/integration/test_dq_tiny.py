@@ -2,7 +2,8 @@
 and extracted, every source built into silver, every gold table built, then both gates. Clean
 data must pass every blocking check, since a gate that fails on it would stop every run; and a
 real defect, one job board event kept twice, must stop the silver gate. Every step shares one run
-id, as a pipeline run's steps do, so the checks of a run judge these silver runs (ADR-0031)."""
+id, as a pipeline run's steps do, so the checks of a run judge these silver runs (ADR-0031). The
+same gold then loads into a fresh warehouse and verifies (ADR-0032)."""
 
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import psycopg
 import pytest
 from pyspark.sql import SparkSession
 
@@ -29,6 +31,8 @@ from hirestream.transforms import gold, silver_ats, silver_hris, silver_jobboard
 from hirestream.transforms.common import stream_silver, versions
 from hirestream.transforms.common.lake import Lake, LakePaths
 from hirestream.transforms.common.lineage import RunContext
+from hirestream.warehouse import load
+from hirestream.warehouse.gold_files import LocalLake
 from tests.pg import integration, throwaway_db
 from tests.pii import TEST_KEY
 
@@ -120,6 +124,21 @@ def test_each_gate_records_its_results(tiny: Tiny) -> None:
         assert {r.status for r in rows} == {"pass"} and {r.run_id for r in rows} == {RUN}
         record = tiny.lake.read_json(runner.record_key(tiny.lake, RUN, layer, gate.attempt))
         assert record["logical_date"] == "2025-03-31" and record["blocking_failures"] == []
+
+
+def test_tiny_gold_loads_into_the_warehouse(tiny: Tiny, fresh_db: str) -> None:
+    """Spark's Parquet, read by pyarrow and copied into Postgres, matches row for row and column
+    by column, and a second load finds nothing to do (ADR-0032)."""
+    lake = LocalLake.at(tiny.lake.paths)
+    with psycopg.connect(fresh_db, autocommit=True) as conn:
+        first = load.load(conn, lake, list(gold.TABLES), RUN)
+        again = load.load(conn, lake, list(gold.TABLES), "p2")
+        audits = conn.execute(b"SELECT count(*) FROM ops.load_audit WHERE status = 'loaded'")
+        loaded = audits.fetchone()
+    assert [t.status for t in first.tables] == ["loaded"] * len(gold.TABLES)
+    assert {t.table: t.rows for t in first.tables}["fct_jobboard_event"] > 0
+    assert [t.status for t in again.tables] == ["unchanged"] * len(gold.TABLES)
+    assert loaded == (len(gold.TABLES),)
 
 
 def test_an_event_kept_twice_stops_the_silver_gate(tiny: Tiny) -> None:

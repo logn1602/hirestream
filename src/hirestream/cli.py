@@ -505,6 +505,81 @@ def run_gold(
         )
 
 
+@app.command("load")
+def load_warehouse(
+    target: Annotated[
+        str, typer.Option(help="postgres, the local warehouse; Redshift comes with Phase 4.")
+    ] = "postgres",
+    tables: Annotated[
+        str | None, typer.Option(help="Comma-separated gold tables, e.g. dim_date. Default: all.")
+    ] = None,
+    run_id: Annotated[str | None, typer.Option(help="Default: <UTC time>-load-<4 hex>.")] = None,
+    full: Annotated[
+        bool,
+        typer.Option(
+            "--full", help="Replace every table from its Parquet, whatever the warehouse holds."
+        ),
+    ] = False,
+) -> None:
+    """Load gold into the warehouse (SPEC §11, ADR-0032). Each table's live version, in its own
+    transaction: only what changed since the last load, then verified against its Parquet. The
+    warehouse comes from HIRESTREAM_WAREHOUSE_DSN or the WAREHOUSE_DB_* keys (`uv run --env-file
+    .env`)."""
+    if target != "postgres":
+        raise typer.BadParameter(
+            "choose postgres; Redshift comes with Phase 4", param_hint="--target"
+        )
+    # Spark's types come with the gold schemas, but no session starts.
+    from hirestream.config import PipelineConfigError, load_pipeline_config
+    from hirestream.transforms import gold
+    from hirestream.warehouse import connect, gold_files, load
+
+    names = list(gold.TABLES)
+    if tables is not None:
+        names = [t.strip() for t in tables.split(",") if t.strip()]
+        if unknown := [n for n in names if n not in gold.TABLES]:
+            raise typer.BadParameter(
+                f"no such gold table: {', '.join(unknown)}; choose from {', '.join(gold.TABLES)}",
+                param_hint="--tables",
+            )
+        names = [n for n in gold.TABLES if n in names]  # gold's order, each once
+    try:
+        lake = gold_files.LocalLake.at(load_pipeline_config().lake_paths())
+    except (PipelineConfigError, gold_files.GoldFilesError) as exc:
+        raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
+    dsn = connect.resolve_dsn()
+    if dsn is None:
+        typer.echo(
+            "load: no warehouse configured: set HIRESTREAM_WAREHOUSE_DSN, or the WAREHOUSE_DB_* "
+            "keys in .env and run with `uv run --env-file .env`",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    started = datetime.now(UTC)
+    rid = run_id or f"{started:%Y%m%dT%H%M%SZ}-load-{secrets.token_hex(2)}"
+    import psycopg
+
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("SET TIME ZONE 'UTC'")
+            result = load.load(conn, lake, names, rid, full=full)
+    except (load.LoadError, psycopg.Error) as exc:
+        typer.echo(f"load: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"run_id={rid} target=postgres warehouse={connect.describe(dsn)}")
+    for t in result.tables:
+        rows = f"{t.rows:,} row{'' if t.rows == 1 else 's'}"
+        if t.status == "unchanged":
+            typer.echo(f"{t.table}: unchanged, {rows} (version {t.version})")
+            continue
+        if t.strategy == "partitions":
+            loaded, dropped = t.partitions_loaded, t.partitions_dropped
+            how = f"{loaded:,} date{'' if loaded == 1 else 's'} loaded, {dropped:,} dropped"
+        else:
+            how = "merged" if t.strategy == "merge" else "replaced"
+        typer.echo(f"{t.table}: {how}, {rows} (version {t.version}) · verified")
+
+
 @dq_app.command("run")
 def dq_run(
     layer: Annotated[str, typer.Option(help=f"The gate to check: {', '.join(DQ_LAYERS)}.")],

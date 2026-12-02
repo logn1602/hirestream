@@ -1,0 +1,117 @@
+"""The gold side of a load (ADR-0032): live versions, partitions, batches, CSV and checksums."""
+
+import re
+import shutil
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from hirestream.transforms.common.lake import LakePaths
+from hirestream.warehouse import gold_files
+from hirestream.warehouse.gold_files import WHOLE, LocalLake
+from tests.unit.warehouse.gold_lake import write_gold
+
+T1 = datetime(2025, 3, 1, 10, 0, 0, 123456, tzinfo=UTC)
+
+
+def lake(root: Path) -> LocalLake:
+    return LocalLake.at(LakePaths.from_root(root))
+
+
+def test_a_table_is_read_from_its_live_version(tmp_path: Path) -> None:
+    write_gold(tmp_path, "dim_source_channel", "v1", [{"channel_key": 1}, {"channel_key": 2}])
+    table = gold_files.live_table(lake(tmp_path), "dim_source_channel")
+    assert (table.version, table.partition_by, table.rows, list(table.partitions)) == (
+        "v1",
+        None,
+        2,
+        [WHOLE],
+    )
+    assert table.folder == tmp_path / "gold" / "dim_source_channel" / "_v_v1"
+    before = table.partitions[WHOLE].fingerprint
+    assert (
+        gold_files.live_table(lake(tmp_path), "dim_source_channel").partitions[WHOLE].fingerprint
+        == before
+    )
+    old = table.partitions[WHOLE].files[0]
+    shutil.move(old, old.with_name("part-1.parquet"))  # gold rewrote it: a new file, same rows
+    assert (
+        gold_files.live_table(lake(tmp_path), "dim_source_channel").partitions[WHOLE].fingerprint
+        != before
+    )
+
+
+def test_a_partitioned_table_has_a_partition_per_date(tmp_path: Path) -> None:
+    rows = [
+        {"event_id": f"e{n}", "event_date_key": d}
+        for n, d in enumerate((20250301, 20250301, 20250302))
+    ]
+    write_gold(tmp_path, "fct_jobboard_event", "v1", rows)
+    table = gold_files.live_table(lake(tmp_path), "fct_jobboard_event")
+    assert table.partition_by == "event_date_key"
+    assert {v: p.rows for v, p in table.partitions.items()} == {"20250301": 2, "20250302": 1}
+    batch = next(gold_files.batches(table, ["20250302"]))
+    assert batch.schema.names == table.columns  # gold's order, the partition column filled in
+    assert (
+        batch.to_pylist()[0]["event_id"] == "e2"
+        and batch.to_pylist()[0]["event_date_key"] == 20250302
+    )
+
+
+def test_without_a_live_version_there_is_nothing_to_load(tmp_path: Path) -> None:
+    with pytest.raises(gold_files.GoldFilesError, match=re.escape("gold.dim_date has no live")):
+        gold_files.live_table(lake(tmp_path), "dim_date")
+
+
+def test_only_a_local_lake_is_loaded_from() -> None:
+    with pytest.raises(gold_files.GoldFilesError, match="the Postgres load reads a local lake"):
+        LocalLake.at(LakePaths.from_root("s3a://bucket/lake"))
+
+
+def test_csv_keeps_a_null_and_an_empty_string_apart(tmp_path: Path) -> None:
+    rows = [
+        {"channel_key": 1, "channel": "", "channel_group": None},
+        {"channel_key": 2, "channel": 'say "hi",\nthen go', "channel_group": "x"},
+    ]
+    write_gold(tmp_path, "dim_source_channel", "v1", rows)
+    table = gold_files.live_table(lake(tmp_path), "dim_source_channel")
+    text = gold_files.csv(next(gold_files.batches(table))).decode()
+    assert text == '"1","",\n"2","say ""hi"",\nthen go","x"\n'
+
+
+def test_a_checksum_sums_what_a_coercion_would_change(tmp_path: Path) -> None:
+    rows: list[dict[str, Any]] = [
+        {
+            "event_id": "ab",
+            "event_ts_utc": T1,
+            "is_internal": True,
+            "requisition_sk": -1,
+            "event_date_key": 20250301,
+        },
+        {
+            "event_id": "c",
+            "event_ts_utc": None,
+            "is_internal": False,
+            "requisition_sk": 5,
+            "event_date_key": 20250302,
+        },
+    ]
+    write_gold(tmp_path, "fct_jobboard_event", "v1", rows)
+    table = gold_files.live_table(lake(tmp_path), "fct_jobboard_event")
+    found = gold_files.checksum(table)
+    micros = int(T1.timestamp() * 1_000_000)
+    assert found["event_id"] == [2, 3]  # characters
+    assert found["event_ts_utc"] == [1, micros & gold_files.MICROS_BITS]
+    assert found["is_internal"] == [2, 1]  # trues
+    assert found["requisition_sk"] == [2, gold_files.BIGINT_BITS + 5]  # -1's low 20 bits, and 5
+    assert found["event_date_key"] == [2, 20250301 + 20250302]
+    assert found["employee_sk"] == [0, 0]  # all null
+    assert gold_files.checksum(table, ["20250302"])["event_id"] == [1, 1]
+
+
+def test_a_date_sums_its_days(tmp_path: Path) -> None:
+    write_gold(tmp_path, "dim_date", "v1", [{"date_key": 19700102, "date": date(1970, 1, 2)}])
+    found = gold_files.checksum(gold_files.live_table(lake(tmp_path), "dim_date"))
+    assert found["date"] == [1, 1]

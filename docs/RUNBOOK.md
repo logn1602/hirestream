@@ -391,6 +391,48 @@ Needs HRIS bronze (`make generate`) and the PII salt (below).
   of 285 MB: 761 dates, 6 channels, 405 requisitions and 36,726 candidates, each count including
   the unknown member.
 
+### Warehouse load (T2.12a; ADR-0032)
+Gold into the local Postgres warehouse (`warehouse-db`, `make up`). It reads gold's live versions
+with pyarrow, so it needs no Spark and no salt, only the lake and the warehouse's `.env` keys.
+
+- **Load every gold table:**
+
+  ```bash
+  uv run --env-file .env hirestream load --target postgres
+  ```
+
+  - `--tables dim_date,fct_interview` loads only those, in gold's order.
+  - The warehouse comes from `HIRESTREAM_WAREHOUSE_DSN`, else from the `WAREHOUSE_DB_*` keys,
+    which `--env-file .env` brings in. No message prints the password.
+  - The DDL in `sql/ddl/postgres/` is applied first, every time; each statement is idempotent.
+- **What it does, per table, in one transaction:**
+  - it compares the live version's files with what the warehouse holds (`ops.load_state`);
+  - it copies what changed into `staging.<table>`;
+  - it merges (the dimensions and `fct_application_pipeline`), reloads the changed dates
+    (`fct_jobboard_event`), or replaces the table (the other facts);
+  - it verifies against the Parquet, then commits and runs `ANALYZE`.
+- **What it prints:** a line per table: `merged`, `replaced`, or `N dates loaded, M dropped`,
+  the rows afterwards and `· verified`; or `unchanged` when the table's files hadn't changed.
+- **Speed (a 10-core Mac, dev):** all ten tables, including 1,766,800 job board events, in 13 s.
+  Nothing new: 2 s. One date gold rewrote: 1 s.
+- **"doesn't match its Parquet"** (exit 1):
+  - The table's load rolled back, so the warehouse kept its last good data. The attempt is in
+    `ops.load_audit` with status `mismatch` and the details: rows, or a column's values and sum.
+  - Usual cause: something changed the warehouse table outside the load. Rows a load didn't
+    touch are counted, not reloaded.
+  - **Do:** find what wrote to the table, then reload it in full from its Parquet:
+
+    ```bash
+    uv run --env-file .env hirestream load --target postgres --tables <table> --full
+    ```
+- **"no live version":** build gold first (`run gold`).
+- **"no warehouse configured":** set the keys in `.env` (`.env.example` lists them) and run with
+  `--env-file .env`, or set `HIRESTREAM_WAREHOUSE_DSN`.
+- **State in the warehouse:**
+  - `ops.load_state`: per table and partition, the gold version and the fingerprint of the
+    files loaded;
+  - `ops.load_audit`: one row per table per load attempt, with what was loaded and the checksum.
+
 ### PII salt (ADR-0022)
 `HIRESTREAM_PII_SALT` keys every `email_hash`. Set it once per lake and never change it.
 
