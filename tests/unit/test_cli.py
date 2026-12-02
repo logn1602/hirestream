@@ -450,6 +450,8 @@ def test_run_gold_builds_the_dimensions_and_skips_a_finished_run(
     }
     land(silver_lake, EXTRACTED, rows, mode="full")
     assert runner.invoke(app, [*ATS, "--run-id", "ats-1"]).exit_code == 0
+    put_snapshot(silver_lake, date(2025, 3, 3), [employee(date(2025, 3, 3), "E1")])
+    assert runner.invoke(app, [*HRIS, "--run-id", "hris-1"]).exit_code == 0
     window = {"sim_start": "2025-01-01", "sim_end": "2025-03-31"}
     silver_lake.write_new_json("_runs/backfill/manifest.json", {"window": window})
     monkeypatch.delenv("HIRESTREAM_PII_SALT")  # gold reads silver only: it needs no salt
@@ -461,6 +463,12 @@ def test_run_gold_builds_the_dimensions_and_skips_a_finished_run(
     assert "dim_source_channel: 6 rows · version gold-1 (published)" in out
     assert "dim_requisition: 2 rows · version gold-1 (published)" in out
     assert "dim_candidate: 2 rows · version gold-1 (published)" in out
+    assert "dim_employee: 2 rows · version gold-1 (published)" in out  # E1 and unknown
+    # E1 was hired before the window and never changed: no movement.
+    assert "fct_employee_movement: 0 rows · version gold-1 (published)" in out
+    assert "hris silver: version hris-1, 1 run" in out
+    assert "employee versions: a full build; 0 clamped effective dates" in out
+    assert "movements: none" in out
     assert "window: 2025-01-01 .. 2025-03-31" in out
     assert (
         "ats silver: version ats-1, extract 20250302T000000Z, data as of 2025-03-01T00:00:00Z"
@@ -486,6 +494,7 @@ def test_run_gold_builds_only_the_tables_asked_for(silver_lake: Lake) -> None:
     [
         ("dim_requisition", "run `hirestream run silver --source ats` first"),
         ("dim_date", "exactly one generator run in _runs/, found none"),
+        ("dim_employee", "run `hirestream run silver --source hris` first"),
     ],
 )
 def test_run_gold_without_its_inputs(silver_lake: Lake, table: str, message: str) -> None:
