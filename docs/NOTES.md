@@ -884,3 +884,18 @@ Entry template:
   the filter needs. A real `run gold` printed no `DataSource` INFO lines.
 - **Lesson:** to silence noise, filter the message, not the logger. A logger's other messages are
   why it exists.
+
+## 2026-12-01: a stacked PR merged into its base branch, not main (T2.6 follow-up)
+- **Symptom:** #34 and #35 both showed as merged, 18 seconds apart, but main had only #34. Main's
+  CI passed. The only sign was that main still had 153 lines with an em dash.
+- **Root cause:** #35 was stacked: its base was #34's branch, so its diff showed only its own two
+  commits. GitHub moves a stacked PR to main when its base branch is deleted after that branch's
+  PR merges. #34 merged without deleting its branch, so #35 kept that branch as its base, and
+  merging it put its commits there. #35's description said GitHub would move it, without saying
+  it should not be merged until it had.
+- **Fix:** #36, the same branch opened against main: the same two commits, plus a third for
+  this entry and PROGRESS's link.
+- **Lesson:** a PR is done when its commits are on main, not when it says merged. Before merging a
+  stacked PR, check that its base is main. Either run `gh pr edit <n> --base main` once the PR
+  under it merges, or turn on GitHub's "Automatically delete head branches" setting: it deletes
+  the lower branch when its PR merges, which moves the PR above it to main.
