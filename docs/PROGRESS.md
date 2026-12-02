@@ -57,7 +57,7 @@ Exit: determinism test green; calibration in range at dev and full; `full` ≥ 1
   - [x] **T2.12a** the DDL and the load: gold's live versions read with pyarrow (a runtime dependency now), CSV batches into `COPY`, MERGE for the dimensions and the pipeline, the job board's changed dates reloaded alone and the other facts replaced, verified by rows and per-column checksums inside each table's transaction, `ops.load_state` (file fingerprints) and `ops.load_audit`, `hirestream load --target postgres [--tables] [--full]`
   - [x] **T2.12b** X-04 as `dq run --layer warehouse` (ADR-0033): the command counts the warehouse and hands the counts to the gate as a provided table, X-04 reconciles them with gold's live versions; every recorded DQ attempt loaded into `ops.dq_results` once; `ops.pipeline_runs` moves to T3.2, with its writer
   - Also: read every table through its live version (`versions.live_key`) and point pyarrow at that version's folder, never the table's root, which Spark and pyarrow both read as empty (ADR-0024). pyarrow moves from a dev dependency to a runtime one.
-- [ ] **T2.13** Metrics SQL M01–M11 + `metrics` views + ground-truth checks (§13.2). Split (ADR-0034):
+- [ ] **T2.13** Metrics SQL M01 to M11 + `metrics` views + ground-truth checks (§13.2). Split (ADR-0034):
   - [x] **T2.13a** M01 to M08 as views in `metrics`, one portable file each in `sql/metrics/`, applied by `hirestream metrics refresh`: rows for the percentile metrics, counts for the ratios; definitions in METRICS.md, matching the calibration's at dev
   - [ ] **T2.13b** M09 to M11, and `hirestream metrics check-ground-truth` (§13.2)
 - [ ] **T2.14** Metabase bootstrap: WBR and Pipeline Health dashboards; screenshots in `docs/img/`.
