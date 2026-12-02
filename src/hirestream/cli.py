@@ -484,6 +484,20 @@ def run_gold(
                 f"feedback latency p50: {normal:.2f} h, overloaded {overloaded:.2f} h "
                 f"(ratio {overloaded / normal:.2f})"
             )
+    jobboard = record["tables"].get("fct_jobboard_event", {})
+    if "suspected_bot_events" in jobboard:
+        rewritten = jobboard["dates_rewritten"]
+        how = "every date, a new version" if jobboard["full"] else f"{rewritten:,} dates rewritten"
+        typer.echo(f"job board: {how}; {jobboard['suspected_bot_events']:,} suspected bot events")
+        rules = ", ".join(f"{rule} {n:,}" for rule, n in jobboard["bot_rules"].items())
+        requisitions, employees = (
+            jobboard["unresolved_requisitions"],
+            jobboard["unresolved_employees"],
+        )
+        typer.echo(
+            f"bot rules: {rules or 'none'}; unresolved requisition keys {requisitions:,}, "
+            f"employee keys {employees:,}"
+        )
 
 
 def _run_silver_ats(

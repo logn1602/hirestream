@@ -109,6 +109,7 @@ def test_every_table_publishes_a_version_and_the_run_is_recorded(
         },
         "hris": None,  # no HRIS table was built
         "scheduling": None,
+        "jobboard": None,
     }
     assert (record["mode"], record["reprocess_days"], record["as_of"]) == (
         "incremental",
@@ -342,7 +343,9 @@ def test_the_key_guard_names_what_is_wrong(
 def test_each_table_needs_only_its_own_inputs(spark: SparkSession, tmp_path: Path) -> None:
     lake = Lake(spark, LakePaths.from_root(tmp_path))
     only = run(lake, "g1", tables=["dim_source_channel"])  # no ATS silver, no generator run
-    assert only.record["inputs"] == {"window": None, "ats": None, "hris": None, "scheduling": None}
+    assert only.record["inputs"] == dict.fromkeys(
+        ("window", "ats", "hris", "scheduling", "jobboard")
+    )
     with pytest.raises(gold.GoldInputError, match="run `hirestream run silver --source ats` first"):
         run(lake, "g2", tables=["dim_requisition"])
     with pytest.raises(

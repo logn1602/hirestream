@@ -34,6 +34,7 @@ from pyspark.sql import functions as F
 from pyspark.sql.types import StructType
 
 from hirestream.transforms import (
+    agg_jobboard_req_daily,
     dim_candidate,
     dim_date,
     dim_employee,
@@ -42,8 +43,10 @@ from hirestream.transforms import (
     fct_application_pipeline,
     fct_employee_movement,
     fct_interview,
+    fct_jobboard_event,
     silver_ats,
     silver_hris,
+    silver_jobboard,
     silver_scheduling,
 )
 from hirestream.transforms.common import keys, versions
@@ -108,6 +111,15 @@ class HrisInputs:
 
 
 @dataclass(frozen=True)
+class JobboardInputs:
+    """The job board silver version the fact reads, and the event dates each silver run
+    rebuilt."""
+
+    version: versions.Version
+    touched: Mapping[str, tuple[date, ...]]  # silver run id -> the event dates it rebuilt
+
+
+@dataclass(frozen=True)
 class SchedulingInputs:
     """The scheduling silver version the pipeline reads, and the event dates each silver run
     rebuilt."""
@@ -142,6 +154,9 @@ class _Inputs:
     _ats: AtsInputs | None = None
     _hris: HrisInputs | None = None
     _scheduling: SchedulingInputs | None = None
+    _jobboard: JobboardInputs | None = None
+    # A partitioned table's dates to rewrite in its live version; absent: a new version.
+    in_place: dict[str, Sequence[date]] = field(default_factory=dict)
 
     @property
     def window(self) -> Window:
@@ -172,6 +187,12 @@ class _Inputs:
         key = self.scheduling.version.key(root)
         return self.lake.read_parquet(key, silver_scheduling.SCHEDULING_EVENTS_SCHEMA)
 
+    @property
+    def jobboard(self) -> JobboardInputs:
+        if self._jobboard is None:
+            self._jobboard = stream_inputs(self.lake, silver_jobboard.BRONZE)
+        return self._jobboard
+
     def ats_table(self, table: str) -> DataFrame:
         name = silver_ats.SILVER_TABLES[table]
         key = self.ats.version.key(self.lake.paths.silver(name))
@@ -189,6 +210,7 @@ class GoldTable:
     check: Callable[[DataFrame], Mapping[str, Any] | None]
     key: str | None = None  # a dimension's surrogate key column
     natural: str | None = None  # a dimension's natural key column: null in the unknown member
+    partition_by: str | None = None  # a large fact's partition column
 
 
 def _dimension(
@@ -344,6 +366,72 @@ def _pipeline_plan(
     return {name: sorted(days) for name, days in tables.items()}, sorted(event_dates)
 
 
+def _jobboard_events(i: _Inputs) -> DataFrame:
+    """fct_jobboard_event: every date's partition for a full build, or only the dates silver
+    touched since the last build and the trailing window, rewritten in the live version
+    (ADR-0029)."""
+    lake, table = i.lake, fct_jobboard_event.TABLE
+    employees = _live_employees(i)
+    root = lake.paths.silver(silver_jobboard.TABLE)
+    events = lake.read_parquet(i.jobboard.version.key(root), silver_jobboard.JOBBOARD_EVENTS_SCHEMA)
+    dates = _jobboard_plan(i, versions.live(lake, pointer(table)))
+    if dates is not None:
+        events = events.where(F.col(silver_jobboard.PARTITION).isin(list(dates)))
+        i.in_place[table] = dates
+    seen = sorted(i.jobboard.touched)
+    i.after_write[table] = lambda _written: {
+        "full": dates is None,
+        "dates_rewritten": None if dates is None else len(dates),
+        "runs": {"jobboard": seen},  # the silver runs this build has seen
+        "silver_version": i.jobboard.version.name,
+    }
+    return fct_jobboard_event.build(events, employees, i.ats_table("requisitions"))
+
+
+def _jobboard_plan(i: _Inputs, live: versions.Version | None) -> list[date] | None:
+    """The event dates an incremental build rewrites: those of silver runs the live version's
+    build hasn't seen, and the trailing `reprocess_days` before silver's newest date. None means
+    a full build into a new version: asked for, a first build, a live version whose run left no
+    record of what it saw, or a new silver version (a bulk rebuild may change any date)."""
+    lake = i.lake
+    if i.mode == "full" or live is None or not lake.exists(record_key(lake, live.name)):
+        return None
+    entry = lake.read_json(record_key(lake, live.name))["tables"].get(fct_jobboard_event.TABLE)
+    if entry is None or "runs" not in entry:
+        return None
+    if entry.get("silver_version") != i.jobboard.version.name:
+        return None
+    seen = set(entry["runs"]["jobboard"])
+    touched = i.jobboard.touched
+    dates = {d for run, days in touched.items() if run not in seen for d in days}
+    latest = max((d for days in touched.values() for d in days), default=None)
+    if latest is not None and i.reprocess_days:
+        dates.update(latest - timedelta(days=k) for k in range(i.reprocess_days))
+    return sorted(dates)
+
+
+def _jobboard_daily(i: _Inputs) -> DataFrame:
+    """agg_jobboard_req_daily, rebuilt from the live fct_jobboard_event."""
+    table = fct_jobboard_event.TABLE
+    live = versions.live(i.lake, pointer(table))
+    if live is None:
+        raise GoldInputError(
+            f"no {table} yet: build it first (`hirestream run gold --tables {table}`)"
+        )
+    events = i.lake.read_parquet(live.key(i.lake.paths.gold(table)), fct_jobboard_event.SCHEMA)
+    i.after_write[agg_jobboard_req_daily.TABLE] = lambda _written: {table: live.name}
+    return agg_jobboard_req_daily.build(events)
+
+
+def _live_employees(i: _Inputs) -> DataFrame:
+    live = versions.live(i.lake, pointer(dim_employee.TABLE))
+    if live is None:
+        raise GoldInputError(
+            "no dim_employee yet: build it first (`hirestream run gold --tables dim_employee`)"
+        )
+    return i.lake.read_parquet(live.key(i.lake.paths.gold(dim_employee.TABLE)), dim_employee.SCHEMA)
+
+
 def _interview_rows(i: _Inputs) -> DataFrame:
     """fct_interview, from scheduling silver, the live dim_employee and ATS silver (ADR-0028)."""
     live = versions.live(i.lake, pointer(dim_employee.TABLE))
@@ -408,6 +496,23 @@ TABLES: Final[Mapping[str, GoldTable]] = {
             reads=("scheduling", "ats"),
             sort_by=("interview_id", "interviewer_employee_id"),
             check=lambda df: check_interviews(df),
+        ),
+        GoldTable(
+            name=fct_jobboard_event.TABLE,
+            schema=fct_jobboard_event.SCHEMA,
+            build=_jobboard_events,
+            reads=("jobboard", "ats"),
+            sort_by=("event_ts_utc", "event_id"),
+            check=lambda df: check_jobboard(df),
+            partition_by=fct_jobboard_event.PARTITION,
+        ),
+        GoldTable(
+            name=agg_jobboard_req_daily.TABLE,
+            schema=agg_jobboard_req_daily.SCHEMA,
+            build=_jobboard_daily,
+            reads=(),
+            sort_by=("event_date_key", "requisition_sk"),
+            check=lambda df: None,
         ),
     )
 }
@@ -496,6 +601,9 @@ def run(
             "scheduling": None
             if "scheduling" not in reads
             else {"version": inputs.scheduling.version.name},
+            "jobboard": None
+            if "jobboard" not in reads
+            else {"version": inputs.jobboard.version.name},
         },
     }
     lake.write_new_json(committed, record)  # what the run built, once every table is published
@@ -518,15 +626,36 @@ def _build(lake: Lake, table: GoldTable, inputs: _Inputs, run_id: str) -> TableR
     if live == mine:  # published by an attempt of this run that crashed before its record
         rows = lake.read_parquet(mine.key(root), table.schema).count()
         return TableResult(mine.name, rows, published=False)
+    frame = table.build(inputs)
+    dates = inputs.in_place.pop(table.name, None)
+    if dates is not None and live is not None and table.partition_by is not None:
+        return _rewrite_in_place(lake, table, inputs, frame, live)
     version = versions.target(lake, [root], run_id, live, new=True)
     key = version.key(root)
-    rows = lake.write_table(table.build(inputs), key, sort_by=list(table.sort_by))
+    partitions = [table.partition_by] if table.partition_by else []
+    rows = lake.write_table(frame, key, partition_by=partitions, sort_by=list(table.sort_by))
     written = lake.read_parquet(key, table.schema)
     notes = dict(inputs.after_write.pop(table.name, _no_notes)(written))
     notes.update(table.check(written) or {})
     versions.publish(lake, pointer(table.name), version, replacing=live)
     versions.prune(lake, [root], keep=(version, live))
     return TableResult(version.name, rows, published=True, notes=notes)
+
+
+def _rewrite_in_place(
+    lake: Lake, table: GoldTable, inputs: _Inputs, frame: DataFrame, live: versions.Version
+) -> TableResult:
+    """An incremental run of a partitioned fact: replace the partitions `frame` holds in the
+    live version and leave the others, as silver's incremental runs do (ADR-0024). Each
+    partition is a function of its date's silver and the dimensions, so a retry after a crash
+    writes the same files. Nothing is published: the live version stays live."""
+    assert table.partition_by is not None
+    key = live.key(lake.paths.gold(table.name))
+    lake.write_partitioned(frame, key, [table.partition_by], sort_by=list(table.sort_by))
+    written = lake.read_parquet(key, table.schema)
+    notes = dict(inputs.after_write.pop(table.name, _no_notes)(written))
+    notes.update(table.check(written) or {})
+    return TableResult(live.name, written.count(), published=False, notes=notes)
 
 
 def _no_notes(_written: DataFrame) -> Mapping[str, Any]:
@@ -577,6 +706,25 @@ def check_movements(df: DataFrame) -> Mapping[str, Any]:
     if bad := sum(b for _, b in found.values()):
         raise GoldKeyError(f"{fct_employee_movement.TABLE}: {bad} row(s) have no to_employee_sk")
     return {"movement_types": {t: found[t][0] for t in fct_employee_movement.TYPES if t in found}}
+
+
+def check_jobboard(df: DataFrame) -> Mapping[str, Any]:
+    """fct_jobboard_event's counts for the record: suspected bots by rule (G-JB-02 warns above
+    15%), and keys left unresolved (G-JB-01 warns above 0.1%). Nothing here stops a publish."""
+    stats = df.agg(
+        F.count(F.lit(1)).alias("rows"),
+        F.count_if(F.col("is_suspected_bot")).alias("bots"),
+        F.count_if(F.col("requisition_sk") == keys.UNKNOWN).alias("requisitions"),
+        F.count_if(F.col("employee_sk") == keys.UNKNOWN).alias("employees"),
+    ).first()
+    assert stats is not None  # an aggregate always has one row
+    rules = {r["bot_rule"]: r["count"] for r in df.groupBy("bot_rule").count().collect()}
+    return {
+        "suspected_bot_events": stats["bots"],
+        "bot_rules": {rule: rules[rule] for rule in fct_jobboard_event.RULES if rule in rules},
+        "unresolved_requisitions": stats["requisitions"],
+        "unresolved_employees": stats["employees"],
+    }
 
 
 def check_interviews(df: DataFrame) -> Mapping[str, Any]:
@@ -643,6 +791,21 @@ def ats_touched(lake: Lake) -> dict[str, AtsTouched]:
                 dates[tables[path]] = tuple(sorted(date.fromisoformat(d) for d in days))
         out[r["run_id"]] = AtsTouched(dates, bool(r["baseline_changed"]))
     return out
+
+
+def stream_inputs(lake: Lake, source: str) -> JobboardInputs:
+    """A stream source's live silver version, and the event dates each of its runs rebuilt."""
+    live = versions.live(lake, source)
+    if live is None:
+        raise GoldInputError(
+            f"no {source} silver yet: run `hirestream run silver --source {source}` first"
+        )
+    touched = {
+        r["run_id"]: tuple(sorted(date.fromisoformat(d) for d in r["event_dates"]))
+        for r in lake.read_json_files(lake.paths.state(TOUCHED))
+        if r.get("source") == source
+    }
+    return JobboardInputs(live, touched)
 
 
 def scheduling_inputs(lake: Lake) -> SchedulingInputs:
