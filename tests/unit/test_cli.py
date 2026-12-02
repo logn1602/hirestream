@@ -652,3 +652,30 @@ def cli_config(lake: Lake, checks: Path) -> PipelineConfig:
         dq_checks=checks,
         spark=SparkConfig(master="local[2]", shuffle_partitions=2),
     )
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--target", "redshift"], "choose postgres; Redshift comes with Phase 4"),
+        (["--tables", "dim_date,dim_colour"], "no such gold table: dim_colour"),
+    ],
+)
+def test_load_rejects_bad_arguments(args: list[str], message: str) -> None:
+    result = runner.invoke(app, ["load", *args])
+    assert result.exit_code == 2 and message in plain(result.output)
+
+
+def test_load_reads_only_a_local_lake(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = PipelineConfig(env="cloud", lake_root="s3a://bucket/lake", dq_checks=Path("x"))
+    monkeypatch.setattr("hirestream.config.load_pipeline_config", lambda: config)
+    result = runner.invoke(app, ["load"])
+    assert result.exit_code == 2 and "the Postgres load reads a local lake" in plain(result.output)
+
+
+def test_load_needs_a_warehouse(silver_lake: Lake, monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("HIRESTREAM_WAREHOUSE_DSN", "WAREHOUSE_DB_NAME", "WAREHOUSE_DB_USER"):
+        monkeypatch.delenv(key, raising=False)
+    result = runner.invoke(app, ["load"])
+    assert result.exit_code == 1
+    assert "load: no warehouse configured: set HIRESTREAM_WAREHOUSE_DSN" in plain(result.output)
