@@ -437,6 +437,24 @@ with pyarrow, so it needs no Spark and no salt, only the lake and the warehouse'
   - `ops.load_audit`: one row per table per load attempt, with what was loaded and the checksum;
   - `ops.dq_results`: every DQ result, by run, layer and attempt.
 
+### Metrics (T2.13; ADR-0034)
+The metrics are views in the warehouse's `metrics` schema, one per metric, defined in
+`docs/METRICS.md` and written in `sql/metrics/`.
+
+- **Create or update them** (after a load, or after changing a file):
+
+  ```bash
+  uv run --env-file .env hirestream metrics refresh
+  ```
+
+  It applies the warehouse DDL, then every metrics file, in one transaction, and lists the views.
+  They are plain views, so a load needs no refresh to show new data.
+- **Read one:** `SELECT * FROM metrics.m07_offer_acceptance`. A percentile metric (M01, M02, M04,
+  M05) has a row per unit: take `percentile_cont` over the cut you want. A ratio metric has its
+  counts per period and cut: sum them, then divide.
+- **"relation gold.<table> does not exist"** can't happen after a refresh, which creates the
+  tables first; an empty warehouse gives empty views.
+
 ### PII salt (ADR-0022)
 `HIRESTREAM_PII_SALT` keys every `email_hash`. Set it once per lake and never change it.
 
