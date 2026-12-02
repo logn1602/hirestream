@@ -37,21 +37,31 @@ Created in T0.2; keep this list current as targets are added.
 1. Verify identity: `git var GIT_AUTHOR_IDENT` must show `logn1602 <90748064+logn1602@users.noreply.github.com>`, and `gh auth status` must show `logn1602`. If not, stop and tell Shubh.
 2. `git switch main && git pull --ff-only` (skip the pull while no remote exists, i.e. T0.1). The working tree must be clean.
 3. Take the next unchecked task in `docs/PROGRESS.md` (or the one Shubh names). Read its SPEC sections, related ADRs, and the code it touches.
-4. Post a plan: goal, files, tests, commands, risks, branch name. Wait for approval if the task touches infra or cloud, adds a dependency, or will change more than ~300 lines. Otherwise proceed.
+4. Post a plan: goal, files, tests, commands, risks, branch name. Then go straight to implementation and PR, unless a stop condition in the pace rules applies.
 5. Branch: `<type>/<task-id>-<slug>` (e.g. `feat/t1.3-hris-dynamics`).
-6. Implement in small commits with tests alongside the code. `make lint test` passes before every commit.
-7. Update docs in the same branch: PROGRESS.md always; DESIGN, DATA_MODEL, METRICS, DQ, TUNING, COST, RUNBOOK, NOTES, TALKING_POINTS, and ADRs as relevant.
+6. Implement in small commits with tests alongside the code. Before each commit, `make lint` and the tests for the modules it touches pass; the full `make test` passes once before pushing.
+7. Docs in the same branch: the task's PROGRESS row and tick, plus an ADR when there's a design decision. NOTES only for real incidents; TALKING_POINTS once at the end of each phase.
 8. Push, open a PR that follows `.github/pull_request_template.md`, and wait for CI (`gh pr checks --watch`).
-9. Report back, ending with a "What to understand" section. **Never merge until Shubh says "merge".**
+9. When CI is green and nothing was flagged, merge it yourself (`/merge`), report back ending with a "What to understand" section, and start the next task with `/next-task`. If something was flagged, report it and wait for Shubh.
 
 Slash commands in `.claude/commands/` wrap this loop: `/next-task`, `/ship`, `/merge`.
+
+## Pace rules
+Shubh's working mode since 2026-12-01, for every session. These override anything else in this file except the cloud and cost guardrails, which still apply in full.
+1. After planning a task, go straight to implementation and PR. Stop for Shubh's OK only if the task needs a new dependency, a deviation from SPEC, deleting or rewriting existing data, or a design question SPEC doesn't answer.
+2. When CI is green and nothing was flagged, merge the PR yourself (`/merge`), delete the branch, sync main, and start the next task with `/next-task`. Keep chaining until a stop condition from rule 1, a failure you can't fix in two attempts, or the end of Phase 2.
+3. Never stack PRs. Each PR branches from an up-to-date main.
+4. Per commit: lint plus the tests for touched modules. Full `make test` once before pushing. Investigate pytest-xdist to parallelise the suite; add it only if the Spark fixtures stay correct, and tell Shubh the before and after time.
+5. Sized checks at dev only. Full-preset runs only when a change touches performance or memory paths, and once at the end of Phase 2 via the smoke target (`make smoke`, from T2.15).
+6. Docs per PR: the PROGRESS row, plus an ADR when there's a design decision. NOTES only for real incidents. TALKING_POINTS written once at the end of each phase.
+7. Unchanged: CI must be green to merge, ground truth must match at dev, the identity and commit rules, and never raise driver memory to fix a plan.
 
 ## Git rules
 - Every commit is authored by the configured git identity, `logn1602 <90748064+logn1602@users.noreply.github.com>`. Earlier commits, and the merge commits GitHub makes, show the name Shubh Dave with the same email. Never change git config, never pass `--author`, never commit as anyone else.
 - Conventional Commits: `type(scope): imperative summary`, subject ≤ 72 characters, body explains *why*, footer `Refs: T<id>`.
   - types: feat, fix, test, docs, refactor, perf, ci, build, chore
   - scopes: repo, generator, ingest, bronze, silver, gold, dq, warehouse, metrics, dashboards, airflow, infra, ci, docs
-- One task → one branch → one PR. Commits are atomic and each one passes lint and tests.
+- One task → one branch → one PR, branched from an up-to-date main; PRs are never stacked. Commits are atomic, and each one passes lint and the tests for the modules it touches.
 - Never: commit to `main` after the T0.1 bootstrap, force-push, rewrite pushed history, use `--no-verify`, `git add -A` without reviewing `git status`, or commit `data/`, `.env`, credentials, account IDs, or any file over 1 MB.
 - Tags only at phase milestones and only when Shubh asks: annotated `vX.Y.Z`.
 
@@ -71,4 +81,4 @@ Slash commands in `.claude/commands/` wrap this loop: `/next-task`, `/ship`, `/m
 - Tests: pytest; PySpark tests use the shared session fixture; slow tests are marked `slow`; coverage ≥ 85% on `src/hirestream` (infra excluded), enforced in CI from T2.15.
 
 ## Explain as you go
-Shubh has to defend every decision in interviews. End each task report with **What to understand**: the key concept, the alternative you rejected and why, and one likely interview question with a strong answer. Add durable items to `docs/TALKING_POINTS.md`. Log real problems you hit (symptom → root cause → fix) in `docs/NOTES.md`, honestly and without polish.
+Shubh has to defend every decision in interviews. End each task report with **What to understand**: the key concept, the alternative you rejected and why, and one likely interview question with a strong answer. Add durable items to `docs/TALKING_POINTS.md` once at the end of each phase. Log real incidents (symptom → root cause → fix) in `docs/NOTES.md`, honestly and without polish.
