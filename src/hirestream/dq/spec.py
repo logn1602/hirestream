@@ -16,13 +16,15 @@ Layer = Literal["silver", "gold", "warehouse"]
 Status = Literal["pass", "warn", "fail"]
 LAYERS: Final = ("silver", "gold", "warehouse")  # the gates: dq_silver, dq_gold, dq_warehouse
 SEVERITIES: Final = ("warn", "error")
-MEASURES: Final = ("count", "rate")
+COUNT_MEASURES: Final = ("count", "rate")  # a counting type: violating rows, or their share
+GAP_MEASURES: Final = ("difference", "relative", "share")  # reconciliation, of left and right
 SAMPLE_ROWS: Final = 20  # violations kept per result (SPEC §12.1)
 # S-JB-01, G-APP-03 or X-01; the RUNBOOK anchor is its lowercase, #s-jb-01
 ID: Final = re.compile(r"^(?:[SG]-[A-Z]+|X)-[0-9]{2}$")
 
-# type -> (required params, optional params). `warn` and `fail` are thresholds; `measure: rate`
-# divides a violation count by the rows checked, or by the rows `among` selects.
+# type -> (required params, optional params). `warn` and `fail` are thresholds. For a counting
+# type `measure: rate` divides the violations by the rows checked, or by the rows `among`
+# selects; a reconciliation compares each row's `left` with its `right` (GAP_MEASURES).
 PARAMS: Final[Mapping[str, tuple[frozenset[str], frozenset[str]]]] = {
     "not_null": (frozenset({"columns"}), frozenset({"sample", "measure", "warn", "fail"})),
     "unique": (frozenset({"columns"}), frozenset({"warn", "fail"})),
@@ -40,11 +42,13 @@ PARAMS: Final[Mapping[str, tuple[frozenset[str], frozenset[str]]]] = {
     "referential": (frozenset({"references"}), frozenset({"sample", "measure", "warn", "fail"})),
     "expression": (frozenset({"where", "sample"}), frozenset({"among", "measure", "warn", "fail"})),
     "cross_source": (frozenset({"sql"}), frozenset({"tables", "warn", "fail"})),
+    "reconciliation": (frozenset({"sql"}), frozenset({"measure", "tables", "warn", "fail"})),
 }
 TYPES: Final = tuple(PARAMS)
 COUNTING: Final = frozenset(
     {"not_null", "unique", "accepted_values", "referential", "expression", "cross_source"}
 )
+EXACT: Final = COUNTING | {"reconciliation"}  # without thresholds, anything above 0 fails
 
 RESULT_SCHEMA: Final = StructType(
     [
@@ -68,7 +72,7 @@ class CheckSpec:
     `fail` and optionally `warn`, the largest observed value that still passes (the smallest,
     for `row_count_min`). Without them a counting check fails on its first violation. A `warn`
     severity turns a failure into a warning, so it never blocks; only a blocking check's failure
-    stops what runs after its gate."""
+    stops what runs after its gate. Without them a reconciliation fails on any gap."""
 
     id: str
     layer: Layer
@@ -117,8 +121,9 @@ class CheckSpec:
             low_is_bad = self.type == "row_count_min"
             if (p["warn"] < p["fail"]) if low_is_bad else (p["warn"] > p["fail"]):
                 raise ValueError(f"{self.id}: warn must come before fail")
-        if p.get("measure", "count") not in MEASURES:
-            raise ValueError(f"{self.id}: measure must be one of {MEASURES}")
+        measures = GAP_MEASURES if self.type == "reconciliation" else COUNT_MEASURES
+        if p.get("measure", measures[0]) not in measures:
+            raise ValueError(f"{self.id}: measure must be one of {measures}")
         for name in ("columns", "sample", "tables"):
             if name in p and not _names(p[name]):
                 raise ValueError(f"{self.id}: {name} must be a non-empty list of names")
