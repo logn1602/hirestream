@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -222,3 +223,20 @@ def test_a_new_baseline_recomputes_everything(story: Story) -> None:
     assert notes(story, "g7")["full"] is True
     assert notes(story, "g7")["updated"] == 0  # the same data, extracted again
     assert story.rows["g7"] == story.rows["g6"]
+
+
+def test_the_pipeline_needs_scheduling_silver(spark: SparkSession, tmp_path: Path) -> None:
+    lake = Lake(spark, LakePaths.from_root(tmp_path))
+    ats(lake, "s1", t(1, 20, 6), FIRST, "bulk")
+    with pytest.raises(gold.GoldInputError, match="run silver --source scheduling` first"):
+        build(lake, "g1")
+
+
+def test_a_second_row_for_an_application_is_never_published(spark: SparkSession) -> None:
+    row: dict[str, Any] = dict.fromkeys(pipeline.SCHEMA.fieldNames())
+    row |= {"application_id": "a1", "outcome": "hired", "row_hash": 0, "_updated_run_id": "g1"}
+    row |= dict.fromkeys(("candidate_sk", "requisition_sk", "channel_key"), -1)
+    row |= dict.fromkeys(("interview_count", "feedback_pending_count"), 0)
+    twice = spark.createDataFrame([tuple(row.values())] * 2, pipeline.SCHEMA)
+    with pytest.raises(gold.GoldKeyError, match="1 row\\(s\\) share an application_id"):
+        gold.check_pipeline(twice)
