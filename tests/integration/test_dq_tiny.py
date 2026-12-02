@@ -1,10 +1,12 @@
 """The whole DQ catalog on tiny's real lake (ADR-0030): the generator's ATS loaded into Postgres
 and extracted, every source built into silver, every gold table built, then both gates. Clean
 data must pass every blocking check, since a gate that fails on it would stop every run; and a
-real defect, one job board event kept twice, must stop the silver gate."""
+real defect, one job board event kept twice, must stop the silver gate. Every step shares one run
+id, as a pipeline run's steps do, so the checks of a run judge these silver runs (ADR-0031)."""
 
 from __future__ import annotations
 
+import json
 import shutil
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -35,6 +37,7 @@ pytestmark = [pytest.mark.integration, integration]
 REPO = Path(__file__).parents[2]
 STARTED = datetime(2026, 1, 1, tzinfo=UTC)
 AS_OF = datetime(2025, 4, 1, tzinfo=UTC)  # tiny ends 2025-03-31, the gates' logical date
+RUN = "p1"  # the pipeline run every step belongs to
 
 
 @dataclass
@@ -63,28 +66,26 @@ def tiny(
     lake = Lake(spark, LakePaths.from_root(root))
     with throwaway_db() as dsn:
         PostgresSink(dsn).load(backfill.simulation.ats_snapshot, clock, overwrite=True)
-        extract(lake, dsn, "x1")
-    silver_ats.run(lake, TEST_KEY, RunContext("s1", STARTED), mode="incremental", as_of=AS_OF)
-    for name, module in (("sched", silver_scheduling), ("board", silver_jobboard)):
+        extract(lake, dsn, RUN)
+    silver_ats.run(lake, TEST_KEY, RunContext(RUN, STARTED), mode="incremental", as_of=AS_OF)
+    for module in (silver_scheduling, silver_jobboard):
         stream_silver.run(
             lake,
             module.stream_source(spark),
-            RunContext(name, STARTED),
+            RunContext(RUN, STARTED),
             mode="bulk",
             as_of=AS_OF,
             window=48,
         )
-    silver_hris.run(lake, TEST_KEY, RunContext("h1", STARTED), mode="bulk", as_of=AS_OF)
+    silver_hris.run(lake, TEST_KEY, RunContext(RUN, STARTED), mode="bulk", as_of=AS_OF)
     gold.run(
-        lake, RunContext("g1", STARTED), tables=None, mode="full", as_of=AS_OF, reprocess_days=7
+        lake, RunContext(RUN, STARTED), tables=None, mode="full", as_of=AS_OF, reprocess_days=7
     )
     found = gold.generator_window(lake)
     window = (found.sim_start, found.sim_end)
     specs = load_dq_checks(REPO / "config" / "dq" / "checks.yaml")
     gates = {
-        layer: runner.run(
-            lake, specs, layer=layer, run_id="dq1", as_of=AS_OF, window=lambda: window
-        )
+        layer: runner.run(lake, specs, layer=layer, run_id=RUN, as_of=AS_OF, window=lambda: window)
         for layer in ("silver", "gold")
     }
     yield Tiny(lake, specs, gates, window)
@@ -95,9 +96,19 @@ def test_clean_data_passes_every_check(tiny: Tiny) -> None:
         assert len(gate.results) == sum(s.layer == layer for s in tiny.specs)
         found = {(r.spec.id, r.spec.table): (r.status, r.observed) for r in gate.results}
         assert {k: v for k, v in found.items() if v[0] != "pass"} == {}, layer
-    by_id = {r.spec.id: r for gate in tiny.gates.values() for r in gate.results}
-    assert by_id["S-JB-06"].observed is not None  # tiny has four Mondays before 2025-03-31
-    assert 0 < (by_id["G-JB-02"].observed or 0) < 0.15  # bots, but not too many
+    by_id = {(r.spec.id, r.spec.table): r for gate in tiny.gates.values() for r in gate.results}
+    assert by_id["S-JB-06", "silver.jobboard_events"].observed is not None  # four Mondays back
+    assert 0 < (by_id["G-JB-02", "gold.fct_jobboard_event"].observed or 0) < 0.15  # some bots
+    judged = [
+        ("S-SCH-02", "silver.scheduling_events"),
+        ("S-JB-02", "silver.jobboard_events"),
+        ("S-JB-07", "silver.jobboard_events"),
+        ("X-01", "state.silver_runs"),
+        ("S-HR-02", "silver.hris_snapshots"),
+    ]
+    assert all(by_id[k].observed is not None for k in judged)  # each had a run or day to judge
+    reconciled = {json.loads(row)["source"] for row in by_id["X-01", "state.silver_runs"].sample}
+    assert reconciled == {"scheduling", "jobboard", "hris", "ats"}
 
 
 def test_each_gate_records_its_results(tiny: Tiny) -> None:
@@ -106,8 +117,8 @@ def test_each_gate_records_its_results(tiny: Tiny) -> None:
         assert sorted((r.check_id, r.table) for r in rows) == sorted(
             (s.id, s.table) for s in tiny.specs if s.layer == layer
         )
-        assert {r.status for r in rows} == {"pass"} and {r.run_id for r in rows} == {"dq1"}
-        record = tiny.lake.read_json(runner.record_key(tiny.lake, "dq1", layer, gate.attempt))
+        assert {r.status for r in rows} == {"pass"} and {r.run_id for r in rows} == {RUN}
+        record = tiny.lake.read_json(runner.record_key(tiny.lake, RUN, layer, gate.attempt))
         assert record["logical_date"] == "2025-03-31" and record["blocking_failures"] == []
 
 
