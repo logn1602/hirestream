@@ -1,8 +1,10 @@
-# HireStream — task runner. Targets are filled in by the tasks noted below (docs/PROGRESS.md).
+# HireStream's task runner. Targets are filled in by the tasks noted below (docs/PROGRESS.md).
 .DEFAULT_GOAL := help
 .PHONY: help setup fmt lint test e2e up down ps generate calibrate pipeline
 
 PRESET ?= tiny
+# Test processes (pytest-xdist): each starts its own Spark session. 0 runs in one process.
+WORKERS ?= 4
 COMPOSE := docker compose -f docker/docker-compose.yml --env-file .env
 
 help: ## List targets
@@ -21,8 +23,11 @@ lint: ## Lint, check formatting, and type-check
 	uv run ruff format --check .
 	uv run mypy
 
-test: ## Run fast tests with a coverage report (gate arrives in T2.15)
-	uv run pytest -m "not slow" --cov --cov-report=term-missing --cov-report=xml
+# --dist loadfile keeps each test file on one worker, so a module-scoped fixture (often a
+# whole Spark job) still builds once.
+test: ## Run fast tests on WORKERS processes with a coverage report (gate arrives in T2.15)
+	uv run pytest -m "not slow" -n $(WORKERS) --dist loadfile \
+		--cov --cov-report=term-missing --cov-report=xml
 
 e2e: ## End-to-end pipeline at tiny (T2.15)
 	@echo "e2e: not implemented yet (T2.15)"

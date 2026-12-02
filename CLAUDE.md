@@ -19,7 +19,7 @@ If the spec is wrong, ambiguous, or out of date (library versions, AWS APIs), st
 ## Commands
 Created in T0.2; keep this list current as targets are added.
 - `make setup`: `uv sync` + `pre-commit install`
-- `make fmt` / `make lint` / `make test` / `make e2e`
+- `make fmt` / `make lint` / `make test` / `make e2e`; `make test` runs on 4 pytest-xdist workers, one file per worker (`WORKERS=0` for one process)
 - `uv run pre-commit run --all-files`: every hook on the whole tree (first run builds hook envs)
 - `make up` / `make down` / `make ps`: the local stack (needs `.env`: `cp .env.example .env`); ats-db `localhost:15432`, warehouse-db `localhost:15433`, Metabase `localhost:3000`
 - `make generate PRESET=tiny|dev|full [SEED=N]` runs `hirestream generate backfill --overwrite`, which **replaces** generated source data under `data/lake/` (HRIS in `bronze/hris/`, manifest, `ground_truth.json` and `generation_report.md` in `_runs/<run_id>/`)
@@ -51,7 +51,7 @@ Shubh's working mode since 2026-12-01, for every session. These override anythin
 1. After planning a task, go straight to implementation and PR. Stop for Shubh's OK only if the task needs a new dependency, a deviation from SPEC, deleting or rewriting existing data, or a design question SPEC doesn't answer.
 2. When CI is green and nothing was flagged, merge the PR yourself (`/merge`), delete the branch, sync main, and start the next task with `/next-task`. Keep chaining until a stop condition from rule 1, a failure you can't fix in two attempts, or the end of Phase 2.
 3. Never stack PRs. Each PR branches from an up-to-date main.
-4. Per commit: lint plus the tests for touched modules. Full `make test` once before pushing. Investigate pytest-xdist to parallelise the suite; add it only if the Spark fixtures stay correct, and tell Shubh the before and after time.
+4. Per commit: lint plus the tests for touched modules. Full `make test` once before pushing.
 5. Sized checks at dev only. Full-preset runs only when a change touches performance or memory paths, and once at the end of Phase 2 via the smoke target (`make smoke`, from T2.15).
 6. Docs per PR: the PROGRESS row, plus an ADR when there's a design decision. NOTES only for real incidents. TALKING_POINTS written once at the end of each phase.
 7. Unchanged: CI must be green to merge, ground truth must match at dev, the identity and commit rules, and never raise driver memory to fix a plan.
@@ -78,7 +78,7 @@ Shubh's working mode since 2026-12-01, for every session. These override anythin
 - All timestamps are UTC after bronze. Durations are precomputed numeric columns in gold.
 - HR data is treated as if it were real: no demographic or protected attributes anywhere; emails are salted-hashed in silver; gold contains no names or emails.
 - Airflow DAGs stay thin; all logic lives in the package and is runnable from the CLI.
-- Tests: pytest; PySpark tests use the shared session fixture; slow tests are marked `slow`; coverage ≥ 85% on `src/hirestream` (infra excluded), enforced in CI from T2.15.
+- Tests: pytest; PySpark tests use the shared session fixture (one session per pytest-xdist worker); slow tests are marked `slow`; coverage ≥ 85% on `src/hirestream` (infra excluded), enforced in CI from T2.15.
 
 ## Explain as you go
 Shubh has to defend every decision in interviews. End each task report with **What to understand**: the key concept, the alternative you rejected and why, and one likely interview question with a strong answer. Add durable items to `docs/TALKING_POINTS.md` once at the end of each phase. Log real incidents (symptom → root cause → fix) in `docs/NOTES.md`, honestly and without polish.
