@@ -10,16 +10,21 @@ the pointer `state/current/gold/<table>.json`, so `--tables` can build any subse
 
 The static dimensions come from definitions and the simulation window; the SCD1 ones are rebuilt
 in full from the live ATS silver version each run, which takes seconds and equals what an
-incremental update would give, since SCD1 keeps no history. Before publishing, a dimension must
-have unique surrogate keys, and the unknown key must belong to its unknown member alone, the one
-row with no natural key: a real row keyed -1 would otherwise merge with it.
+incremental update would give, since SCD1 keeps no history. dim_employee (SCD2) keeps history, so
+an incremental run reprocesses it from the earliest snapshot date HRIS silver rebuilt since its
+last build, or the trailing `reprocess_days`, whichever is earlier (SPEC §10.5, ADR-0026).
+fct_employee_movement is rebuilt from the live dim_employee each run.
+
+Before publishing, a dimension must have unique surrogate keys, and the unknown key must belong to
+its unknown member alone, the one row with no natural key: a real row keyed -1 would otherwise
+merge with it. A fact has its own check.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Final, Literal
 
 from pyspark.sql import DataFrame
@@ -29,9 +34,12 @@ from pyspark.sql.types import StructType
 from hirestream.transforms import (
     dim_candidate,
     dim_date,
+    dim_employee,
     dim_requisition,
     dim_source_channel,
+    fct_employee_movement,
     silver_ats,
+    silver_hris,
 )
 from hirestream.transforms.common import keys, versions
 from hirestream.transforms.common.ats import EXTRACT_TS_FORMAT, ExtractRecord
@@ -44,15 +52,17 @@ GoldMode = Literal["incremental", "full"]
 MODES: Final = ("incremental", "full")
 RECORD_VERSION: Final = 1
 RUNS: Final = "_runs"  # the generator's run folders at the lake's root (ADR-0015)
+TOUCHED: Final = "touched_partitions"  # silver's per-run records of what it rebuilt (SPEC §9.1)
 
 
 class GoldInputError(RuntimeError):
-    """What a table is built from is missing: the generator's window or ATS silver."""
+    """What a table is built from is missing: the generator's window, silver, or a dimension."""
 
 
 class GoldKeyError(RuntimeError):
     """A built dimension has null or shared surrogate keys, a real row with the unknown key, or
-    not exactly one unknown member. It is not published."""
+    not exactly one unknown member; or a fact has a row without its dimension key. It is not
+    published."""
 
 
 @dataclass(frozen=True)
@@ -73,14 +83,33 @@ class AtsInputs:
     data_as_of: datetime  # its largest time watermark across the tables
 
 
+@dataclass(frozen=True)
+class HrisInputs:
+    """The HRIS silver version dim_employee reads, and the snapshot dates each silver run
+    rebuilt: what tells an incremental build where to start (SPEC §10.5)."""
+
+    version: versions.Version
+    touched: Mapping[str, tuple[date, ...]]  # silver run id -> the snapshot dates it rebuilt
+
+    @property
+    def latest(self) -> date | None:
+        """The newest snapshot date silver holds: every date was rebuilt by some run."""
+        return max((d for days in self.touched.values() for d in days), default=None)
+
+
 @dataclass
 class _Inputs:
     """What tables are built from, resolved the first time a table needs it."""
 
     lake: Lake
     given_window: Window | None
+    mode: GoldMode = "incremental"
+    reprocess_days: int = 0
+    # What a build learns only once its table is written (an observed count), for the record.
+    after_write: dict[str, Callable[[], Mapping[str, Any]]] = field(default_factory=dict)
     _window: Window | None = None
     _ats: AtsInputs | None = None
+    _hris: HrisInputs | None = None
 
     @property
     def window(self) -> Window:
@@ -94,6 +123,12 @@ class _Inputs:
             self._ats = ats_inputs(self.lake)
         return self._ats
 
+    @property
+    def hris(self) -> HrisInputs:
+        if self._hris is None:
+            self._hris = hris_inputs(self.lake)
+        return self._hris
+
     def ats_table(self, table: str) -> DataFrame:
         name = silver_ats.SILVER_TABLES[table]
         key = self.ats.version.key(self.lake.paths.silver(name))
@@ -103,47 +138,112 @@ class _Inputs:
 @dataclass(frozen=True)
 class GoldTable:
     name: str
-    key: str  # the surrogate key column
-    natural: str  # the natural key column: null in the unknown member alone
     schema: StructType
     build: Callable[[_Inputs], DataFrame]
-    reads: tuple[str, ...]  # what it is built from: "window", "ats"
+    reads: tuple[str, ...]  # what it is built from: "window", "ats", "hris"
+    sort_by: tuple[str, ...]  # the written rows' order, so a rebuild writes the same file
+    # Run on the written version before it is published; what it returns goes into the record.
+    check: Callable[[DataFrame], Mapping[str, Any] | None]
+    key: str | None = None  # a dimension's surrogate key column
+    natural: str | None = None  # a dimension's natural key column: null in the unknown member
+
+
+def _dimension(
+    module: Any, build: Callable[[_Inputs], DataFrame], reads: tuple[str, ...]
+) -> GoldTable:
+    """A dimension: sorted by its surrogate key, which `check_keys` checks before publishing."""
+    table, key, natural = module.TABLE, module.KEY, module.NATURAL
+    return GoldTable(
+        name=table,
+        schema=module.SCHEMA,
+        build=build,
+        reads=reads,
+        sort_by=(key,),
+        check=lambda df: check_keys(df, table, key, natural),
+        key=key,
+        natural=natural,
+    )
+
+
+def _employees(i: _Inputs) -> DataFrame:
+    """dim_employee, built incrementally where its last build allows (ADR-0026)."""
+    root = i.lake.paths.silver(silver_hris.TABLE)
+    snapshots = i.lake.read_parquet(i.hris.version.key(root), silver_hris.SCHEMA)
+    previous, since = _employee_baseline(i)
+    built = dim_employee.build(snapshots, previous=previous, since=since)
+    i.after_write[dim_employee.TABLE] = lambda: {
+        "since": None if since is None else since.isoformat(),
+        "clamped_effective_dates": int(built.clamped.get["clamped"]),
+    }
+    return built.table
+
+
+def _employee_baseline(i: _Inputs) -> tuple[DataFrame | None, date | None]:
+    """Where an incremental dim_employee build starts: the live version, and the earliest
+    snapshot date a silver run rebuilt since that version was built, or the first day of the
+    trailing `reprocess_days`, whichever is earlier. (None, None) means a full build: asked
+    for, the first one, or a live version whose run left no record of what it read."""
+    lake = i.lake
+    live = versions.live(lake, pointer(dim_employee.TABLE))
+    if i.mode == "full" or live is None or not lake.exists(record_key(lake, live.name)):
+        return None, None
+    before = lake.read_json(record_key(lake, live.name))["inputs"].get("hris")
+    latest = i.hris.latest
+    if before is None or latest is None:
+        return None, None
+    seen = set(before["runs"])
+    starts = [d for run, days in i.hris.touched.items() if run not in seen for d in days]
+    if i.reprocess_days:
+        starts.append(latest - timedelta(days=i.reprocess_days - 1))
+    since = min(starts, default=latest + timedelta(days=1))  # nothing new: nothing to fold
+    previous = lake.read_parquet(live.key(lake.paths.gold(dim_employee.TABLE)), dim_employee.SCHEMA)
+    return previous, since
+
+
+def _movements(i: _Inputs) -> DataFrame:
+    """fct_employee_movement, from the live dim_employee and ATS silver's internal hires."""
+    live = versions.live(i.lake, pointer(dim_employee.TABLE))
+    if live is None:
+        raise GoldInputError(
+            "no dim_employee yet: build it first (`hirestream run gold --tables dim_employee`)"
+        )
+    employees = i.lake.read_parquet(
+        live.key(i.lake.paths.gold(dim_employee.TABLE)), dim_employee.SCHEMA
+    )
+    hires = fct_employee_movement.internal_hires(
+        i.ats_table("applications"), i.ats_table("offers"), i.ats_table("candidates")
+    )
+    i.after_write[fct_employee_movement.TABLE] = lambda: {"dim_employee": live.name}
+    return fct_employee_movement.build(employees, hires, i.window.sim_start)
 
 
 TABLES: Final[Mapping[str, GoldTable]] = {
     t.name: t
     for t in (
-        GoldTable(
-            dim_date.TABLE,
-            dim_date.KEY,
-            dim_date.NATURAL,
-            dim_date.SCHEMA,
+        _dimension(
+            dim_date,
             lambda i: dim_date.build(i.lake.spark, i.window.sim_start, i.window.sim_end),
             ("window",),
         ),
-        GoldTable(
-            dim_source_channel.TABLE,
-            dim_source_channel.KEY,
-            dim_source_channel.NATURAL,
-            dim_source_channel.SCHEMA,
-            lambda i: dim_source_channel.build(i.lake.spark),
-            (),
-        ),
-        GoldTable(
-            dim_requisition.TABLE,
-            dim_requisition.KEY,
-            dim_requisition.NATURAL,
-            dim_requisition.SCHEMA,
+        _dimension(dim_source_channel, lambda i: dim_source_channel.build(i.lake.spark), ()),
+        _dimension(
+            dim_requisition,
             lambda i: dim_requisition.build(i.ats_table("requisitions"), i.ats.data_as_of),
             ("ats",),
         ),
-        GoldTable(
-            dim_candidate.TABLE,
-            dim_candidate.KEY,
-            dim_candidate.NATURAL,
-            dim_candidate.SCHEMA,
+        _dimension(
+            dim_candidate,
             lambda i: dim_candidate.build(i.ats_table("candidates"), i.ats_table("applications")),
             ("ats",),
+        ),
+        _dimension(dim_employee, _employees, ("hris",)),
+        GoldTable(
+            name=fct_employee_movement.TABLE,
+            schema=fct_employee_movement.SCHEMA,
+            build=_movements,
+            reads=("window", "ats"),
+            sort_by=("employee_id", "movement_date_key", "movement_type"),
+            check=lambda df: check_movements(df),
         ),
     )
 }
@@ -154,6 +254,7 @@ class TableResult:
     version: str
     rows: int
     published: bool  # by this call; False when an earlier attempt of the run published it
+    notes: Mapping[str, Any] = field(default_factory=dict)  # what the build and check found
 
 
 @dataclass(frozen=True)
@@ -175,8 +276,8 @@ def run(
     window: Window | None = None,
 ) -> GoldRun:
     """Build `tables` (default: all of TABLES). `window` overrides the generator's, for tests.
-    `reprocess_days` and `mode` are recorded; the dimensions built so far rebuild in full either
-    way, and the facts (T2.8 on) will use them."""
+    `mode` and `reprocess_days` decide where an incremental dim_employee build starts; the other
+    tables rebuild in full either way."""
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
     if reprocess_days < 0:
@@ -196,7 +297,7 @@ def run(
             if n in recorded
         }
         return GoldRun(run_context.run_id, skipped=True, tables=done, record=record)
-    inputs = _Inputs(lake, window)
+    inputs = _Inputs(lake, window, mode, reprocess_days)
     results = {name: _build(lake, TABLES[name], inputs, run_context.run_id) for name in names}
     reads = {r for name in names for r in TABLES[name].reads}
     record = {
@@ -206,7 +307,7 @@ def run(
         "as_of": as_of.astimezone(UTC).isoformat().replace("+00:00", "Z"),
         "reprocess_days": reprocess_days,
         "tables": {
-            name: {"version": r.version, "rows": r.rows, "published": r.published}
+            name: {"version": r.version, "rows": r.rows, "published": r.published, **r.notes}
             for name, r in results.items()
         },
         "inputs": {
@@ -223,6 +324,10 @@ def run(
                 "extract": inputs.ats.extract,
                 "data_as_of": inputs.ats.data_as_of.isoformat().replace("+00:00", "Z"),
             },
+            # The silver runs dim_employee has now seen: the next build starts after them.
+            "hris": None
+            if "hris" not in reads
+            else {"version": inputs.hris.version.name, "runs": sorted(inputs.hris.touched)},
         },
     }
     lake.write_new_json(committed, record)  # what the run built, once every table is published
@@ -247,11 +352,12 @@ def _build(lake: Lake, table: GoldTable, inputs: _Inputs, run_id: str) -> TableR
         return TableResult(mine.name, rows, published=False)
     version = versions.target(lake, [root], run_id, live, new=True)
     key = version.key(root)
-    rows = lake.write_table(table.build(inputs), key, sort_by=[table.key])
-    check_keys(lake.read_parquet(key, table.schema), table.name, table.key, table.natural)
+    rows = lake.write_table(table.build(inputs), key, sort_by=list(table.sort_by))
+    notes = dict(inputs.after_write.pop(table.name, dict)())
+    notes.update(table.check(lake.read_parquet(key, table.schema)) or {})
     versions.publish(lake, pointer(table.name), version, replacing=live)
     versions.prune(lake, [root], keep=(version, live))
-    return TableResult(version.name, rows, published=True)
+    return TableResult(version.name, rows, published=True, notes=notes)
 
 
 def check_keys(df: DataFrame, table: str, key: str, natural: str) -> None:
@@ -288,13 +394,39 @@ def check_keys(df: DataFrame, table: str, key: str, natural: str) -> None:
         )
 
 
+def check_movements(df: DataFrame) -> Mapping[str, Any]:
+    """fct_employee_movement before it is published: every row keys the version it moved to.
+    Returns its rows per movement type, `other` included, for the record (ADR-0026)."""
+    stats = df.groupBy("movement_type").agg(
+        F.count(F.lit(1)).alias("rows"), F.count_if(F.col("to_employee_sk").isNull()).alias("bad")
+    )
+    found = {r["movement_type"]: (r["rows"], r["bad"]) for r in stats.collect()}
+    if bad := sum(b for _, b in found.values()):
+        raise GoldKeyError(f"{fct_employee_movement.TABLE}: {bad} row(s) have no to_employee_sk")
+    return {"movement_types": {t: found[t][0] for t in fct_employee_movement.TYPES if t in found}}
+
+
+def hris_inputs(lake: Lake) -> HrisInputs:
+    """The live HRIS silver version, and the snapshot dates each silver HRIS run rebuilt, from
+    `state/touched_partitions/<run_id>/hris.json` (ADR-0019 §9)."""
+    live = versions.live(lake, silver_hris.SOURCE)
+    if live is None:
+        raise GoldInputError("no HRIS silver yet: run `hirestream run silver --source hris` first")
+    touched = {
+        r["run_id"]: tuple(sorted(date.fromisoformat(d) for d in r["snapshot_dates"]))
+        for r in lake.read_json_files(lake.paths.state(TOUCHED))
+        if r.get("source") == silver_hris.SOURCE
+    }
+    return HrisInputs(live, touched)
+
+
 def generator_window(lake: Lake) -> Window:
     """The simulation window of the lake's backfill, from `_runs/<run_id>/manifest.json`."""
     runs = [n for n in lake.children(RUNS) if lake.exists(f"{RUNS}/{n}/manifest.json")]
     if len(runs) != 1:
         found = ", ".join(runs) if runs else "none"
         raise GoldInputError(
-            f"dim_date needs the simulation window from exactly one generator run in {RUNS}/, "
+            f"gold needs the simulation window from exactly one generator run in {RUNS}/, "
             f"found {found}"
         )
     data = lake.read_json(f"{RUNS}/{runs[0]}/manifest.json")["window"]

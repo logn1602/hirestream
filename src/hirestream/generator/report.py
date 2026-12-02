@@ -252,6 +252,8 @@ def _chaos(truth: dict[str, Any]) -> str:
         f"- Renamed files: {_days(hris['renamed_days'])}",
         f"- Late exports: {hris['late_exports']:,}; changes deferred to a later file: "
         f"{hris['deferred_changes']:,}",
+        f"- Changes still held back at sim_end, so never exported: "
+        f"{len(hris['unexported_changes']):,}",
     ]
     if hris["duplicate"]:
         dup = hris["duplicate"]

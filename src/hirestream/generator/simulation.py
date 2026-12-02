@@ -106,6 +106,7 @@ def simulate(
         # (Bengaluru browses from 18:30 UTC the evening before), never a whole day before.
         queue.flush_until(_midnight_ms(day))
         day += ONE_DAY
+    hris.finish()
     queue.close()
     return SimulationResult(
         events=workforce.events,

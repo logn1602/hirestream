@@ -26,7 +26,9 @@ if TYPE_CHECKING:
     from hirestream.generator.simulation import SimulationResult
 
 GROUND_TRUTH = "ground_truth.json"
-VERSION = 2  # 2: each stream source's expected_duplicates (ADR-0015 §8)
+# 2: each stream source's expected_duplicates (ADR-0015 §8); 3: HRIS changes never exported
+# because they were still held back at sim_end (ADR-0026)
+VERSION = 3
 # SPEC §9.1's quarantine reasons and HRIS silver's three (ADR-0023); stream chaos injects four
 # of them (ADR-0014 §5 maps kinds to reasons), and HRIS chaos none.
 REASONS = (
@@ -307,6 +309,11 @@ def _hris(result: SimulationResult) -> dict[str, Any]:
         ),
         "deferred_changes": truth.deferred_changes,
         "late_exports": truth.late_exports,
+        # Held back past sim_end, so no snapshot shows them: gold can't either (ADR-0026).
+        "unexported_changes": [
+            {"day": day.isoformat(), "employee_id": emp_id, "kind": kind}
+            for day, emp_id, kind in truth.unexported
+        ],
     }
 
 

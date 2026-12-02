@@ -95,6 +95,7 @@ def test_a_run_without_chaos_says_so() -> None:
         "expected_quarantine": {"jobboard-web": {"MALFORMED_JSON": 0}},
         "hris": {
             "missing_days": [], "renamed_days": [], "late_exports": 0, "deferred_changes": 0,
+            "unexported_changes": [],
             "duplicate": None, "partial": {"day": "2025-01-02", "kept": 9, "dropped": 1},
         },
     }  # fmt: skip

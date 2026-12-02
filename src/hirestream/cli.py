@@ -367,12 +367,17 @@ def run_gold(
     ] = None,
     mode: Annotated[
         str,
-        typer.Option(help="incremental or full; the dimensions so far rebuild in full either way."),
+        typer.Option(
+            help="incremental or full. Incremental reprocesses dim_employee from the earliest "
+            "snapshot date HRIS silver rebuilt since its last build; the rest rebuild in full."
+        ),
     ] = "incremental",
     reprocess_days: Annotated[
         int | None,
         typer.Option(
-            min=0, help="Trailing days facts reprocess (SPEC §10.5). Default: config/pipeline/."
+            min=0,
+            help="Trailing snapshot days dim_employee always reprocesses (SPEC §10.5). "
+            "Default: config/pipeline/.",
         ),
     ] = None,
     as_of: Annotated[
@@ -381,7 +386,8 @@ def run_gold(
     ] = None,
     run_id: Annotated[str | None, typer.Option(help="Default: <UTC time>-gold-<4 hex>.")] = None,
 ) -> None:
-    """Build gold tables from silver (SPEC §10, ADR-0025). Settings come from config/pipeline/."""
+    """Build gold tables from silver (SPEC §10, ADR-0025, ADR-0026). Settings come from
+    config/pipeline/."""
     moment = _as_of(as_of)
     # Spark is imported here, not at the top, so `generate` never pays for it.
     from hirestream.config import PipelineConfigError, load_pipeline_config
@@ -436,6 +442,20 @@ def run_gold(
             f"ats silver: version {ats['version']}, extract {ats['extract']}, "
             f"data as of {ats['data_as_of']}"
         )
+    hris = record["inputs"].get("hris")
+    if hris is not None:
+        runs = len(hris["runs"])
+        typer.echo(f"hris silver: version {hris['version']}, {runs} run{'' if runs == 1 else 's'}")
+    employees = record["tables"].get("dim_employee", {})
+    if "since" in employees:
+        start = "a full build" if employees["since"] is None else f"from {employees['since']}"
+        clamped = employees["clamped_effective_dates"]
+        dates = f"{clamped} clamped effective date{'' if clamped == 1 else 's'}"
+        typer.echo(f"employee versions: {start}; {dates}")
+    movements = record["tables"].get("fct_employee_movement", {}).get("movement_types")
+    if movements is not None:
+        counts = ", ".join(f"{kind} {n:,}" for kind, n in movements.items())
+        typer.echo(f"movements: {counts or 'none'}")
 
 
 def _run_silver_ats(

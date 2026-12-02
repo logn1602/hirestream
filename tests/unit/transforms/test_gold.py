@@ -20,6 +20,8 @@ STARTED = datetime(2026, 1, 1, tzinfo=UTC)
 AS_OF = datetime(2025, 3, 2, 7, tzinfo=UTC)
 WINDOW = {"sim_start": "2025-01-01", "sim_end": "2025-03-31"}
 PII = {"first_name", "last_name", "email", "phone"}
+# T2.6's tables: they read ATS silver and the window, never HRIS (test_gold_employee.py).
+SCD1_AND_STATIC = ["dim_date", "dim_source_channel", "dim_requisition", "dim_candidate"]
 
 CANDIDATES = [
     candidate("c1", "Ann@X.example", datetime(2025, 2, 1, 9)),
@@ -79,7 +81,7 @@ def built(
     spark: SparkSession, tmp_path_factory: pytest.TempPathFactory
 ) -> tuple[Lake, gold.GoldRun]:
     lake = ats_lake(spark, tmp_path_factory.mktemp("gold"))
-    return lake, run(lake, "g1")
+    return lake, run(lake, "g1", tables=SCD1_AND_STATIC)
 
 
 def test_every_table_publishes_a_version_and_the_run_is_recorded(
@@ -87,7 +89,7 @@ def test_every_table_publishes_a_version_and_the_run_is_recorded(
 ) -> None:
     lake, result = built
     assert {n: (t.version, t.published) for n, t in result.tables.items()} == {
-        n: ("g1", True) for n in gold.TABLES
+        n: ("g1", True) for n in SCD1_AND_STATIC
     }
     assert {n: t.rows for n, t in result.tables.items()} == {
         "dim_date": 30 + 90 + 365 + 1,
@@ -95,7 +97,7 @@ def test_every_table_publishes_a_version_and_the_run_is_recorded(
         "dim_requisition": 3,
         "dim_candidate": 4,
     }
-    for name in gold.TABLES:
+    for name in SCD1_AND_STATIC:
         assert versions.live(lake, gold.pointer(name)) == versions.Version("g1"), name
     record = lake.read_json(gold.record_key(lake, "g1"))
     assert record["inputs"] == {
@@ -105,6 +107,7 @@ def test_every_table_publishes_a_version_and_the_run_is_recorded(
             "extract": "20250302T060000Z",
             "data_as_of": "2025-02-20T06:00:00Z",
         },
+        "hris": None,  # no HRIS table was built
     }
     assert (record["mode"], record["reprocess_days"], record["as_of"]) == (
         "incremental",
@@ -201,7 +204,7 @@ def test_candidates_carry_their_first_application_and_no_pii(
     assert (rows["c1"].is_internal, rows["c1"].employee_id) == (False, None)
 
 
-@pytest.mark.parametrize("table", list(gold.TABLES))
+@pytest.mark.parametrize("table", SCD1_AND_STATIC)
 def test_surrogate_keys_are_unique_and_only_the_unknown_member_is_minus_one(
     built: tuple[Lake, gold.GoldRun], table: str
 ) -> None:
@@ -338,7 +341,7 @@ def test_the_key_guard_names_what_is_wrong(
 def test_each_table_needs_only_its_own_inputs(spark: SparkSession, tmp_path: Path) -> None:
     lake = Lake(spark, LakePaths.from_root(tmp_path))
     only = run(lake, "g1", tables=["dim_source_channel"])  # no ATS silver, no generator run
-    assert only.record["inputs"] == {"window": None, "ats": None}
+    assert only.record["inputs"] == {"window": None, "ats": None, "hris": None}
     with pytest.raises(gold.GoldInputError, match="run `hirestream run silver --source ats` first"):
         run(lake, "g2", tables=["dim_requisition"])
     with pytest.raises(
