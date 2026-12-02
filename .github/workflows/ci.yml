@@ -27,7 +27,10 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The suite takes 10 to 15 minutes, varying with the runner, since the tiny lakes and the
+    # warehouse tests landed: 15 cut it off twice on 2026-12-02. 25 leaves room without hiding a
+    # hang for long.
+    timeout-minutes: 25
     # A throwaway Postgres for the ATS sink's integration tests (T1.6b); each test creates and
     # drops its own database. The credentials exist only inside this job.
     services:
