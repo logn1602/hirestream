@@ -10,7 +10,7 @@ import pytest
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from hirestream.transforms import dim_employee, fct_interview
+from hirestream.transforms import dim_employee, fct_interview, gold
 from hirestream.transforms.common import keys
 from hirestream.transforms.dim_employee import OPEN_END
 from tests.unit.transforms.scheduling_events import event, events_frame
@@ -210,3 +210,20 @@ def test_keys_resolve_point_in_time_or_to_the_unknown_member(
     assert (i1["requisition_sk"], i1["candidate_sk"]) == (hashed["r"], hashed["c"])
     assert rows[("i3", "E2")]["requisition_sk"] == keys.UNKNOWN  # r9 isn't in silver
     assert rows[("i4", "E2")]["candidate_sk"] == keys.UNKNOWN  # a9's candidate is unknown
+
+
+def test_the_check_refuses_shared_rows_and_feedback_before_the_end(spark: SparkSession) -> None:
+    row: dict[str, Any] = dict.fromkeys(fct_interview.SCHEMA.fieldNames())
+    row |= {"interview_id": "i1", "interviewer_employee_id": "E1", "final_status": "completed"}
+    row |= {"interviewer_employee_sk": 1, "requisition_sk": 2, "candidate_sk": 3}
+    row |= {"reschedule_count": 0, "recommendation_updated": False}
+    row |= {"interviewer_weekly_load": 1, "is_overloaded": False, "feedback_latency_hours": 2.0}
+
+    def frame(*rows: dict[str, Any]) -> DataFrame:
+        return spark.createDataFrame([tuple(r.values()) for r in rows], fct_interview.SCHEMA)
+
+    with pytest.raises(gold.GoldKeyError, match="1 row\\(s\\) share an \\(interview_id"):
+        gold.check_interviews(frame(row, row))
+    with pytest.raises(gold.GoldCheckError, match="1 row\\(s\\) have feedback before the end"):
+        gold.check_interviews(frame(row | {"feedback_latency_hours": -1.0}))
+    assert gold.check_interviews(frame(row))["final_status"] == {"completed": 1}
