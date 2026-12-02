@@ -360,6 +360,7 @@ class Lake:
         key: str,
         partition_by: Sequence[str] = (),
         sort_by: Sequence[str] = (),
+        tasks: int | None = None,
     ) -> int:
         """Replace the whole table at `key` with `df`: a rebuild. Every old file goes, partitions
         `df` no longer has included. One file per partition (one in all when unpartitioned), rows
@@ -374,7 +375,12 @@ class Lake:
           which Spark applies once per successful task. Reading 548 partition footers back to
           count them took 25-34 s on this VM (ADR-0022).
         """
-        spread = df.repartition(*partition_by) if partition_by else df.repartition(1)
+        if not partition_by:
+            spread = df.repartition(1)
+        elif tasks is None:
+            spread = df.repartition(*partition_by)
+        else:  # about one task per table partition keeps each task's sort in memory
+            spread = df.repartition(tasks, *partition_by)
         counted = Observation(f"write_table-{uuid.uuid4().hex}")
         ordered = _sorted_within(spread, [*partition_by, *sort_by])
         writer = (

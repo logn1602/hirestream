@@ -27,8 +27,9 @@ if TYPE_CHECKING:
 
 GROUND_TRUTH = "ground_truth.json"
 # 2: each stream source's expected_duplicates (ADR-0015 §8); 3: HRIS changes never exported
-# because they were still held back at sim_end (ADR-0026)
-VERSION = 3
+# because they were still held back at sim_end (ADR-0026); 4: the job board's bot visitors
+# (ADR-0029)
+VERSION = 4
 # SPEC §9.1's quarantine reasons and HRIS silver's three (ADR-0023); stream chaos injects four
 # of them (ADR-0014 §5 maps kinds to reasons), and HRIS chaos none.
 REASONS = (
@@ -60,6 +61,7 @@ def build(config: GeneratorConfig, result: SimulationResult) -> dict[str, Any]:
         "streams": _streams(result),
         "expected_quarantine": expected_quarantine(result),
         "hris": _hris(result),
+        "jobboard": _jobboard(result),
     }
 
 
@@ -283,6 +285,16 @@ def expected_quarantine(result: SimulationResult) -> dict[str, dict[str, int]]:
         out[source] = reasons
     out["hris"] = dict.fromkeys(REASONS, 0)
     return out
+
+
+def _jobboard(result: SimulationResult) -> dict[str, Any]:
+    """Who the bots are, so gold's bot rules can be checked event by event (ADR-0029)."""
+    visitors = result.jobboard_truth.bot_visitors
+    return {
+        "bot_events": result.jobboard_truth.events["bot"],
+        "bot_visitors": sorted(visitors),
+        "known_bot_agent_visitors": sorted(v for v, known in visitors.items() if known),
+    }
 
 
 def _hris(result: SimulationResult) -> dict[str, Any]:

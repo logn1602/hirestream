@@ -453,6 +453,8 @@ def test_run_gold_builds_the_dimensions_and_skips_a_finished_run(
     put_snapshot(silver_lake, date(2025, 3, 3), [employee(date(2025, 3, 3), "E1")])
     assert runner.invoke(app, [*HRIS, "--run-id", "hris-1"]).exit_code == 0
     assert runner.invoke(app, [*SILVER, "--mode", "bulk", "--run-id", "sched-1"]).exit_code == 0
+    board = ["run", "silver", "--source", "jobboard", "--as-of", "2025-03-02T00:00:00Z"]
+    assert runner.invoke(app, [*board, "--mode", "bulk", "--run-id", "board-1"]).exit_code == 0
     window = {"sim_start": "2025-01-01", "sim_end": "2025-03-31"}
     silver_lake.write_new_json("_runs/backfill/manifest.json", {"window": window})
     monkeypatch.delenv("HIRESTREAM_PII_SALT")  # gold reads silver only: it needs no salt
@@ -478,6 +480,11 @@ def test_run_gold_builds_the_dimensions_and_skips_a_finished_run(
     assert "fct_interview: 0 rows · version gold-1 (published)" in out
     assert "interviews: 0, 0 unresolved interviewer keys" in out
     assert "final status: none" in out
+    # The fixture's three job views name a requisition ATS silver doesn't have.
+    assert "fct_jobboard_event: 3 rows · version gold-1 (published)" in out
+    assert "agg_jobboard_req_daily: 1 row · version gold-1 (published)" in out
+    assert "job board: every date, a new version; 0 suspected bot events" in out
+    assert "bot rules: none; unresolved requisition keys 3, employee keys 0" in out
     assert "window: 2025-01-01 .. 2025-03-31" in out
     assert (
         "ats silver: version ats-1, extract 20250302T000000Z, data as of 2025-03-01T00:00:00Z"
