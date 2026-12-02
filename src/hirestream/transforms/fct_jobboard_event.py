@@ -5,7 +5,8 @@ Built from job board silver, one row per deduped event:
 - **Bot rules,** per visitor-day (the visitor's events on one UTC date), in SPEC's order; the first
   that matches names the rule, and flags every event of that visitor-day:
   1. `rapid_views`: more than 60 job views in any 10 minutes;
-  2. `bot_user_agent`: a known bot user agent (its name says bot, crawler, spider or slurp);
+  2. `bot_user_agent`: a known bot user agent: a crawler that names itself (bot, crawler,
+     spider, slurp), a scraping framework, or an HTTP library rather than a browser;
   3. `view_only_session`: a session with more than 100 job views and nothing else. A job view
      comes with the job's detail page (ADR-0007), so those page views don't count as something
      else; a search, a save, an application or any other page does.
@@ -42,7 +43,11 @@ RULES: Final = ("rapid_views", "bot_user_agent", "view_only_session")
 RAPID_WINDOW_MS: Final = 10 * 60 * 1000
 RAPID_VIEWS: Final = 60  # more than this many job views in any 10 minutes
 SESSION_VIEWS: Final = 100  # a view-only session with more than this many job views
-BOT_AGENT: Final = r"(?i)(bot|crawler|spider|slurp)"  # names known crawlers give themselves
+# Known bot user agents: crawlers that name themselves, scraping frameworks, HTTP libraries.
+BOT_AGENT: Final = (
+    r"(?i)(bot|crawl|spider|slurp|scrapy|python-requests|python-urllib|curl/|wget/"
+    r"|go-http-client|headless)"
+)
 
 SCHEMA: Final = StructType(
     [

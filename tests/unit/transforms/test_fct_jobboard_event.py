@@ -3,6 +3,7 @@ hand-made job board silver rows: one visitor per rule, and the bots the rules ca
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta
@@ -13,6 +14,7 @@ import pytest
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
+from hirestream.generator import jobboard
 from hirestream.transforms import (
     agg_jobboard_req_daily,
     dim_employee,
@@ -162,3 +164,11 @@ def test_the_daily_requisition_view_leaves_bots_out(spark: SparkSession, built: 
     assert one["bot_views_excluded"] == 95
     assert daily[(r2, 20250303)]["views"] == 101 + 20  # v7 and v6
     assert (keys.UNKNOWN, 20250303) in daily  # r9's views still count, against the unknown member
+
+
+def test_known_bot_agents_match_and_browsers_dont() -> None:
+    """Every agent the generator gives a known bot is caught by rule 2, and no browser is."""
+    pattern = re.compile(fct_jobboard_event.BOT_AGENT)
+    assert all(pattern.search(agent) for agent in jobboard.BOT_USER_AGENTS)
+    browsers = [agent for agents in jobboard.USER_AGENTS.values() for agent in agents]
+    assert browsers and not [agent for agent in browsers if pattern.search(agent)]
