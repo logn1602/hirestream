@@ -39,6 +39,8 @@ ingest_app = typer.Typer(no_args_is_help=True, help="Land source data in bronze.
 app.add_typer(ingest_app, name="ingest")
 dq_app = typer.Typer(no_args_is_help=True, help="Check data quality.")
 app.add_typer(dq_app, name="dq")
+metrics_app = typer.Typer(no_args_is_help=True, help="The warehouse's metrics (SPEC §13).")
+app.add_typer(metrics_app, name="metrics")
 SILVER_SOURCES = ("scheduling", "jobboard", "ats", "hris")  # SPEC §9.2
 HASHED_SOURCES = ("ats", "hris")  # silver hashes their emails: they need the PII salt
 SILVER_MODES = ("incremental", "bulk")
@@ -580,6 +582,34 @@ def load_warehouse(
         typer.echo(f"{t.table}: {how}, {rows} (version {t.version}) · verified")
     attempts = result.dq_attempts
     typer.echo(f"dq results: {attempts:,} attempt{'' if attempts == 1 else 's'} loaded")
+
+
+@metrics_app.command("refresh")
+def metrics_refresh() -> None:
+    """Create or replace the metrics views from sql/metrics/ (docs/METRICS.md), in one
+    transaction. The warehouse comes from HIRESTREAM_WAREHOUSE_DSN or the WAREHOUSE_DB_* keys
+    (`uv run --env-file .env`)."""
+    import psycopg
+
+    from hirestream.warehouse import connect, load, metrics
+
+    dsn = connect.resolve_dsn()
+    if dsn is None:
+        typer.echo(
+            "metrics refresh: no warehouse configured: set HIRESTREAM_WAREHOUSE_DSN, or the "
+            "WAREHOUSE_DB_* keys in .env and run with `uv run --env-file .env`",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            views = metrics.refresh(conn)
+    except (load.LoadError, psycopg.Error) as exc:
+        typer.echo(f"metrics refresh: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"warehouse={connect.describe(dsn)} views: {len(views)}")
+    for name in views:
+        typer.echo(name)
 
 
 @dq_app.command("run")
