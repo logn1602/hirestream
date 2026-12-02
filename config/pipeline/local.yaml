@@ -4,6 +4,7 @@
 lake_root: data/lake
 reprocess_days: 7 # gold's trailing safety net (SPEC §10.5)
 listing_window_hours: 48 # hour prefixes an incremental silver run lists (SPEC §8)
+interviewer_weekly_soft_cap: 4 # above it an interviewer is overloaded (SPEC §10.4)
 dq_checks: config/dq/checks.yaml # written in T2.11
 spark:
   master: local[*]

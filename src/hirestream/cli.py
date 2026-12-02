@@ -414,7 +414,7 @@ def run_gold(
     context = RunContext(run_id or f"{started:%Y%m%dT%H%M%SZ}-gold-{secrets.token_hex(2)}", started)
     spark = build_spark_session(config.spark_settings(app_name="gold"))
     lake = Lake(spark, config.lake_paths())
-    errors = (gold.GoldInputError, gold.GoldKeyError, VersionConflictError)
+    errors = (gold.GoldInputError, gold.GoldKeyError, gold.GoldCheckError, VersionConflictError)
     try:
         result = gold.run(
             lake,
@@ -423,6 +423,7 @@ def run_gold(
             mode=cast("gold.GoldMode", mode),
             as_of=moment,
             reprocess_days=days,
+            interviewer_soft_cap=config.interviewer_weekly_soft_cap,
         )
     except (*errors, ValueError) as exc:
         typer.echo(f"run gold: {exc}", err=True)
@@ -468,6 +469,21 @@ def run_gold(
         )
         outcomes = ", ".join(f"{kind} {n:,}" for kind, n in pipeline["outcomes"].items())
         typer.echo(f"outcomes: {outcomes or 'none'}")
+    interviews = record["tables"].get("fct_interview", {})
+    if "interviews" in interviews:
+        typer.echo(
+            f"interviews: {interviews['interviews']:,}, "
+            f"{interviews['unresolved_interviewers']:,} unresolved interviewer keys"
+        )
+        statuses = ", ".join(f"{s} {n:,}" for s, n in interviews["final_status"].items())
+        typer.echo(f"final status: {statuses or 'none'}")
+        medians = interviews["median_latency_hours"]
+        if medians["normal"] is not None and medians["overloaded"] is not None:
+            normal, overloaded = medians["normal"], medians["overloaded"]
+            typer.echo(
+                f"feedback latency p50: {normal:.2f} h, overloaded {overloaded:.2f} h "
+                f"(ratio {overloaded / normal:.2f})"
+            )
 
 
 def _run_silver_ats(

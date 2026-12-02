@@ -47,6 +47,9 @@ class PipelineConfig(_Strict):
     lake_root: str
     reprocess_days: PositiveInt = 7  # gold's trailing safety net (SPEC §10.5)
     listing_window_hours: PositiveInt = 48  # hour prefixes an incremental silver run lists (§8)
+    # Interviews a week above which an interviewer is overloaded (fct_interview, SPEC §10.4); the
+    # scheduling service's own soft cap, which a test keeps equal to the generator's.
+    interviewer_weekly_soft_cap: PositiveInt = 4
     dq_checks: Path
     spark: SparkConfig = SparkConfig()
 

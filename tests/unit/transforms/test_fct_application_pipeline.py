@@ -12,9 +12,9 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from hirestream.transforms import fct_application_pipeline as pipeline
-from hirestream.transforms import silver_scheduling
 from hirestream.transforms.common import keys
 from hirestream.transforms.dim_source_channel import CHANNELS
+from tests.unit.transforms import scheduling_events
 
 NAMES = [name for name, _ in CHANNELS]
 APPS = (
@@ -109,22 +109,21 @@ EVENTS = [  # (event_id, type, interview, ts, application, interviewer_ids, inte
 
 
 def events_frame(spark: SparkSession, rows: Iterable[tuple[Any, ...]]) -> DataFrame:
-    schema = silver_scheduling.SCHEDULING_EVENTS_SCHEMA
-    out = []
-    for event_id, kind, interview, ts, app, ids, who in rows:
-        row = dict.fromkeys(schema.fieldNames())
-        row |= {
-            "event_id": event_id,
-            "event_type": kind,
-            "interview_id": interview,
-            "event_ts": ts,
-            "application_id": app,
-            "interviewer_ids": ids,
-            "interviewer_id": who,
-            "event_date": ts.date(),
-        }
-        out.append(tuple(row[n] for n in schema.fieldNames()))
-    return spark.createDataFrame(out, schema)
+    return scheduling_events.events_frame(
+        spark,
+        (
+            scheduling_events.event(
+                event_id,
+                kind,
+                interview,
+                ts,
+                application_id=app,
+                interviewer_ids=ids,
+                interviewer_id=who,
+            )
+            for event_id, kind, interview, ts, app, ids, who in rows
+        ),
+    )
 
 
 class Inputs:

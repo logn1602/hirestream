@@ -4,6 +4,7 @@
 lake_root: null
 reprocess_days: 7
 listing_window_hours: 48
+interviewer_weekly_soft_cap: 4
 dq_checks: config/dq/checks.yaml
 spark:
   shuffle_partitions: 64 # four waves on the 16-vCPU default quota (ADR-0003 G9); revisit in T4.3

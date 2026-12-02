@@ -205,3 +205,11 @@ def test_each_table_says_what_it_needs(spark: SparkSession, tmp_path: Path) -> N
             as_of=AS_OF,
             reprocess_days=0,
         )
+
+
+def test_the_interview_fact_needs_dim_employee(spark: SparkSession, tmp_path: Path) -> None:
+    lake = Lake(spark, LakePaths.from_root(tmp_path))
+    with pytest.raises(gold.GoldInputError, match="no dim_employee yet"):
+        gold.run(
+            lake, RunContext("x3", STARTED), tables=["fct_interview"], as_of=AS_OF, reprocess_days=0
+        )
