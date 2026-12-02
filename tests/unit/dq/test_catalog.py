@@ -11,13 +11,13 @@ from typing import Any
 import pytest
 
 from hirestream.config import load_dq_checks
-from hirestream.dq import checks, runner, tables
+from hirestream.dq import checks, records, runner, tables
 from hirestream.dq.spec import ID, CheckSpec
 from hirestream.generator.run import BackfillResult
 from hirestream.transforms import silver_scheduling
 from hirestream.transforms.common.event_rules import SourceRules
 from hirestream.transforms.common.lake import Lake
-from tests.unit.dq.live import Rows, publish
+from tests.unit.dq.live import Rows, extract, publish, run_record
 
 REPO = Path(__file__).parents[3]
 CATALOG = load_dq_checks(REPO / "config" / "dq" / "checks.yaml")
@@ -35,15 +35,15 @@ def catalog(check_id: str, table: str | None = None) -> CheckSpec:
     return found[0]
 
 
-def judge(lake: Lake, spec: CheckSpec) -> tuple[str, float | None]:
-    ctx = checks.Context(lake, AS_OF, lambda: WINDOW)
-    outcome = checks.measure(spec, tables.read(lake, spec.table), ctx)
+def judge(lake: Lake, spec: CheckSpec, run_id: str = "p1") -> tuple[str, float | None]:
+    ctx = checks.Context(lake, AS_OF, lambda: WINDOW, run_id)
+    outcome = checks.measure(spec, ctx.read(spec.table), ctx)
     return checks.status(spec, outcome)[0], outcome.observed
 
 
 def test_the_whole_catalog_runs_on_empty_tables(lake: Lake) -> None:
     """Every column a check names exists and every query compiles against the real schemas."""
-    publish(lake, {name: [] for name in tables.names()})
+    publish(lake, {name: [] for name in tables.names() if name not in records.VIEWS})
     for layer in ("silver", "gold"):
         found = runner.run(
             lake, CATALOG, layer=layer, run_id="empty", as_of=AS_OF, window=lambda: WINDOW
@@ -437,3 +437,251 @@ def test_every_check_is_tested_for_teeth() -> None:
     generic = {s.id for s in CATALOG if s.type in ("unique", "referential")}
     named = {n for n in re.findall(r'"([A-Z]+-[A-Z0-9-]+)"', source) if ID.fullmatch(n)}
     assert {s.id for s in CATALOG} - generic <= named
+
+
+# --- the checks of a run (T2.11b) -------------------------------------------------------------
+
+
+def _stream(lines: int, quarantined: int = 0, duplicates: int = 0) -> dict[str, Any]:
+    held = {"MALFORMED_JSON": quarantined} if quarantined else {}
+    written = lines - quarantined - duplicates
+    return {
+        "objects": 1,
+        "lines": lines,
+        "written": written,
+        "duplicates": duplicates,
+        "quarantined": held,
+    }
+
+
+@pytest.mark.parametrize(
+    ("check_id", "source", "table"),
+    [("S-SCH-02", "scheduling", SCHEDULING), ("S-JB-02", "jobboard", BOARD)],
+)
+def test_a_run_quarantining_over_1_percent_fails(
+    lake: Lake, check_id: str, source: str, table: str
+) -> None:
+    publish(lake, {table: []})
+    for run, quarantined in (("p1", 3), ("p2", 4), ("p3", 11)):
+        run_record(lake, source, run, _stream(1000, quarantined=quarantined))
+    run_record(lake, source, "p0", _stream(10, quarantined=10))  # another run's: not judged
+    spec = catalog(check_id)
+    assert judge(lake, spec, "p1") == ("pass", 0.003)  # at the warning line
+    assert judge(lake, spec, "p2") == ("warn", 0.004)
+    assert judge(lake, spec, "p3") == ("fail", 0.011) and spec.blocking
+    assert judge(lake, spec, "p9") == ("pass", None)  # no run with the gate's id: nothing to judge
+
+
+def test_s_jb_07_alerts_on_a_run_full_of_copies(lake: Lake) -> None:
+    publish(lake, {BOARD: []})
+    for run, duplicates in (("p1", 30), ("p2", 31), ("p3", 51)):
+        run_record(lake, "jobboard", run, _stream(1000, duplicates=duplicates))
+    spec = catalog("S-JB-07")
+    assert [judge(lake, spec, run)[0] for run in ("p1", "p2", "p3")] == ["pass", "warn", "fail"]
+    assert not spec.blocking
+
+
+def test_s_ats_04_fails_on_a_watermark_moving_back(lake: Lake) -> None:
+    def at(day: int) -> datetime:
+        return datetime(2025, 3, day, tzinfo=UTC)
+
+    extract(
+        lake, at(1), "full", {"applications": (5, at(1)), "application_stage_changes": (9, 100)}
+    )
+    extract(
+        lake,
+        at(2),
+        "incremental",
+        {"applications": (2, at(2)), "application_stage_changes": (3, 100)},
+    )
+    spec = catalog("S-ATS-04")
+    assert judge(lake, spec) == ("pass", 0.0)  # an id may stay where it was
+    extract(
+        lake,
+        at(3),
+        "incremental",
+        {"applications": (1, at(1)), "application_stage_changes": (1, 99)},
+    )
+    assert judge(lake, spec) == ("fail", 2.0)
+    extract(lake, at(4), "full", {"applications": (4, at(1)), "application_stage_changes": (4, 50)})
+    assert judge(lake, spec) == ("fail", 2.0)  # a new baseline starts over, but history stays
+
+
+def _snapshot(day: date, employees: Sequence[str], status: str = "active") -> Rows:
+    return [
+        {"snapshot_date": day, "employee_id": e, "employment_status": status} for e in employees
+    ]
+
+
+def test_s_hr_01_warns_without_the_logical_dates_snapshot(lake: Lake) -> None:
+    publish(lake, {"silver.hris_snapshots": _snapshot(date(2025, 3, 9), ["E1"])})
+    assert judge(lake, catalog("S-HR-01")) == ("warn", 1.0)
+    publish(lake, {"silver.hris_snapshots": _snapshot(date(2025, 3, 10), ["E1"])}, "t2")
+    assert judge(lake, catalog("S-HR-01")) == ("pass", 0.0)
+
+
+@pytest.mark.parametrize(
+    ("today", "status"), [(95, "pass"), (92, "warn"), (89, "fail"), (111, "fail")]
+)
+def test_s_hr_02_compares_rows_with_the_snapshot_before(
+    lake: Lake, today: int, status: str
+) -> None:
+    rows = [
+        *_snapshot(date(2025, 3, 8), [f"E{n}" for n in range(100)]),  # 2025-03-09 is missing
+        *_snapshot(date(2025, 3, 10), [f"E{n}" for n in range(today)]),
+    ]
+    publish(lake, {"silver.hris_snapshots": rows})
+    got, gap = judge(lake, catalog("S-HR-02"))
+    assert got == status and gap == pytest.approx(abs(today - 100) / 100)
+
+
+def test_s_hr_02_needs_both_snapshots(lake: Lake) -> None:
+    publish(lake, {"silver.hris_snapshots": _snapshot(date(2025, 3, 10), ["E1"])})
+    assert judge(lake, catalog("S-HR-02")) == ("pass", None)  # the first snapshot
+    publish(lake, {"silver.hris_snapshots": _snapshot(date(2025, 3, 9), ["E1"])}, "t2")
+    assert judge(lake, catalog("S-HR-02")) == ("pass", None)  # none today: S-HR-01's warning
+
+
+def test_s_hr_04_fails_when_active_employees_vanish(lake: Lake) -> None:
+    before = [f"E{n}" for n in range(1000)]
+    rows = [
+        *_snapshot(date(2025, 3, 9), before),
+        *_snapshot(date(2025, 3, 9), ["T1", "T2"], status="terminated"),  # may age out
+        *_snapshot(date(2025, 3, 10), before[6:]),  # E0 to E5 are gone
+    ]
+    held = [
+        {
+            "snapshot_date": date(2025, 3, 10),
+            "employee_id": "E0",
+            "reason_code": "CONFLICTING_DUPLICATE",
+        }
+    ]
+    publish(lake, {"silver.hris_snapshots": rows, "quarantine.hris": []})
+    assert judge(lake, catalog("S-HR-04")) == ("fail", 0.006)
+    publish(lake, {"silver.hris_snapshots": rows, "quarantine.hris": held}, "t2")
+    assert judge(lake, catalog("S-HR-04")) == ("pass", 0.005)  # E0 is held, not missing
+    no_today = [r for r in rows if r["snapshot_date"] != date(2025, 3, 10)]
+    publish(lake, {"silver.hris_snapshots": no_today, "quarantine.hris": []}, "t3")
+    assert judge(lake, catalog("S-HR-04")) == ("pass", 0.0)  # no snapshot today: S-HR-01's
+
+
+def test_s_hr_05_warns_about_a_files_missing_or_unknown_columns(lake: Lake) -> None:
+    publish(lake, {"silver.hris_snapshots": []})
+    ok = {"missing": [], "unknown": [], "renamed": {"mgr_id": "manager_id"}}  # an alias is fine
+    headers = {
+        f"bronze/hris/snapshot_date=2025-03-{d}/employees_202503{d}.csv.gz": h
+        for d, h in (
+            ("08", ok),
+            ("09", {**ok, "missing": ["team"]}),
+            ("10", {**ok, "unknown": ["shoe_size"]}),
+        )
+    }
+    counts = {
+        "files": 3,
+        "files_read": 3,
+        "lines": 0,
+        "written": 0,
+        "collapsed": 0,
+        "quarantined": {},
+    }
+    run_record(lake, "hris", "p1", counts, headers=headers)
+    run_record(lake, "hris", "p0", counts, headers=headers)  # judged under its own id only
+    assert judge(lake, catalog("S-HR-05")) == ("warn", 2.0)
+    run_record(lake, "hris", "p2", counts, headers={next(iter(headers)): ok})
+    assert judge(lake, catalog("S-HR-05"), "p2") == ("pass", 0.0)
+
+
+def test_x_01_reconciles_a_stream_runs_record_with_its_rows(lake: Lake) -> None:
+    events = [
+        {"event_id": f"e{n}", "_run_id": run} for n, run in enumerate(("p1", "p1", "p1", "p0"))
+    ]
+    publish(lake, {BOARD: events, "quarantine.jobboard": [{"reason_code": "X", "_run_id": "p1"}]})
+    run_record(lake, "jobboard", "p1", _stream(6, quarantined=1, duplicates=2))
+    assert judge(lake, catalog("X-01")) == ("pass", 0.0)
+    publish(
+        lake, {BOARD: events[1:], "quarantine.jobboard": []}, "t2"
+    )  # a row and the held one lost
+    run_record(lake, "jobboard", "p1", _stream(6, quarantined=1, duplicates=2), version="t2")
+    assert judge(lake, catalog("X-01")) == ("fail", 1.0)
+
+
+def test_x_01_reconciles_an_ats_run_with_its_extracts(lake: Lake) -> None:
+    rows = [{"candidate_id": c, "_run_id": "p1"} for c in ("c1", "c2")]
+    publish(lake, {"silver.ats_candidates": rows})
+    landed = extract(lake, datetime(2025, 3, 1, tzinfo=UTC), "full", {"candidates": (3, None)})
+    counts = {"ats_candidates": {"read": 3, "written": 2, "superseded": 1}}
+    run_record(lake, "ats", "p1", counts, extracts=[landed])
+    assert judge(lake, catalog("X-01")) == ("pass", 0.0)
+    # A rebuild stamps every row with its own run, into a new version.
+    publish(lake, {"silver.ats_candidates": [{**r, "_run_id": "p2"} for r in rows]}, "t2")
+    counts = {"ats_candidates": {"read": 4, "written": 2, "superseded": 2}}
+    run_record(lake, "ats", "p2", counts, version="t2", extracts=[landed])
+    assert judge(lake, catalog("X-01"), "p2") == ("fail", 1.0)  # read a row no extract landed
+
+
+def test_x_01_fails_a_run_that_wrote_more_than_it_read(lake: Lake) -> None:
+    publish(lake, {BOARD: [{"event_id": f"e{n}", "_run_id": "p1"} for n in range(3)]})
+    counts = {"objects": 1, "lines": 2, "written": 3, "duplicates": -1, "quarantined": {}}
+    run_record(lake, "jobboard", "p1", counts)
+    assert judge(lake, catalog("X-01")) == ("fail", 1.0)  # written 3 + quarantined 0 > read 2
+
+
+ATS_HIRES: dict[str, Rows] = {
+    "silver.ats_applications": [
+        {"application_id": a, "candidate_id": c, "status": s}
+        for a, c, s in (
+            ("a1", "c1", "hired"),
+            ("a2", "c2", "hired"),
+            ("a3", "c3", "hired"),  # internal
+            ("a4", "c4", "no_start"),
+            ("a5", "c5", "hired"),  # started three days ago
+        )
+    ],
+    "silver.ats_candidates": [
+        {"candidate_id": f"c{n}", "is_internal": n == 3} for n in range(1, 6)
+    ],
+    "silver.ats_offers": [
+        {"offer_id": f"o{n}", "application_id": f"a{n}", "status": "accepted", "start_date": d}
+        for n, d in (
+            (1, date(2025, 3, 3)),
+            (2, date(2025, 3, 3)),
+            (3, date(2025, 3, 1)),
+            (4, date(2025, 3, 1)),
+            (5, date(2025, 3, 7)),
+        )
+    ],
+}
+
+
+def test_x_02_warns_about_an_external_hire_the_hris_never_shows(lake: Lake) -> None:
+    hris: list[dict[str, Any]] = [
+        {"snapshot_date": date(2025, 3, 10), "employee_id": "E1", "ats_candidate_id": "c1"}
+    ]
+    publish(lake, {**ATS_HIRES, "silver.hris_snapshots": hris})
+    assert judge(lake, catalog("X-02")) == ("warn", 1.0)  # a2 started on 2025-03-03 and isn't there
+    hris.append({"snapshot_date": date(2025, 3, 4), "employee_id": "E2", "ats_candidate_id": "c2"})
+    publish(lake, {**ATS_HIRES, "silver.hris_snapshots": hris}, "t2")
+    assert judge(lake, catalog("X-02")) == ("pass", 0.0)  # in any snapshot will do
+
+
+def test_x_03_warns_about_an_internal_hire_without_its_transfer(lake: Lake) -> None:
+    pipeline = [
+        {"application_id": a, "is_internal": internal, "outcome": "hired", "start_date_key": key}
+        for a, internal, key in (
+            ("p1", True, 20250301),
+            ("p2", True, 20250303),
+            ("p3", False, 20250301),
+            ("p4", True, 20250308),
+        )
+    ]
+    moves: list[dict[str, Any]] = [
+        {"employee_id": "E1", "application_id": "p1", "movement_type": "internal_transfer"},
+        {"employee_id": "E2", "application_id": None, "movement_type": "promotion"},
+    ]
+    publish(lake, {PIPELINE: pipeline, "gold.fct_employee_movement": moves})
+    assert judge(lake, catalog("X-03")) == ("warn", 1.0)  # p2; p4 started too recently to judge
+    moves.append(
+        {"employee_id": "E2", "application_id": "p2", "movement_type": "internal_transfer"}
+    )
+    publish(lake, {PIPELINE: pipeline, "gold.fct_employee_movement": moves}, "t2")
+    assert judge(lake, catalog("X-03")) == ("pass", 0.0)

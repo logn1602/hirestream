@@ -1,4 +1,5 @@
-"""Hand-made tables published as live versions, the only place checks read (ADR-0024)."""
+"""Hand-made tables published as live versions, the only place checks read (ADR-0024), and the
+run records the run-record checks read (ADR-0031)."""
 
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
@@ -18,10 +19,11 @@ from pyspark.sql.types import (
 )
 
 from hirestream.dq import tables
-from hirestream.transforms.common import versions
+from hirestream.transforms.common import ats, manifest, versions
 from hirestream.transforms.common.lake import Lake
 
 Rows = Sequence[Mapping[str, Any]]
+AS_OF_TEXT = "2025-03-11T00:00:00Z"
 _DEFAULTS: Mapping[type[DataType], Any] = {
     StringType: "x",
     IntegerType: 0,
@@ -59,3 +61,34 @@ def publish(lake: Lake, found: Mapping[str, Rows], version: str = "t1") -> None:
     for pointer in pointers:
         current = versions.live(lake, pointer)
         versions.publish(lake, pointer, versions.Version(version), replacing=current)
+
+
+def run_record(
+    lake: Lake,
+    source: str,
+    run_id: str,
+    counts: Mapping[str, Any],
+    version: str = "t1",
+    **more: Any,
+) -> None:
+    """A silver run's record in `version` of the source's manifest, as silver commits it: the
+    fields the run-record checks read (ADR-0031)."""
+    folder = versions.Version(version).key(manifest.manifest_root(lake, source))
+    record = {"run_id": run_id, "source": source, "mode": "incremental", "as_of": AS_OF_TEXT}
+    lake.write_new_json(f"{folder}/{run_id}.json", {**record, "counts": dict(counts), **more})
+
+
+def extract(
+    lake: Lake, at: datetime, mode: ats.ExtractMode, tables_: Mapping[str, tuple[int, Any]]
+) -> str:
+    """An ATS extract's commit record: each table's (rows, watermark), the watermark a datetime
+    or an id. Returns the extract's id."""
+    entries = {
+        name: ats.TableExtract(rows, None, watermark, None)
+        for name, (rows, watermark) in tables_.items()
+    }
+    record = ats.ExtractRecord(
+        at, f"x-{ats.extract_id(at)}", mode, {n: 1 for n in tables_}, entries
+    )
+    lake.write_new_json(ats.record_key(at), record.to_json())
+    return ats.extract_id(at)

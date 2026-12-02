@@ -5,10 +5,11 @@
 # warning; `blocking: true` stops what runs after the gate. Every id has a section in
 # docs/RUNBOOK.md ("DQ alerts"), which each alert links to.
 #
-# `expression` and `cross_source` are Spark SQL. They read tables as views named like
-# silver_jobboard_events and may use :sim_start, :sim_end, :as_of and :logical_date.
-# S-SCH-02, S-JB-02, S-JB-07, S-ATS-04, S-HR-01/02/04/05 and X-01 to X-03 come in T2.11b, and X-04
-# with the warehouse (T2.12). S-JB-03 is reserved until COE-001 (SPEC §12.2).
+# `expression`, `cross_source` and `reconciliation` are Spark SQL. They read tables as views named
+# like silver_jobboard_events and may use :sim_start, :sim_end, :as_of, :logical_date and :run_id.
+# The state.* tables are made from the run records (ADR-0031); a check of a run judges the silver
+# runs whose run id is the gate's (:run_id). X-04 comes with the warehouse (T2.12), and S-JB-03 is
+# reserved until COE-001 (SPEC §12.2).
 
 # --- silver: scheduling -------------------------------------------------------------------------
 - id: S-SCH-01
@@ -19,6 +20,22 @@
   severity: error
   blocking: true
   description: event_id is unique after dedupe
+
+- id: S-SCH-02
+  layer: silver
+  table: silver.scheduling_events
+  type: reconciliation
+  params:
+    tables: [state.silver_runs]
+    sql: >-
+      SELECT run_id, quarantined AS left, lines AS right
+      FROM state_silver_runs WHERE source = 'scheduling' AND run_id = :run_id
+    measure: share
+    warn: 0.003
+    fail: 0.01
+  severity: error
+  blocking: true
+  description: the run quarantined at most 1% of the lines it read (a warning above 0.3%)
 
 - id: S-SCH-03
   layer: silver
@@ -84,6 +101,22 @@
   blocking: true
   description: event_id is unique after dedupe
 
+- id: S-JB-02
+  layer: silver
+  table: silver.jobboard_events
+  type: reconciliation
+  params:
+    tables: [state.silver_runs]
+    sql: >-
+      SELECT run_id, quarantined AS left, lines AS right
+      FROM state_silver_runs WHERE source = 'jobboard' AND run_id = :run_id
+    measure: share
+    warn: 0.003
+    fail: 0.01
+  severity: error
+  blocking: true
+  description: the run quarantined at most 1% of the lines it read (a warning above 0.3%)
+
 - id: S-JB-04
   layer: silver
   table: silver.jobboard_events
@@ -114,6 +147,22 @@
   severity: error
   blocking: false
   description: the logical date's event count is in line with the same weekday's last 4 weeks
+
+- id: S-JB-07
+  layer: silver
+  table: silver.jobboard_events
+  type: reconciliation
+  params:
+    tables: [state.silver_runs]
+    sql: >-
+      SELECT run_id, duplicates AS left, lines AS right
+      FROM state_silver_runs WHERE source = 'jobboard' AND run_id = :run_id
+    measure: share
+    warn: 0.03
+    fail: 0.05
+  severity: error
+  blocking: false
+  description: at most 5% of the run's lines were copies of an event (a warning above 3%)
 
 # --- silver: ATS --------------------------------------------------------------------------------
 - id: S-ATS-01
@@ -223,6 +272,31 @@
   blocking: true
   description: every stage change is one the ATS state machine allows
 
+- id: S-ATS-04
+  layer: silver
+  table: state.ats_extracts
+  type: cross_source
+  params:
+    # As `committed_records` holds it (ADR-0021): an incremental extract never moves a table's
+    # watermark back from the extract before it. A full extract starts a new baseline.
+    sql: >-
+      SELECT extract_id, `table`, previous_extract, watermark_ts, previous_ts, watermark_id,
+        previous_id
+      FROM (
+        SELECT extract_id, `table`, mode, watermark_ts, watermark_id,
+          lag(extract_id) OVER w AS previous_extract,
+          lag(watermark_ts) OVER w AS previous_ts,
+          lag(watermark_id) OVER w AS previous_id
+        FROM state_ats_extracts
+        WINDOW w AS (PARTITION BY `table` ORDER BY extract_ts)
+      )
+      WHERE mode = 'incremental'
+        AND (previous_ts IS NOT NULL OR previous_id IS NOT NULL)
+        AND NOT coalesce(watermark_ts >= previous_ts OR watermark_id >= previous_id, false)
+  severity: error
+  blocking: true
+  description: no incremental extract moves a table's watermark back
+
 # --- silver: HRIS -------------------------------------------------------------------------------
 - id: S-HR-03
   layer: silver
@@ -245,6 +319,139 @@
   severity: error
   blocking: true
   description: no snapshot holds differing copies of an employee
+
+- id: S-HR-01
+  layer: silver
+  table: silver.hris_snapshots
+  type: cross_source
+  params:
+    sql: >-
+      SELECT CAST(:logical_date AS DATE) AS snapshot_date
+      FROM VALUES (1) AS one(n)
+      WHERE NOT EXISTS (SELECT 1 FROM silver_hris_snapshots WHERE snapshot_date = :logical_date)
+  severity: warn
+  blocking: false
+  description: the logical date has an HRIS snapshot
+
+- id: S-HR-02
+  layer: silver
+  table: silver.hris_snapshots
+  type: reconciliation
+  params:
+    # Against the latest snapshot before it. With no snapshot for the logical date there is
+    # nothing to compare (S-HR-01 warns), and the first snapshot has nothing before it.
+    sql: >-
+      WITH counts AS (
+        SELECT snapshot_date, count(*) AS n FROM silver_hris_snapshots GROUP BY snapshot_date
+      ),
+      previous AS (
+        SELECT max(snapshot_date) AS d FROM silver_hris_snapshots
+        WHERE snapshot_date < :logical_date
+      )
+      SELECT t.snapshot_date, p.snapshot_date AS previous_date, t.n AS left, p.n AS right
+      FROM counts t CROSS JOIN previous JOIN counts p ON p.snapshot_date = previous.d
+      WHERE t.snapshot_date = :logical_date
+    measure: relative
+    warn: 0.05
+    fail: 0.10
+  severity: error
+  blocking: true
+  description: the logical date's snapshot has within 10% of the previous one's rows (a warning above 5%)
+
+- id: S-HR-04
+  layer: silver
+  table: silver.hris_snapshots
+  type: reconciliation
+  params:
+    tables: [quarantine.hris]
+    # Active employees of the previous snapshot that the logical date's lacks, as a share of
+    # them; an employee quarantined that day isn't missing (ADR-0023), nor is anyone when the
+    # day has no snapshot at all (S-HR-01).
+    sql: >-
+      WITH previous AS (
+        SELECT max(snapshot_date) AS d FROM silver_hris_snapshots
+        WHERE snapshot_date < :logical_date
+      ),
+      today AS (SELECT employee_id FROM silver_hris_snapshots WHERE snapshot_date = :logical_date),
+      held AS (
+        SELECT DISTINCT employee_id FROM quarantine_hris
+        WHERE snapshot_date = :logical_date AND employee_id IS NOT NULL
+      ),
+      active AS (
+        SELECT s.employee_id FROM silver_hris_snapshots s JOIN previous ON s.snapshot_date = previous.d
+        WHERE s.employment_status = 'active'
+      )
+      SELECT count_if(t.employee_id IS NULL AND h.employee_id IS NULL) AS left, count(*) AS right
+      FROM active a
+      LEFT JOIN today t ON t.employee_id = a.employee_id
+      LEFT JOIN held h ON h.employee_id = a.employee_id
+      WHERE EXISTS (SELECT 1 FROM today)
+    measure: share
+    fail: 0.005
+  severity: error
+  blocking: true
+  description: at most 0.5% of the previous snapshot's active employees are missing from it
+
+- id: S-HR-05
+  layer: silver
+  table: state.hris_headers
+  type: expression
+  params:
+    where: size(missing) > 0 OR size(unknown) > 0
+    among: run_id = :run_id
+    sample: [run_id, file, missing, unknown]
+  severity: warn
+  blocking: false
+  description: every file the run read has the expected columns after the alias map, and no others
+
+# --- silver: across sources ---------------------------------------------------------------------
+- id: X-01
+  layer: silver
+  table: state.silver_runs
+  type: reconciliation
+  params:
+    # Each count the run recorded against what is there: its rows in the live table and
+    # quarantine, by _run_id, and for ATS the rows its extracts landed. Silver records
+    # duplicates as what's left of the lines read, so `accounted` fails only when the run wrote
+    # and quarantined more than it read.
+    sql: >-
+      SELECT source, run_id, `table`, 'written' AS count, written AS left, found_written AS right
+      FROM state_silver_runs WHERE run_id = :run_id
+      UNION ALL
+      SELECT source, run_id, `table`, 'quarantined', quarantined, found_quarantined
+      FROM state_silver_runs WHERE run_id = :run_id
+      UNION ALL
+      SELECT source, run_id, `table`, 'read', lines, landed
+      FROM state_silver_runs WHERE run_id = :run_id AND landed IS NOT NULL
+      UNION ALL
+      SELECT source, run_id, `table`, 'accounted', written + quarantined + greatest(duplicates, 0),
+        lines
+      FROM state_silver_runs WHERE run_id = :run_id
+  severity: error
+  blocking: true
+  description: every line the run read is written, quarantined or a dropped copy, as its record says
+
+- id: X-02
+  layer: silver
+  table: silver.ats_applications
+  type: cross_source
+  params:
+    tables: [silver.ats_candidates, silver.ats_offers, silver.hris_snapshots]
+    # A no-start's application isn't hired, so it is left out.
+    sql: >-
+      SELECT a.application_id, a.candidate_id, o.start_date
+      FROM silver_ats_applications a
+      JOIN silver_ats_candidates c ON c.candidate_id = a.candidate_id
+      JOIN silver_ats_offers o ON o.application_id = a.application_id
+      LEFT ANTI JOIN (
+        SELECT DISTINCT ats_candidate_id FROM silver_hris_snapshots
+        WHERE ats_candidate_id IS NOT NULL
+      ) h ON h.ats_candidate_id = a.candidate_id
+      WHERE a.status = 'hired' AND o.status = 'accepted' AND NOT c.is_internal
+        AND o.start_date <= date_sub(:logical_date, 7)
+  severity: warn
+  blocking: false
+  description: an external hire who started a week or more before the logical date is in the HRIS
 
 # --- gold: employees ----------------------------------------------------------------------------
 - id: G-EMP-01
@@ -346,6 +553,25 @@
   severity: error
   blocking: true
   description: the outcome and current stage agree with the milestones
+
+- id: X-03
+  layer: gold
+  table: gold.fct_application_pipeline
+  type: cross_source
+  params:
+    tables: [gold.fct_employee_movement]
+    sql: >-
+      SELECT p.application_id, p.start_date_key
+      FROM gold_fct_application_pipeline p
+      LEFT ANTI JOIN (
+        SELECT DISTINCT application_id FROM gold_fct_employee_movement
+        WHERE movement_type = 'internal_transfer'
+      ) m ON m.application_id = p.application_id
+      WHERE p.is_internal AND p.outcome = 'hired'
+        AND p.start_date_key <= CAST(date_format(date_sub(:logical_date, 7), 'yyyyMMdd') AS INT)
+  severity: warn
+  blocking: false
+  description: an internal hire who started a week or more before the logical date has its internal_transfer movement
 
 # --- gold: interviews ---------------------------------------------------------------------------
 - id: G-INT-01

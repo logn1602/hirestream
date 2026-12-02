@@ -1,6 +1,6 @@
-"""The tables checks name, each read through its live version (ADR-0024): silver's and its
-quarantine's from their source's pointer, gold's from `state/current/gold/<table>.json`, never a
-table's root."""
+"""The tables checks name. A stored table is read through its live version (ADR-0024): silver's
+and its quarantine's from their source's pointer, gold's from `state/current/gold/<table>.json`,
+never a table's root. A `state.` table is made from the run records when read (`records`)."""
 
 from __future__ import annotations
 
@@ -10,9 +10,11 @@ from typing import Final
 from pyspark.sql import DataFrame
 from pyspark.sql.types import StructType
 
+from hirestream.dq import records
 from hirestream.transforms import gold, silver_ats, silver_hris, silver_jobboard, silver_scheduling
 from hirestream.transforms.common import versions
 from hirestream.transforms.common.lake import Lake
+from hirestream.transforms.common.quarantine import quarantine_table_schema
 
 # silver.<table> or quarantine.<source> -> (its source's pointer, its layer, its folder, schema)
 SILVER: Final[Mapping[str, tuple[str, str, str, StructType]]] = {
@@ -29,7 +31,19 @@ SILVER: Final[Mapping[str, tuple[str, str, str, StructType]]] = {
         silver_jobboard.JOBBOARD_EVENTS_SCHEMA,
     ),
     "silver.hris_snapshots": (silver_hris.SOURCE, "silver", silver_hris.TABLE, silver_hris.SCHEMA),
-    # The rows HRIS silver turned away, such as an employee's differing copies (S-HR-03).
+    # The rows silver turned away, with the run that did (S-HR-03, X-01).
+    "quarantine.scheduling": (
+        silver_scheduling.BRONZE,
+        "quarantine",
+        silver_scheduling.BRONZE,
+        quarantine_table_schema(silver_scheduling.PARTITION),
+    ),
+    "quarantine.jobboard": (
+        silver_jobboard.BRONZE,
+        "quarantine",
+        silver_jobboard.BRONZE,
+        quarantine_table_schema(silver_jobboard.PARTITION),
+    ),
     "quarantine.hris": (
         silver_hris.SOURCE,
         "quarantine",
@@ -48,16 +62,22 @@ class DqInputError(RuntimeError):
 
 
 def names() -> tuple[str, ...]:
-    return (*SILVER, *(f"gold.{t}" for t in gold.TABLES))
+    return (*SILVER, *(f"gold.{t}" for t in gold.TABLES), *records.VIEWS)
 
 
 def is_live(lake: Lake, name: str) -> bool:
-    """Whether `name` has a live version to check."""
+    """Whether `name` has a live version to check. A table made from records always has one:
+    it holds what the records say, which may be nothing."""
+    if name in records.VIEWS:
+        return True
     return versions.live(lake, location(lake, name)[0]) is not None
 
 
 def read(lake: Lake, name: str) -> DataFrame:
-    """`name`'s live version, e.g. silver.jobboard_events or gold.fct_interview."""
+    """`name`'s live version, e.g. silver.jobboard_events or gold.fct_interview, or a table
+    made from the run records, e.g. state.silver_runs."""
+    if name in records.VIEWS:
+        return records.VIEWS[name][0](lake, read)
     pointer, root, schema = location(lake, name)
     live = versions.live(lake, pointer)
     if live is None:
@@ -67,11 +87,14 @@ def read(lake: Lake, name: str) -> DataFrame:
 
 def schema(name: str) -> StructType:
     """`name`'s schema, e.g. to check that a column a check names exists."""
+    if name in records.VIEWS:
+        return records.VIEWS[name][1]
     return _entry(name)[3]
 
 
 def location(lake: Lake, name: str) -> tuple[str, str, StructType]:
-    """(the pointer its versions are published under, its root, its schema)."""
+    """(the pointer its versions are published under, its root, its schema), for a table stored
+    in the lake."""
     pointer, layer, folder, found = _entry(name)
     return pointer, lake.paths.layer(layer, folder), found
 
