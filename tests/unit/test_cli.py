@@ -475,6 +475,9 @@ def test_run_gold_builds_the_dimensions_and_skips_a_finished_run(
     assert "scheduling silver: version sched-1" in out
     assert "applications: 0 recomputed (every application), 0 updated" in out
     assert "outcomes: none" in out
+    assert "fct_interview: 0 rows · version gold-1 (published)" in out
+    assert "interviews: 0, 0 unresolved interviewer keys" in out
+    assert "final status: none" in out
     assert "window: 2025-01-01 .. 2025-03-31" in out
     assert (
         "ats silver: version ats-1, extract 20250302T000000Z, data as of 2025-03-01T00:00:00Z"

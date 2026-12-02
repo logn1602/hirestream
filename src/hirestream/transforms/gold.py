@@ -41,6 +41,7 @@ from hirestream.transforms import (
     dim_source_channel,
     fct_application_pipeline,
     fct_employee_movement,
+    fct_interview,
     silver_ats,
     silver_hris,
     silver_scheduling,
@@ -61,6 +62,11 @@ TOUCHED: Final = "touched_partitions"  # silver's per-run records of what it reb
 
 class GoldInputError(RuntimeError):
     """What a table is built from is missing: the generator's window, silver, or a dimension."""
+
+
+class GoldCheckError(RuntimeError):
+    """A built fact breaks a rule its rows must keep (such as G-INT-02, no negative
+    latency). It is not published."""
 
 
 class GoldKeyError(RuntimeError):
@@ -128,6 +134,7 @@ class _Inputs:
     mode: GoldMode = "incremental"
     reprocess_days: int = 0
     run_id: str = ""  # stamped on the rows a fact's merge changes
+    interviewer_soft_cap: int = 4  # fct_interview's is_overloaded (config/pipeline)
     # Run on a table's written version, for the record: what a build learns only once it is
     # written (an observed count, or a count of the rows it wrote).
     after_write: dict[str, Callable[[DataFrame], Mapping[str, Any]]] = field(default_factory=dict)
@@ -337,6 +344,27 @@ def _pipeline_plan(
     return {name: sorted(days) for name, days in tables.items()}, sorted(event_dates)
 
 
+def _interview_rows(i: _Inputs) -> DataFrame:
+    """fct_interview, from scheduling silver, the live dim_employee and ATS silver (ADR-0028)."""
+    live = versions.live(i.lake, pointer(dim_employee.TABLE))
+    if live is None:
+        raise GoldInputError(
+            "no dim_employee yet: build it first (`hirestream run gold --tables dim_employee`)"
+        )
+    employees = i.lake.read_parquet(
+        live.key(i.lake.paths.gold(dim_employee.TABLE)), dim_employee.SCHEMA
+    )
+    i.after_write[fct_interview.TABLE] = lambda _written: {"dim_employee": live.name}
+    return fct_interview.build(
+        i.events(),
+        employees,
+        i.ats_table("applications"),
+        i.ats_table("candidates"),
+        i.ats_table("requisitions"),
+        i.interviewer_soft_cap,
+    )
+
+
 TABLES: Final[Mapping[str, GoldTable]] = {
     t.name: t
     for t in (
@@ -373,6 +401,14 @@ TABLES: Final[Mapping[str, GoldTable]] = {
             sort_by=(fct_application_pipeline.KEY,),
             check=lambda df: check_pipeline(df),
         ),
+        GoldTable(
+            name=fct_interview.TABLE,
+            schema=fct_interview.SCHEMA,
+            build=_interview_rows,
+            reads=("scheduling", "ats"),
+            sort_by=("interview_id", "interviewer_employee_id"),
+            check=lambda df: check_interviews(df),
+        ),
     )
 }
 
@@ -402,6 +438,7 @@ def run(
     as_of: datetime,
     reprocess_days: int,
     window: Window | None = None,
+    interviewer_soft_cap: int = 4,
 ) -> GoldRun:
     """Build `tables` (default: all of TABLES). `window` overrides the generator's, for tests.
     `mode` and `reprocess_days` decide where an incremental dim_employee build starts; the other
@@ -425,7 +462,7 @@ def run(
             if n in recorded
         }
         return GoldRun(run_context.run_id, skipped=True, tables=done, record=record)
-    inputs = _Inputs(lake, window, mode, reprocess_days, run_context.run_id)
+    inputs = _Inputs(lake, window, mode, reprocess_days, run_context.run_id, interviewer_soft_cap)
     results = {name: _build(lake, TABLES[name], inputs, run_context.run_id) for name in names}
     reads = {r for name in names for r in TABLES[name].reads}
     record = {
@@ -540,6 +577,40 @@ def check_movements(df: DataFrame) -> Mapping[str, Any]:
     if bad := sum(b for _, b in found.values()):
         raise GoldKeyError(f"{fct_employee_movement.TABLE}: {bad} row(s) have no to_employee_sk")
     return {"movement_types": {t: found[t][0] for t in fct_employee_movement.TYPES if t in found}}
+
+
+def check_interviews(df: DataFrame) -> Mapping[str, Any]:
+    """fct_interview before it is published: one row per (interview, interviewer) (G-INT-01) and
+    no negative latency (G-INT-02). Returns, for the record, the rows per final status, the
+    interviewer keys left unresolved (G-INT-03 warns above 0.1%), and the median latency of
+    overloaded and other interviewers' feedback, whose ratio is HT1."""
+    pair = ("interview_id", "interviewer_employee_id")
+    stats = df.agg(
+        F.count(F.lit(1)).alias("rows"),
+        F.count_distinct(*(F.col(c) for c in pair)).alias("pairs"),
+        F.count_distinct("interview_id").alias("interviews"),
+        F.count_if(F.col("feedback_latency_hours") < 0).alias("negative"),
+        F.count_if(F.col("interviewer_employee_sk") == keys.UNKNOWN).alias("unresolved"),
+        F.median(F.when(F.col("is_overloaded"), F.col("feedback_latency_hours"))).alias("over"),
+        F.median(F.when(~F.col("is_overloaded"), F.col("feedback_latency_hours"))).alias("normal"),
+    ).first()
+    assert stats is not None  # an aggregate always has one row
+    if stats["rows"] != stats["pairs"]:
+        raise GoldKeyError(
+            f"{fct_interview.TABLE}: {stats['rows'] - stats['pairs']} row(s) share an "
+            "(interview_id, interviewer) with another row"
+        )
+    if stats["negative"]:
+        raise GoldCheckError(
+            f"{fct_interview.TABLE}: {stats['negative']} row(s) have feedback before the end"
+        )
+    found = {r["final_status"]: r["count"] for r in df.groupBy("final_status").count().collect()}
+    return {
+        "interviews": stats["interviews"],
+        "unresolved_interviewers": stats["unresolved"],
+        "final_status": {s: found[s] for s in fct_interview.STATUSES if s in found},
+        "median_latency_hours": {"normal": stats["normal"], "overloaded": stats["over"]},
+    }
 
 
 def check_pipeline(df: DataFrame) -> Mapping[str, Any]:

@@ -13,14 +13,15 @@ import pytest
 from pyspark.sql import SparkSession
 
 from hirestream.transforms import fct_application_pipeline as pipeline
-from hirestream.transforms import gold, silver_ats, silver_scheduling
-from hirestream.transforms.common import stream_silver, versions
+from hirestream.transforms import fct_interview, gold, silver_ats, silver_hris, silver_scheduling
+from hirestream.transforms.common import keys, stream_silver, versions
 from hirestream.transforms.common.lake import Lake, LakePaths
 from hirestream.transforms.common.lineage import RunContext
 from hirestream.transforms.common.manifest import Mode
 from tests.pii import TEST_KEY
 from tests.unit.transforms.ats_bronze import candidate, land, requisition
 from tests.unit.transforms.bronze import event_at, put_object
+from tests.unit.transforms.hris_bronze import employee, put_snapshot
 
 STARTED = datetime(2026, 1, 1, tzinfo=UTC)
 TABLES = [pipeline.TABLE]
@@ -113,6 +114,7 @@ def build(
 class Story:
     runs: dict[str, gold.GoldRun]
     rows: dict[str, dict[str, dict[str, Any]]]  # run -> application -> row, read right after it
+    interviews: dict[tuple[str, str], dict[str, Any]]  # fct_interview, after the last run
 
 
 @pytest.fixture(scope="module")
@@ -133,7 +135,11 @@ def story(spark: SparkSession, tmp_path_factory: pytest.TempPathFactory) -> Stor
     ats(lake, "s2", t(2, 7, 6), SECOND, "incremental")
     step("g2")  # a1 and a2, which the second extract touched
     step("g3", mode="full")
-    interview = {"payload__interview_id": "I1", "payload__application_id": "a2"}
+    interview = {
+        "payload__interview_id": "I1",
+        "payload__application_id": "a2",
+        "payload__req_id": "r1",
+    }
     scheduled = event_at(
         t(2, 8, 10), "interview_scheduled", **interview, payload__interviewer_ids=["E1"]
     )
@@ -145,7 +151,17 @@ def story(spark: SparkSession, tmp_path_factory: pytest.TempPathFactory) -> Stor
     step("g6", days=1)  # the trailing day of each source: a1 (ATS, Feb 6) and a2 (events, Feb 9)
     ats(lake, "s3", t(2, 11, 6), everything(FIRST, SECOND), "bulk")  # a new baseline
     step("g7")
-    return Story(runs, seen)
+    put_snapshot(lake, date(2025, 2, 1), [employee(date(2025, 2, 1), "E1")])  # the interviewer
+    silver_hris.run(lake, TEST_KEY, RunContext("h1", STARTED), mode="bulk", as_of=STARTED)
+    tables = ["dim_employee", fct_interview.TABLE]
+    context = RunContext("i1", STARTED)
+    runs["i1"] = gold.run(lake, context, tables=tables, as_of=STARTED, reprocess_days=0)
+    key = versions.Version("i1").key(lake.paths.gold(fct_interview.TABLE))
+    interviews = {
+        (r.interview_id, r.interviewer_employee_id): r.asDict()
+        for r in lake.read_parquet(key, fct_interview.SCHEMA).collect()
+    }
+    return Story(runs, seen, interviews)
 
 
 def notes(story: Story, run: str) -> dict[str, Any]:
@@ -240,3 +256,20 @@ def test_a_second_row_for_an_application_is_never_published(spark: SparkSession)
     twice = spark.createDataFrame([tuple(row.values())] * 2, pipeline.SCHEMA)
     with pytest.raises(gold.GoldKeyError, match="1 row\\(s\\) share an application_id"):
         gold.check_pipeline(twice)
+
+
+def test_the_interview_fact_reads_the_same_silver(story: Story) -> None:
+    assert list(story.interviews) == [("I1", "E1")]
+    row = story.interviews[("I1", "E1")]
+    assert (row["final_status"], row["application_id"], row["interviewer_weekly_load"]) == (
+        "completed",
+        "a2",
+        1,
+    )
+    assert keys.UNKNOWN not in (
+        row["interviewer_employee_sk"],
+        row["requisition_sk"],
+        row["candidate_sk"],
+    )
+    notes = story.runs["i1"].tables[fct_interview.TABLE].notes
+    assert (notes["interviews"], notes["final_status"]) == (1, {"completed": 1})
