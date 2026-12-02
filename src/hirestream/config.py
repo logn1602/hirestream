@@ -10,14 +10,26 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    StrictBool,
+    StrictStr,
+    ValidationError,
+    model_validator,
+)
 
 from hirestream.transforms.common.lake import LakePaths
 from hirestream.transforms.common.pii import PiiKey, PiiKeyError
 from hirestream.transforms.common.session import SparkSettings
+
+if TYPE_CHECKING:
+    from hirestream.dq.spec import CheckSpec
 
 Environment = Literal["local", "cloud"]
 ENVIRONMENTS: tuple[str, ...] = get_args(Environment)
@@ -119,3 +131,42 @@ def load_pii_key(environ: Mapping[str, str] | None = None) -> PiiKey:
         return PiiKey(salt)
     except PiiKeyError as exc:
         raise PipelineConfigError(f"{PII_SALT_ENV}: {exc}; generate one with `{NEW_SALT}`") from exc
+
+
+class _Check(_Strict):
+    """One entry of `config/dq/checks.yaml` (SPEC §12.1); `CheckSpec` checks its type's params."""
+
+    id: StrictStr
+    layer: StrictStr
+    table: StrictStr
+    type: StrictStr
+    params: dict[str, Any] = Field(default_factory=dict)
+    severity: StrictStr
+    blocking: StrictBool
+    description: StrictStr
+
+
+def load_dq_checks(path: Path) -> tuple[CheckSpec, ...]:
+    """The data quality checks declared in `path`, each validated against its type (ADR-0030).
+    The YAML is read here, outside the Spark package, which can't import PyYAML (ADR-0018)."""
+    from hirestream.dq.spec import CheckSpec, check_catalog  # imports Spark's types
+
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise PipelineConfigError(f"cannot read {path}: {exc}") from exc
+    if not isinstance(raw, list):
+        raise PipelineConfigError(f"{path} must be a list of checks")
+    specs = []
+    for n, entry in enumerate(raw, start=1):
+        name = entry.get("id", f"entry {n}") if isinstance(entry, dict) else f"entry {n}"
+        try:
+            check = _Check.model_validate(entry)
+            specs.append(CheckSpec(**check.model_dump()))
+        except ValueError as exc:  # pydantic's ValidationError is a ValueError
+            raise PipelineConfigError(f"{path}: {name}: {exc}") from exc
+    try:
+        check_catalog(specs)
+    except ValueError as exc:
+        raise PipelineConfigError(f"{path}: {exc}") from exc
+    return tuple(specs)

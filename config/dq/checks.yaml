@@ -1,0 +1,410 @@
+# Data quality checks (SPEC §12, ADR-0030), run by `hirestream dq run --layer silver|gold`.
+#
+# Thresholds: `fail` and `warn` are the largest observed value that still passes. A counting
+# check without them fails on its first violation. Severity `warn` turns a failure into a
+# warning; `blocking: true` stops what runs after the gate. Every id has a section in
+# docs/RUNBOOK.md ("DQ alerts"), which each alert links to.
+#
+# `expression` and `cross_source` are Spark SQL. They read tables as views named like
+# silver_jobboard_events and may use :sim_start, :sim_end, :as_of and :logical_date.
+# S-SCH-02, S-JB-02, S-JB-07, S-ATS-04, S-HR-01/02/04/05 and X-01 to X-03 come in T2.11b, and X-04
+# with the warehouse (T2.12). S-JB-03 is reserved until COE-001 (SPEC §12.2).
+
+# --- silver: scheduling -------------------------------------------------------------------------
+- id: S-SCH-01
+  layer: silver
+  table: silver.scheduling_events
+  type: unique
+  params: { columns: [event_id] }
+  severity: error
+  blocking: true
+  description: event_id is unique after dedupe
+
+- id: S-SCH-03
+  layer: silver
+  table: silver.scheduling_events
+  type: accepted_values
+  params:
+    # Every value any contract version allows; a test keeps these equal to contracts/scheduling.
+    values:
+      event_type:
+        - feedback_submitted
+        - feedback_updated
+        - interview_cancelled
+        - interview_completed
+        - interview_no_show
+        - interview_rescheduled
+        - interview_scheduled
+      interview_type: [onsite, phone_screen]
+      interview_format: [in_person, virtual]
+      reason:
+        - candidate_conflict
+        - candidate_withdrew
+        - interviewer_conflict
+        - interviewer_unavailable
+        - other
+        - position_filled
+      initiated_by: [candidate, coordinator, interviewer]
+      no_show_party: [candidate, interviewer]
+      recommendation: [hire, no_hire, strong_hire, strong_no_hire]
+    sample: [event_id, event_type, interview_type, interview_format, reason, initiated_by, no_show_party, recommendation]
+  severity: error
+  blocking: true
+  description: every enum holds a value its contracts allow
+
+- id: S-SCH-04
+  layer: silver
+  table: silver.scheduling_events
+  type: expression
+  params:
+    where: >-
+      event_ts < :sim_start - INTERVAL 1 DAY
+      OR event_ts > (SELECT max(_arrival_ts) FROM silver_scheduling_events) + INTERVAL 1 DAY
+    sample: [event_id, event_type, event_ts, _arrival_ts]
+  severity: error
+  blocking: true
+  description: event_ts lies within [sim_start - 1 d, newest arrival + 1 d]
+
+- id: S-SCH-05
+  layer: silver
+  table: silver.scheduling_events
+  type: freshness
+  params: { column: _arrival_ts, fail: 26 } # hours before the end of the logical date
+  severity: warn
+  blocking: false
+  description: the newest arrival is within 26 h of the logical date's end
+
+# --- silver: job board --------------------------------------------------------------------------
+- id: S-JB-01
+  layer: silver
+  table: silver.jobboard_events
+  type: unique
+  params: { columns: [event_id] }
+  severity: error
+  blocking: true
+  description: event_id is unique after dedupe
+
+- id: S-JB-04
+  layer: silver
+  table: silver.jobboard_events
+  type: expression
+  params:
+    where: >-
+      event_ts_utc < :sim_start - INTERVAL 1 DAY
+      OR event_ts_utc > (SELECT max(_arrival_ts) FROM silver_jobboard_events) + INTERVAL 1 DAY
+    sample: [event_id, event_type, event_ts_utc, _arrival_ts]
+  severity: error
+  blocking: true
+  description: event_ts_utc lies within [sim_start - 1 d, newest arrival + 1 d]
+
+- id: S-JB-05
+  layer: silver
+  table: silver.jobboard_events
+  type: freshness
+  params: { column: _arrival_ts, fail: 26 }
+  severity: warn
+  blocking: false
+  description: the newest arrival is within 26 h of the logical date's end
+
+- id: S-JB-06
+  layer: silver
+  table: silver.jobboard_events
+  type: volume_anomaly
+  params: { date_column: event_date, warn: 3, fail: 4 } # |robust z| against the same weekday
+  severity: error
+  blocking: false
+  description: the logical date's event count is in line with the same weekday's last 4 weeks
+
+# --- silver: ATS --------------------------------------------------------------------------------
+- id: S-ATS-01
+  layer: silver
+  table: silver.ats_requisitions
+  type: unique
+  params: { columns: [req_id] }
+  severity: error
+  blocking: true
+  description: one row per req_id
+
+- id: S-ATS-01
+  layer: silver
+  table: silver.ats_candidates
+  type: unique
+  params: { columns: [candidate_id] }
+  severity: error
+  blocking: true
+  description: one row per candidate_id
+
+- id: S-ATS-01
+  layer: silver
+  table: silver.ats_applications
+  type: unique
+  params: { columns: [application_id] }
+  severity: error
+  blocking: true
+  description: one row per application_id
+
+- id: S-ATS-01
+  layer: silver
+  table: silver.ats_offers
+  type: unique
+  params: { columns: [offer_id] }
+  severity: error
+  blocking: true
+  description: one row per offer_id
+
+- id: S-ATS-01
+  layer: silver
+  table: silver.ats_stage_changes
+  type: unique
+  params: { columns: [change_id] }
+  severity: error
+  blocking: true
+  description: one row per change_id
+
+- id: S-ATS-02
+  layer: silver
+  table: silver.ats_applications
+  type: referential
+  params:
+    references:
+      - { column: candidate_id, table: silver.ats_candidates }
+      - { column: req_id, table: silver.ats_requisitions }
+    sample: [application_id]
+  severity: error
+  blocking: true
+  description: every application's candidate and requisition exist
+
+- id: S-ATS-02
+  layer: silver
+  table: silver.ats_offers
+  type: referential
+  params:
+    references: [{ column: application_id, table: silver.ats_applications }]
+    sample: [offer_id]
+  severity: error
+  blocking: true
+  description: every offer's application exists
+
+- id: S-ATS-02
+  layer: silver
+  table: silver.ats_stage_changes
+  type: referential
+  params:
+    references: [{ column: application_id, table: silver.ats_applications }]
+    sample: [change_id]
+  severity: error
+  blocking: true
+  description: every stage change's application exists
+
+- id: S-ATS-03
+  layer: silver
+  table: silver.ats_stage_changes
+  type: expression
+  params:
+    # The ATS state machine (SPEC §6.4): a submission enters applied; an active application
+    # advances one stage, or ends where it is (hired and offer_declined only at offer); a hire
+    # can still become a no-start. A test runs it over the generator's own stage changes.
+    where: >-
+      NOT coalesce(
+        (from_stage IS NULL AND from_status IS NULL AND to_stage = 'applied'
+          AND to_status = 'active')
+        OR (from_status = 'active' AND to_status = 'active'
+          AND concat(from_stage, '>', to_stage) IN ('applied>recruiter_screen',
+            'recruiter_screen>phone_screen', 'phone_screen>onsite', 'onsite>offer'))
+        OR (from_status = 'active' AND to_stage = from_stage
+          AND to_status IN ('rejected', 'withdrawn'))
+        OR (from_status = 'active' AND from_stage = 'offer' AND to_stage = 'offer'
+          AND to_status IN ('hired', 'offer_declined'))
+        OR (from_status = 'hired' AND from_stage = 'offer' AND to_stage = 'offer'
+          AND to_status = 'no_start'),
+        false)
+    sample: [change_id, application_id, from_stage, to_stage, from_status, to_status, reason]
+  severity: error
+  blocking: true
+  description: every stage change is one the ATS state machine allows
+
+# --- silver: HRIS -------------------------------------------------------------------------------
+- id: S-HR-03
+  layer: silver
+  table: silver.hris_snapshots
+  type: unique
+  params: { columns: [snapshot_date, employee_id] }
+  severity: error
+  blocking: true
+  description: employee_id is unique per snapshot after identical rows collapse
+
+- id: S-HR-03
+  layer: silver
+  table: quarantine.hris
+  type: expression
+  params:
+    # Silver collapses an employee's identical copies and quarantines copies that differ, so the
+    # employee is missing from that snapshot (ADR-0023): those are this check's violations.
+    where: reason_code = 'CONFLICTING_DUPLICATE'
+    sample: [snapshot_date, employee_id, _source_file, _source_line]
+  severity: error
+  blocking: true
+  description: no snapshot holds differing copies of an employee
+
+# --- gold: employees ----------------------------------------------------------------------------
+- id: G-EMP-01
+  layer: gold
+  table: gold.dim_employee
+  type: cross_source
+  params:
+    sql: >-
+      SELECT employee_id, count_if(is_current) AS current_versions
+      FROM gold_dim_employee
+      WHERE employee_id IS NOT NULL
+      GROUP BY employee_id
+      HAVING count_if(is_current) <> 1
+  severity: error
+  blocking: true
+  description: exactly one current version per employee
+
+- id: G-EMP-02
+  layer: gold
+  table: gold.dim_employee
+  type: cross_source
+  params:
+    # effective_to is exclusive: each version ends where the next one starts.
+    sql: >-
+      SELECT employee_id, version_number, effective_from, effective_to, next_from
+      FROM (
+        SELECT employee_id, version_number, effective_from, effective_to,
+          lead(effective_from) OVER (PARTITION BY employee_id ORDER BY effective_from) AS next_from
+        FROM gold_dim_employee
+        WHERE employee_id IS NOT NULL
+      )
+      WHERE NOT coalesce(effective_to > effective_from, false)
+        OR (next_from IS NOT NULL AND next_from <> effective_to)
+  severity: error
+  blocking: true
+  description: an employee's versions neither overlap nor leave gaps, and each ends after it starts
+
+# --- gold: applications -------------------------------------------------------------------------
+- id: G-APP-01
+  layer: gold
+  table: gold.fct_application_pipeline
+  type: unique
+  params: { columns: [application_id] }
+  severity: error
+  blocking: true
+  description: one row per application_id
+
+- id: G-APP-02
+  layer: gold
+  table: gold.fct_application_pipeline
+  type: expression
+  params:
+    # greatest() skips nulls: each milestone reached is no earlier than any reached before it.
+    where: >-
+      coalesce(
+        recruiter_screen_date_key < applied_date_key
+        OR phone_screen_date_key < greatest(applied_date_key, recruiter_screen_date_key)
+        OR onsite_date_key < greatest(applied_date_key, recruiter_screen_date_key,
+          phone_screen_date_key)
+        OR offer_date_key < greatest(applied_date_key, recruiter_screen_date_key,
+          phone_screen_date_key, onsite_date_key)
+        OR offer_decision_date_key < greatest(applied_date_key, recruiter_screen_date_key,
+          phone_screen_date_key, onsite_date_key, offer_date_key)
+        OR start_date_key < greatest(applied_date_key, recruiter_screen_date_key,
+          phone_screen_date_key, onsite_date_key, offer_date_key, offer_decision_date_key),
+        false)
+    sample: [application_id, applied_date_key, recruiter_screen_date_key, phone_screen_date_key, onsite_date_key, offer_date_key, offer_decision_date_key, start_date_key]
+  severity: error
+  blocking: true
+  description: milestones never go back in time (applied <= screen <= ... <= decision <= start)
+
+- id: G-APP-03
+  layer: gold
+  table: gold.fct_application_pipeline
+  type: expression
+  params:
+    # The stages reached are exactly those up to current_stage, an ended application's
+    # outcome_stage is where it ended, and the offer milestones match the outcome.
+    where: >-
+      NOT coalesce(
+        size(filter(array(applied_date_key, recruiter_screen_date_key, phone_screen_date_key,
+          onsite_date_key, offer_date_key), k -> k IS NOT NULL))
+          = array_position(array('applied', 'recruiter_screen', 'phone_screen', 'onsite',
+            'offer'), current_stage)
+        AND (outcome = 'in_progress') = (outcome_stage IS NULL)
+        AND (outcome_stage IS NULL OR outcome_stage = current_stage)
+        AND CASE outcome
+          WHEN 'hired' THEN offer_decision_date_key IS NOT NULL AND start_date_key IS NOT NULL
+          WHEN 'offer_declined' THEN offer_decision_date_key IS NOT NULL
+            AND start_date_key IS NULL
+          WHEN 'no_start' THEN offer_decision_date_key IS NOT NULL AND start_date_key IS NULL
+          WHEN 'in_progress' THEN offer_decision_date_key IS NULL AND start_date_key IS NULL
+          WHEN 'rejected' THEN offer_decision_date_key IS NULL AND start_date_key IS NULL
+          WHEN 'withdrawn' THEN offer_decision_date_key IS NULL AND start_date_key IS NULL
+          ELSE false
+        END,
+        false)
+    sample: [application_id, current_stage, outcome, outcome_stage, offer_date_key, offer_decision_date_key, start_date_key]
+  severity: error
+  blocking: true
+  description: the outcome and current stage agree with the milestones
+
+# --- gold: interviews ---------------------------------------------------------------------------
+- id: G-INT-01
+  layer: gold
+  table: gold.fct_interview
+  type: unique
+  params: { columns: [interview_id, interviewer_employee_id] }
+  severity: error
+  blocking: true
+  description: one row per (interview_id, interviewer)
+
+- id: G-INT-02
+  layer: gold
+  table: gold.fct_interview
+  type: expression
+  params:
+    where: feedback_latency_hours < 0
+    sample: [interview_id, interviewer_employee_id, completed_at_utc, feedback_submitted_at_utc, feedback_latency_hours]
+  severity: error
+  blocking: true
+  description: feedback_latency_hours >= 0
+
+- id: G-INT-03
+  layer: gold
+  table: gold.fct_interview
+  type: expression
+  params:
+    where: interviewer_employee_sk = -1
+    sample: [interview_id, interviewer_employee_id, scheduled_start_utc]
+    measure: rate
+    fail: 0.001
+  severity: error
+  blocking: false
+  description: at most 0.1% of interviewer keys are unresolved (-1)
+
+# --- gold: job board ----------------------------------------------------------------------------
+- id: G-JB-01
+  layer: gold
+  table: gold.fct_jobboard_event
+  type: expression
+  params:
+    where: requisition_sk = -1
+    among: requisition_sk IS NOT NULL # events that name a requisition
+    sample: [event_id, event_type, event_ts_utc]
+    measure: rate
+    fail: 0.001
+  severity: error
+  blocking: false
+  description: at most 0.1% of the events that name a requisition leave it unresolved (-1)
+
+- id: G-JB-02
+  layer: gold
+  table: gold.fct_jobboard_event
+  type: expression
+  params:
+    where: is_suspected_bot
+    sample: [event_id, visitor_id, bot_rule]
+    measure: rate
+    fail: 0.15
+  severity: warn
+  blocking: false
+  description: at most 15% of events come from suspected bots

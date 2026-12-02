@@ -2,7 +2,12 @@ from pathlib import Path
 
 import pytest
 
-from hirestream.config import PipelineConfigError, load_pii_key, load_pipeline_config
+from hirestream.config import (
+    PipelineConfigError,
+    load_dq_checks,
+    load_pii_key,
+    load_pipeline_config,
+)
 from hirestream.generator.config import load_config
 
 REPO_CONFIG = Path(__file__).parents[2] / "config" / "pipeline"
@@ -110,3 +115,44 @@ def test_the_interviewer_soft_cap_is_the_schedulers(env: str) -> None:
         config.interviewer_weekly_soft_cap
         == generator.scheduling.interviewer_selection.weekly_soft_cap
     )
+
+
+def test_the_dq_checks_load() -> None:
+    config = load_pipeline_config("local", config_dir=REPO_CONFIG, environ={})
+    specs = load_dq_checks(Path(__file__).parents[2] / config.dq_checks)
+    assert {s.layer for s in specs} == {"silver", "gold"}
+    assert len({s.id for s in specs}) == 22  # T2.11a's part of SPEC §12.2
+
+
+GOOD_CHECK = """
+- id: S-JB-01
+  layer: silver
+  table: silver.jobboard_events
+  type: unique
+  params: { columns: [event_id] }
+  severity: error
+  blocking: true
+  description: event_id is unique
+"""
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("{id: S-JB-01}", "must be a list of checks"),
+        (GOOD_CHECK.replace("  blocking: true\n", ""), "(?s)S-JB-01: .*blocking"),
+        (GOOD_CHECK.replace("blocking: true", "blocking: 'yes'"), "(?s)S-JB-01: .*blocking"),
+        (GOOD_CHECK + "  owner: me\n", "(?s)S-JB-01: .*owner"),
+        (GOOD_CHECK.replace("type: unique", "type: unique_ish"), "S-JB-01: unknown check type"),
+        (GOOD_CHECK.replace("columns: [event_id]", "column: event_id"), "unique needs columns"),
+        (GOOD_CHECK + GOOD_CHECK, "S-JB-01 is declared twice for silver.jobboard_events"),
+        ("- just a string", "entry 1: "),
+    ],
+)
+def test_bad_dq_checks_are_rejected(tmp_path: Path, text: str, message: str) -> None:
+    path = tmp_path / "checks.yaml"
+    path.write_text(text)
+    with pytest.raises(PipelineConfigError, match=message):
+        load_dq_checks(path)
+    with pytest.raises(PipelineConfigError, match="cannot read"):
+        load_dq_checks(tmp_path / "missing.yaml")

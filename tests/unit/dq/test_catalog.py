@@ -1,0 +1,439 @@
+"""config/dq/checks.yaml (SPEC §12.2, ADR-0030): it loads and runs, it matches SPEC's severities,
+the contracts and the generator's state machine, every check has a RUNBOOK section, and every
+check fails on the violation it is there for and passes without it."""
+
+import re
+from collections.abc import Sequence
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from hirestream.config import load_dq_checks
+from hirestream.dq import checks, runner, tables
+from hirestream.dq.spec import ID, CheckSpec
+from hirestream.generator.run import BackfillResult
+from hirestream.transforms import silver_scheduling
+from hirestream.transforms.common.event_rules import SourceRules
+from hirestream.transforms.common.lake import Lake
+from tests.unit.dq.live import Rows, publish
+
+REPO = Path(__file__).parents[3]
+CATALOG = load_dq_checks(REPO / "config" / "dq" / "checks.yaml")
+AS_OF = datetime(2025, 3, 11, tzinfo=UTC)  # the logical date is Monday 2025-03-10
+WINDOW = (date(2025, 1, 1), date(2025, 3, 31))
+SCHEDULING, BOARD = "silver.scheduling_events", "silver.jobboard_events"
+EMPLOYEES, PIPELINE = "gold.dim_employee", "gold.fct_application_pipeline"
+INTERVIEWS, FACT = "gold.fct_interview", "gold.fct_jobboard_event"
+OPEN = date(9999, 12, 31)
+
+
+def catalog(check_id: str, table: str | None = None) -> CheckSpec:
+    found = [s for s in CATALOG if s.id == check_id and table in (None, s.table)]
+    assert len(found) == 1, f"{check_id} {table}: {len(found)} checks"
+    return found[0]
+
+
+def judge(lake: Lake, spec: CheckSpec) -> tuple[str, float | None]:
+    ctx = checks.Context(lake, AS_OF, lambda: WINDOW)
+    outcome = checks.measure(spec, tables.read(lake, spec.table), ctx)
+    return checks.status(spec, outcome)[0], outcome.observed
+
+
+def test_the_whole_catalog_runs_on_empty_tables(lake: Lake) -> None:
+    """Every column a check names exists and every query compiles against the real schemas."""
+    publish(lake, {name: [] for name in tables.names()})
+    for layer in ("silver", "gold"):
+        found = runner.run(
+            lake, CATALOG, layer=layer, run_id="empty", as_of=AS_OF, window=lambda: WINDOW
+        )
+        assert len(found.results) == sum(s.layer == layer for s in CATALOG) > 0
+
+
+def test_queries_use_only_the_runs_variables() -> None:
+    for spec in CATALOG:
+        text = spec.params.get("where", "") + spec.params.get("sql", "")
+        assert checks.markers(text) <= set(checks.VARIABLES), spec.id
+
+
+def test_s_sch_03_allows_exactly_what_the_contracts_allow() -> None:
+    # schema_version is a version, not an enum: silver quarantines a version it has no contract for.
+    paths = {"event_type": "event_type", **dict(silver_scheduling.VALUES)}
+    del paths["schema_version"]
+    allowed: dict[str, set[str]] = {}
+    for rules in SourceRules.load(silver_scheduling.SOURCE).events.values():
+        for column, path in paths.items():
+            rule = rules.fields.get(path)
+            if rule is not None and rule.allowed is not None:
+                allowed.setdefault(column, set()).update(rule.allowed)
+    values = catalog("S-SCH-03").params["values"]
+    assert {c: set(v) for c, v in values.items()} == allowed
+
+
+def _spec_catalog() -> dict[str, tuple[str, bool]]:
+    """SPEC §12.2's table: each id's severity and whether it blocks."""
+    text = (REPO / "docs" / "SPEC.md").read_text(encoding="utf-8")
+    section = text.split("### 12.2", 1)[1].split("**Deliberately absent", 1)[0]
+    found = {}
+    for line in section.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) == 3 and " / " in cells[2]:
+            severity, blocking = cells[2].split(" / ")
+            for check_id in cells[0].split(","):
+                if ID.fullmatch(check_id.strip()):
+                    found[check_id.strip()] = (severity, blocking == "yes")
+    return found
+
+
+def test_severity_and_blocking_are_specs() -> None:
+    spec = _spec_catalog()
+    assert len(spec) == 34  # S-JB-03 is reserved, not listed
+    for check in CATALOG:
+        assert (check.severity, check.blocking) == spec[check.id], check.id
+
+
+def test_every_check_has_a_runbook_section() -> None:
+    text = (REPO / "docs" / "RUNBOOK.md").read_text(encoding="utf-8")
+    section = text.split("\n## DQ alerts\n", 1)[1].split("\n## ", 1)[0]
+    headings = set(re.findall(r"^### (\S+)$", section, flags=re.MULTILINE))
+    assert {s.id for s in CATALOG} <= headings
+
+
+# --- the ATS state machine ------------------------------------------------------------------
+
+
+def test_s_ats_03_allows_every_change_the_generator_makes(
+    lake: Lake, backfill: BackfillResult
+) -> None:
+    changes = backfill.simulation.ats_snapshot.changes
+    rows = [
+        {
+            "change_id": c.change_id,
+            "application_id": c.application_id,
+            "from_stage": c.from_stage,
+            "to_stage": c.to_stage,
+            "from_status": c.from_status,
+            "to_status": c.to_status,
+        }
+        for c in changes
+    ]
+    kinds = {(c.from_status, c.to_status) for c in changes}  # tiny has every kind there is
+    assert kinds == {
+        (None, "active"),
+        ("active", "active"),
+        ("active", "rejected"),
+        ("active", "withdrawn"),
+        ("active", "hired"),
+        ("active", "offer_declined"),
+        ("hired", "no_start"),
+    }
+    publish(lake, {"silver.ats_stage_changes": rows})
+    assert judge(lake, catalog("S-ATS-03")) == ("pass", 0.0)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        ("applied", "onsite", "active", "active"),  # skips two stages
+        ("onsite", "phone_screen", "active", "active"),  # goes back
+        ("phone_screen", "phone_screen", "active", "hired"),  # hired before an offer
+        ("offer", "offer", "rejected", "active"),  # reopened
+        ("offer", "offer", "offer_declined", "no_start"),  # only a hire can not start
+        (None, "recruiter_screen", None, "active"),  # submitted past the first stage
+        ("applied", "applied", "active", "active"),  # a change that changes nothing
+    ],
+)
+def test_s_ats_03_refuses_what_the_state_machine_cant_do(
+    lake: Lake, change: tuple[str | None, ...]
+) -> None:
+    from_stage, to_stage, from_status, to_status = change
+    row = {"change_id": 1, "from_stage": from_stage, "to_stage": to_stage}
+    publish(
+        lake,
+        {"silver.ats_stage_changes": [{**row, "from_status": from_status, "to_status": to_status}]},
+    )
+    assert judge(lake, catalog("S-ATS-03")) == ("fail", 1.0)
+
+
+def test_s_ats_03_allows_a_hire_that_doesnt_start(lake: Lake) -> None:
+    row = {
+        "from_stage": "offer",
+        "to_stage": "offer",
+        "from_status": "hired",
+        "to_status": "no_start",
+    }
+    publish(lake, {"silver.ats_stage_changes": [row]})
+    assert judge(lake, catalog("S-ATS-03")) == ("pass", 0.0)
+
+
+# --- every check has teeth --------------------------------------------------------------------
+
+
+_KEYS = {"string": "k", "bigint": 1, "date": date(2025, 3, 10)}
+
+
+def _key(table: str, columns: Sequence[str]) -> dict[str, Any]:
+    """One value for each of `columns`, of the column's type."""
+    schema = tables.schema(table)
+    return {c: _KEYS[schema[c].dataType.simpleString()] for c in columns}
+
+
+@pytest.mark.parametrize(
+    "spec", [s for s in CATALOG if s.type == "unique"], ids=lambda s: f"{s.id}-{s.table}"
+)
+def test_a_uniqueness_check_fails_on_a_second_copy(lake: Lake, spec: CheckSpec) -> None:
+    key = _key(spec.table, spec.params["columns"])
+    publish(lake, {spec.table: [key]})
+    assert judge(lake, spec) == ("pass", 0.0)
+    publish(lake, {spec.table: [key, key]}, version="t2")
+    assert judge(lake, spec) == ("fail", 1.0)
+
+
+@pytest.mark.parametrize(
+    "spec", [s for s in CATALOG if s.type == "referential"], ids=lambda s: f"{s.id}-{s.table}"
+)
+def test_a_reference_check_fails_on_an_orphan(lake: Lake, spec: CheckSpec) -> None:
+    refs = spec.params["references"]
+    row = _key(spec.table, [r["column"] for r in refs])
+    targets = {r["table"]: [_key(r["table"], [r.get("to_column", r["column"])])] for r in refs}
+    publish(lake, {spec.table: [row], **targets})
+    assert judge(lake, spec) == ("pass", 0.0)
+    publish(lake, {spec.table: [row], **{t: [] for t in targets}}, version="t2")
+    assert judge(lake, spec) == ("fail", float(len(refs)))
+
+
+@pytest.mark.parametrize("column", list(catalog("S-SCH-03").params["values"]))
+def test_s_sch_03_fails_on_a_value_no_contract_allows(lake: Lake, column: str) -> None:
+    spec = catalog("S-SCH-03")
+    good = {"event_id": "a", column: spec.params["values"][column][0]}
+    publish(lake, {SCHEDULING: [good]})
+    assert judge(lake, spec) == ("pass", 0.0)
+    publish(lake, {SCHEDULING: [{**good, column: "made_up"}]}, version="t2")
+    assert judge(lake, spec) == ("fail", 1.0)
+
+
+@pytest.mark.parametrize(("check_id", "table"), [("S-SCH-05", SCHEDULING), ("S-JB-05", BOARD)])
+def test_freshness_warns_after_26_hours(lake: Lake, check_id: str, table: str) -> None:
+    spec = catalog(check_id)
+    publish(lake, {table: [{"event_id": "a", "_arrival_ts": datetime(2025, 3, 9, 22)}]})
+    assert judge(lake, spec) == ("pass", 26.0)  # 26 h before 2025-03-11 is still fresh
+    publish(lake, {table: [{"event_id": "a", "_arrival_ts": datetime(2025, 3, 9, 21)}]}, "t2")
+    assert judge(lake, spec) == ("warn", 27.0)  # a warning: S-SCH-05 and S-JB-05 never block
+
+
+@pytest.mark.parametrize(
+    ("check_id", "table", "column"),
+    [("S-SCH-04", SCHEDULING, "event_ts"), ("S-JB-04", BOARD, "event_ts_utc")],
+)
+def test_event_times_stay_near_the_window_and_the_arrivals(
+    lake: Lake, check_id: str, table: str, column: str
+) -> None:
+    rows = [
+        {"event_id": "early", column: datetime(2024, 12, 30, 23, 59)},  # before 2024-12-31
+        {"event_id": "edge", column: datetime(2024, 12, 31)},
+        # The newest arrival is 2025-03-10 13:00, so nothing may happen after 2025-03-11 13:00.
+        {
+            "event_id": "late",
+            column: datetime(2025, 3, 11, 13, 1),
+            "_arrival_ts": datetime(2025, 3, 10),
+        },
+        {
+            "event_id": "ok",
+            column: datetime(2025, 3, 10, 12),
+            "_arrival_ts": datetime(2025, 3, 10, 13),
+        },
+    ]
+    publish(lake, {table: rows})
+    assert judge(lake, catalog(check_id)) == ("fail", 2.0)
+    publish(lake, {table: rows[1:2] + rows[3:]}, version="t2")
+    assert judge(lake, catalog(check_id)) == ("pass", 0.0)
+
+
+def test_s_jb_06_fails_on_a_day_twice_the_usual(lake: Lake) -> None:
+    def mondays(today: int) -> Rows:
+        rows: list[dict[str, Any]] = []
+        for weeks, count in enumerate((today, 100, 104, 96, 100)):
+            day = date(2025, 3, 10) - timedelta(days=7 * weeks)
+            rows += [{"event_id": f"{day}-{n}", "event_date": day} for n in range(count)]
+        return rows
+
+    spec = catalog("S-JB-06")
+    publish(lake, {BOARD: mondays(110)})
+    assert judge(lake, spec)[0] == "pass"
+    publish(lake, {BOARD: mondays(200)}, version="t2")
+    status, z = judge(lake, spec)
+    assert status == "fail" and z == pytest.approx(100 / (1.4826 * 10))
+    assert not spec.blocking  # an alert, not a stop: volume swings for real reasons too
+
+
+def test_s_hr_03_fails_on_an_employees_differing_copies(lake: Lake) -> None:
+    spec = catalog("S-HR-03", "quarantine.hris")
+    row = {"snapshot_date": date(2025, 3, 10), "employee_id": "E1", "_source_line": 7}
+    publish(lake, {"quarantine.hris": [{**row, "reason_code": "MALFORMED_ROW"}]})
+    assert judge(lake, spec) == ("pass", 0.0)  # other reasons are other checks' business
+    publish(lake, {"quarantine.hris": [{**row, "reason_code": "CONFLICTING_DUPLICATE"}] * 2}, "t2")
+    assert judge(lake, spec) == ("fail", 2.0)
+
+
+def _version(employee: str, start: date, end: date, n: int = 1) -> dict[str, Any]:
+    return {
+        "employee_id": employee,
+        "effective_from": start,
+        "effective_to": end,
+        "is_current": end == OPEN,
+        "version_number": n,
+    }
+
+
+def test_g_emp_01_wants_one_current_version_each(lake: Lake) -> None:
+    rows = [
+        _version("E1", date(2025, 1, 1), OPEN),
+        _version("E1", date(2025, 2, 1), OPEN, 2),  # two current versions
+        _version("E2", date(2025, 1, 1), date(2025, 2, 1)),  # none
+        _version("E3", date(2025, 1, 1), date(2025, 2, 1)),
+        _version("E3", date(2025, 2, 1), OPEN, 2),
+        {"employee_sk": -1, "employee_id": None, "is_current": True},  # the unknown member
+    ]
+    publish(lake, {EMPLOYEES: rows})
+    assert judge(lake, catalog("G-EMP-01")) == ("fail", 2.0)
+    publish(lake, {EMPLOYEES: rows[3:]}, version="t2")
+    assert judge(lake, catalog("G-EMP-01")) == ("pass", 0.0)
+
+
+def test_g_emp_02_wants_versions_end_to_end(lake: Lake) -> None:
+    rows = [
+        _version("E1", date(2025, 1, 1), date(2025, 2, 1)),
+        _version("E1", date(2025, 2, 5), OPEN, 2),  # a gap
+        _version("E2", date(2025, 1, 1), date(2025, 3, 1)),
+        _version("E2", date(2025, 2, 1), OPEN, 2),  # an overlap
+        _version("E3", date(2025, 1, 1), date(2025, 1, 1)),  # ends where it starts
+        _version("E4", date(2025, 1, 1), date(2025, 2, 1)),
+        _version("E4", date(2025, 2, 1), OPEN, 2),
+    ]
+    publish(lake, {EMPLOYEES: rows})
+    assert judge(lake, catalog("G-EMP-02")) == ("fail", 3.0)
+    publish(lake, {EMPLOYEES: rows[5:]}, version="t2")
+    assert judge(lake, catalog("G-EMP-02")) == ("pass", 0.0)
+
+
+STAGES = ("applied", "recruiter_screen", "phone_screen", "onsite", "offer")
+
+
+def _application(app: str, stage: str, outcome: str, **changes: Any) -> dict[str, Any]:
+    """An application at `stage`, every stage up to it reached a day apart from 2025-03-01."""
+    reached = STAGES[: STAGES.index(stage) + 1]
+    row: dict[str, Any] = {
+        "application_id": app,
+        "current_stage": stage,
+        "outcome": outcome,
+        "outcome_stage": None if outcome == "in_progress" else stage,
+        **{f"{s}_date_key": 20250301 + n for n, s in enumerate(reached)},
+    }
+    if outcome in ("hired", "offer_declined", "no_start"):
+        row["offer_decision_date_key"] = 20250310
+    if outcome == "hired":
+        row["start_date_key"] = 20250320
+    return {**row, **changes}
+
+
+GOOD_APPLICATIONS = [
+    _application("a1", "applied", "in_progress"),
+    _application("a2", "phone_screen", "rejected"),
+    _application("a3", "offer", "in_progress"),  # an offer out, not decided yet
+    _application("a4", "offer", "hired"),
+    _application("a5", "offer", "offer_declined"),
+    _application("a6", "offer", "no_start"),
+    _application("a7", "onsite", "withdrawn"),
+]
+
+
+def test_g_app_02_wants_milestones_in_order(lake: Lake) -> None:
+    bad = [
+        _application("b1", "offer", "in_progress", offer_date_key=20250302),  # before onsite
+        _application("b2", "offer", "hired", start_date_key=20250309),  # starts before deciding
+    ]
+    publish(lake, {PIPELINE: GOOD_APPLICATIONS + bad})
+    assert judge(lake, catalog("G-APP-02")) == ("fail", 2.0)
+    publish(lake, {PIPELINE: GOOD_APPLICATIONS}, version="t2")
+    assert judge(lake, catalog("G-APP-02")) == ("pass", 0.0)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        _application("b1", "offer", "hired", start_date_key=None),
+        _application("b2", "offer", "offer_declined", start_date_key=20250320),
+        _application("b3", "offer", "no_start", offer_decision_date_key=None),
+        _application("b4", "onsite", "rejected", offer_decision_date_key=20250310),
+        _application("b5", "applied", "in_progress", outcome_stage="applied"),
+        _application("b6", "phone_screen", "rejected", outcome_stage=None),
+        _application("b7", "onsite", "withdrawn", outcome_stage="phone_screen"),
+        _application("b8", "onsite", "in_progress", phone_screen_date_key=None),  # skipped
+        _application("b9", "applied", "in_progress", onsite_date_key=20250305),  # ahead
+        _application("b10", "applied", "unknown"),
+    ],
+    ids=lambda r: r["application_id"],
+)
+def test_g_app_03_wants_the_outcome_to_match_the_milestones(
+    lake: Lake, row: dict[str, Any]
+) -> None:
+    publish(lake, {PIPELINE: GOOD_APPLICATIONS})
+    assert judge(lake, catalog("G-APP-03")) == ("pass", 0.0)
+    publish(lake, {PIPELINE: [*GOOD_APPLICATIONS, row]}, version="t2")
+    assert judge(lake, catalog("G-APP-03")) == ("fail", 1.0)
+
+
+def _interviews(n: int, **first: Any) -> Rows:
+    rows = [
+        {"interview_id": f"I{k}", "interviewer_employee_id": "E1", "interviewer_employee_sk": 7}
+        for k in range(n)
+    ]
+    rows[0] = {**rows[0], **first}
+    return rows
+
+
+def test_g_int_02_refuses_feedback_before_the_end(lake: Lake) -> None:
+    publish(lake, {INTERVIEWS: _interviews(3, feedback_latency_hours=0.0)})
+    assert judge(lake, catalog("G-INT-02")) == ("pass", 0.0)
+    publish(lake, {INTERVIEWS: _interviews(3, feedback_latency_hours=-0.5)}, version="t2")
+    assert judge(lake, catalog("G-INT-02")) == ("fail", 1.0)
+
+
+def test_g_int_03_fails_above_a_thousandth_unresolved(lake: Lake) -> None:
+    publish(lake, {INTERVIEWS: _interviews(1000, interviewer_employee_sk=-1)})
+    assert judge(lake, catalog("G-INT-03")) == ("pass", 0.001)  # at the line is still a pass
+    publish(lake, {INTERVIEWS: _interviews(999, interviewer_employee_sk=-1)}, version="t2")
+    status, rate = judge(lake, catalog("G-INT-03"))
+    assert status == "fail" and rate == pytest.approx(1 / 999)
+    assert not catalog("G-INT-03").blocking
+
+
+def _events(sks: Sequence[int | None], bots: int = 0) -> Rows:
+    return [
+        {"event_id": f"e{n}", "requisition_sk": sk, "is_suspected_bot": n < bots}
+        for n, sk in enumerate(sks)
+    ]
+
+
+def test_g_jb_01_counts_only_events_that_name_a_requisition(lake: Lake) -> None:
+    publish(lake, {FACT: _events([-1, *([None] * 2000), *([5] * 999)])})
+    status, rate = judge(lake, catalog("G-JB-01"))  # 1 of 1,000, not of 3,000
+    assert status == "pass" and rate == pytest.approx(0.001)
+    publish(lake, {FACT: _events([-1, -1, *([5] * 998)])}, version="t2")
+    assert judge(lake, catalog("G-JB-01"))[0] == "fail"
+
+
+def test_g_jb_02_warns_above_a_15_percent_bot_share(lake: Lake) -> None:
+    publish(lake, {FACT: _events([None] * 20, bots=3)})
+    assert judge(lake, catalog("G-JB-02")) == ("pass", 0.15)
+    publish(lake, {FACT: _events([None] * 20, bots=4)}, version="t2")
+    assert judge(lake, catalog("G-JB-02")) == ("warn", 0.2)
+
+
+def test_every_check_is_tested_for_teeth() -> None:
+    """A new check gets a case here: the tests above name every id in the catalog."""
+    source = Path(__file__).read_text(encoding="utf-8")
+    generic = {s.id for s in CATALOG if s.type in ("unique", "referential")}
+    named = {n for n in re.findall(r'"([A-Z]+-[A-Z0-9-]+)"', source) if ID.fullmatch(n)}
+    assert {s.id for s in CATALOG} - generic <= named
