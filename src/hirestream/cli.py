@@ -42,7 +42,7 @@ app.add_typer(dq_app, name="dq")
 SILVER_SOURCES = ("scheduling", "jobboard", "ats", "hris")  # SPEC §9.2
 HASHED_SOURCES = ("ats", "hris")  # silver hashes their emails: they need the PII salt
 SILVER_MODES = ("incremental", "bulk")
-DQ_LAYERS = ("silver", "gold")  # the warehouse gate (X-04) comes with the warehouse, T2.12
+DQ_LAYERS = ("silver", "gold", "warehouse")
 
 
 @app.callback()
@@ -578,6 +578,8 @@ def load_warehouse(
         else:
             how = "merged" if t.strategy == "merge" else "replaced"
         typer.echo(f"{t.table}: {how}, {rows} (version {t.version}) · verified")
+    attempts = result.dq_attempts
+    typer.echo(f"dq results: {attempts:,} attempt{'' if attempts == 1 else 's'} loaded")
 
 
 @dq_app.command("run")
@@ -627,8 +629,13 @@ def dq_run(
         specs = tuple(s for s in specs if s.id in wanted)
     started = datetime.now(UTC)
     rid = run_id or f"{started:%Y%m%dT%H%M%SZ}-dq-{secrets.token_hex(2)}"
+    counts = _warehouse_counts() if layer == "warehouse" else None
     spark = build_spark_session(config.spark_settings(app_name=f"dq-{layer}"))
     lake = Lake(spark, config.lake_paths())
+    provided = {}
+    if counts is not None:  # the warehouse gate's input, counted where Spark can't reach
+        frame = spark.createDataFrame(list(counts.items()), tables.PROVIDED["warehouse.counts"])
+        provided["warehouse.counts"] = frame
 
     def window() -> tuple[date, date]:
         found = gold.generator_window(lake)
@@ -642,6 +649,7 @@ def dq_run(
             run_id=rid,
             as_of=moment,
             window=window,
+            provided=provided,
         )
     except (tables.DqInputError, gold.GoldInputError) as exc:
         typer.echo(f"dq run: {exc}", err=True)
@@ -672,6 +680,29 @@ def dq_run(
             err=True,
         )
         raise typer.Exit(code=1)
+
+
+def _warehouse_counts() -> dict[str, int | None]:
+    """Each gold table's rows in the warehouse, for X-04; exits 1 without a warehouse."""
+    import psycopg
+
+    from hirestream.transforms import gold
+    from hirestream.warehouse import connect, load
+
+    dsn = connect.resolve_dsn()
+    if dsn is None:
+        typer.echo(
+            "dq run: no warehouse configured: set HIRESTREAM_WAREHOUSE_DSN, or the WAREHOUSE_DB_* "
+            "keys in .env and run with `uv run --env-file .env`",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            return load.table_counts(conn, gold.TABLES)
+    except psycopg.Error as exc:
+        typer.echo(f"dq run: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 def _dq_report(result: DqRun) -> None:

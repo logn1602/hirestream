@@ -115,3 +115,25 @@ def test_a_date_sums_its_days(tmp_path: Path) -> None:
     write_gold(tmp_path, "dim_date", "v1", [{"date_key": 19700102, "date": date(1970, 1, 2)}])
     found = gold_files.checksum(gold_files.live_table(lake(tmp_path), "dim_date"))
     assert found["date"] == [1, 1]
+
+
+def test_an_empty_partitioned_table_has_no_partitions(tmp_path: Path) -> None:
+    write_gold(tmp_path, "fct_jobboard_event", "v1", [])  # no rows: no folder at all
+    table = gold_files.live_table(lake(tmp_path), "fct_jobboard_event")
+    assert (table.partitions, table.rows, list(gold_files.batches(table))) == ({}, 0, [])
+
+
+def test_a_dq_attempt_reads_as_its_results_and_the_attempt(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    folder = tmp_path / "ops" / "dq_results" / "r1" / "silver" / "a1"
+    folder.mkdir(parents=True)
+    rows = pa.table({"run_id": ["r1"], "check_id": ["S-JB-01"], "status": ["pass"]})
+    pq.write_table(rows, folder / "part-0.parquet")
+    (batch,) = gold_files.dq_results(folder, "a1")
+    assert batch.schema.names == ["run_id", "check_id", "status", "attempt"]
+    assert batch.to_pylist() == [
+        {"run_id": "r1", "check_id": "S-JB-01", "status": "pass", "attempt": "a1"}
+    ]
+    assert list(gold_files.dq_results(tmp_path / "nowhere", "a1")) == []

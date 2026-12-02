@@ -1,7 +1,7 @@
 # DQ: HireStream
 
-Data-quality framework and check catalog (SPEC §12, ADR-0030, ADR-0031). COE-001 adds S-JB-03
-(T5.5).
+Data-quality framework and check catalog (SPEC §12, ADR-0030, ADR-0031, ADR-0033). COE-001 adds
+S-JB-03 (T5.5).
 
 ## Framework
 Decided in ADR-0030; how to run a gate and what each alert means is in RUNBOOK, "DQ alerts".
@@ -32,6 +32,8 @@ Decided in ADR-0030; how to run a gate and what each alert means is in RUNBOOK, 
   - `state.ats_extracts`: each extract's rows and watermarks.
 - **The checks of a run** (S-SCH-02, S-JB-02, S-JB-07, S-HR-05, X-01) judge the silver runs
   whose run id is the gate's, so a pipeline run gives every step one id.
+- **Tables a run is handed** (ADR-0033): `warehouse.counts`, which `dq run --layer warehouse`
+  counts in Postgres, since Spark code can't reach it.
 - **Results** go to `ops/dq_results/<run_id>/<layer>/<attempt>/` (SPEC §12.1's columns), then
   the record `state/dq_runs/<run_id>/<layer>/<attempt>.json` marks them complete. A retried gate
   writes a new attempt; nothing is overwritten. The warehouse's `ops.dq_results` comes in T2.12.
@@ -58,8 +60,7 @@ after dedupe · run 20261202T000000Z-dq-1a2b · docs/RUNBOOK.md#s-jb-01
 - **SNS:** in the cloud, with the monitoring stack that creates the topic (Phase 4).
 
 ## Catalog
-The checks in `config/dq/checks.yaml`: all of SPEC §12.2 but X-04, which comes with the warehouse
-(T2.12). S-JB-03 is reserved until COE-001.
+The checks in `config/dq/checks.yaml`: all of SPEC §12.2. S-JB-03 is reserved until COE-001.
 
 | ID | Layer | Table | Check | Severity | Blocking | RUNBOOK |
 |---|---|---|---|---|---|---|
@@ -103,6 +104,7 @@ The checks in `config/dq/checks.yaml`: all of SPEC §12.2 but X-04, which comes 
 | G-INT-03 | gold | `gold.fct_interview` | at most 0.1% of interviewer keys are unresolved (-1) | error | no | [G-INT-03](RUNBOOK.md#g-int-03) |
 | G-JB-01 | gold | `gold.fct_jobboard_event` | at most 0.1% of the events that name a requisition leave it unresolved (-1) | error | no | [G-JB-01](RUNBOOK.md#g-jb-01) |
 | G-JB-02 | gold | `gold.fct_jobboard_event` | at most 15% of events come from suspected bots | warn | no | [G-JB-02](RUNBOOK.md#g-jb-02) |
+| X-04 | warehouse | `warehouse.counts` | every gold table has as many rows in the warehouse as in its Parquet | error | yes | [X-04](RUNBOOK.md#x-04) |
 
 ## Quarantine reason codes
 | Code | Meaning | Source |

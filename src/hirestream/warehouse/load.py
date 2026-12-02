@@ -73,6 +73,7 @@ class Run:
     run_id: str
     tables: tuple[TableLoad, ...]
     started_at: datetime
+    dq_attempts: int = 0  # the DQ attempts loaded into ops.dq_results
 
 
 def strategy(name: str) -> Strategy:
@@ -111,7 +112,61 @@ def load(
     started = clock()
     apply_ddl(conn)
     found = [_load_table(conn, lake, name, run_id, full, clock) for name in tables]
-    return Run(run_id, tuple(found), started)
+    return Run(run_id, tuple(found), started, load_dq_results(conn, lake))
+
+
+def table_counts(conn: psycopg.Connection[Any], names: Iterable[str]) -> dict[str, int | None]:
+    """Each gold table's rows in the warehouse; None for a table it doesn't have (X-04)."""
+    found: dict[str, int | None] = {}
+    for name in names:
+        exists = conn.execute("SELECT to_regclass(%s)", (f"gold.{name}",)).fetchone()
+        if exists is None or exists[0] is None:
+            found[name] = None
+            continue
+        row = conn.execute(sql.SQL("SELECT count(*) FROM {}").format(_gold(name))).fetchone()
+        found[name] = int(row[0]) if row else 0
+    return found
+
+
+DQ_RUNS: Final = "state/dq_runs"
+DQ_COLUMNS: Final = (  # ops.dq_results' columns, in the lake's results' order, then the attempt
+    "run_id",
+    "check_id",
+    "layer",
+    "table_name",
+    "partition_value",
+    "status",
+    "observed_value",
+    "threshold",
+    "violations_sample",
+    "executed_at",
+    "attempt",
+)
+
+
+def load_dq_results(conn: psycopg.Connection[Any], lake: LocalLake) -> int:
+    """Every DQ attempt the lake recorded and the warehouse doesn't have, each in a transaction
+    of its own; returns the attempts loaded. An attempt is complete once its record exists
+    (ADR-0030), so only recorded attempts load, and each loads once."""
+    folder = lake.path(DQ_RUNS)
+    records = sorted(folder.glob("*/*/*.json")) if folder.is_dir() else []
+    held = {
+        tuple(r) for r in conn.execute("SELECT DISTINCT run_id, layer, attempt FROM ops.dq_results")
+    }
+    loaded = 0
+    for path in records:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        key = (record["run_id"], record["layer"], record["attempt"])
+        if key in held:
+            continue
+        results = gold_files.dq_results(lake.path(record["results"]), record["attempt"])
+        columns = sql.SQL(", ").join(sql.Identifier(c) for c in DQ_COLUMNS)
+        copy = sql.SQL("COPY ops.dq_results ({}) FROM STDIN WITH (FORMAT csv)").format(columns)
+        with conn.transaction(), conn.cursor() as cur, cur.copy(copy) as out:
+            for batch in results:
+                out.write(gold_files.csv(batch))
+        loaded += 1
+    return loaded
 
 
 def apply_ddl(conn: psycopg.Connection[Any], folder: Path = DDL) -> None:

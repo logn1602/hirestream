@@ -428,10 +428,14 @@ with pyarrow, so it needs no Spark and no salt, only the lake and the warehouse'
 - **"no live version":** build gold first (`run gold`).
 - **"no warehouse configured":** set the keys in `.env` (`.env.example` lists them) and run with
   `--env-file .env`, or set `HIRESTREAM_WAREHOUSE_DSN`.
+- **DQ results:** each load also copies every DQ attempt the lake recorded and the warehouse
+  lacks into `ops.dq_results` ("dq results: N attempts loaded"). A gate's result arrives at the
+  next load.
 - **State in the warehouse:**
   - `ops.load_state`: per table and partition, the gold version and the fingerprint of the
     files loaded;
-  - `ops.load_audit`: one row per table per load attempt, with what was loaded and the checksum.
+  - `ops.load_audit`: one row per table per load attempt, with what was loaded and the checksum;
+  - `ops.dq_results`: every DQ result, by run, layer and attempt.
 
 ### PII salt (ADR-0022)
 `HIRESTREAM_PII_SALT` keys every `email_hash`. Set it once per lake and never change it.
@@ -468,7 +472,11 @@ its check's section below.
   ```bash
   uv run hirestream dq run --layer silver --as-of 2026-01-01T00:00:00Z
   uv run hirestream dq run --layer gold --as-of 2026-01-01T00:00:00Z
+  uv run --env-file .env hirestream dq run --layer warehouse --as-of 2026-01-01T00:00:00Z
   ```
+
+  - The warehouse gate counts the warehouse's gold tables first, so it needs the warehouse's
+    keys (`--env-file .env`) as the load does (ADR-0033).
 
   - The logical date is the day before `--as-of`'s UTC date. `--as-of` defaults to now, to the
     hour; for a backfilled lake, give the day after `sim_end` (dev: `2026-01-01T00:00:00Z`).
@@ -687,6 +695,18 @@ An external hire who started a week or more before the logical date is in the HR
   an employee with that `ats_candidate_id`. A no-start isn't a hire, so it is left out.
 - **Usual causes:** the HRIS export lags, or the hire's `ats_candidate_id` was never set.
 - **Do:** look the candidate up in `silver.hris_snapshots`.
+
+### X-04
+Every gold table has as many rows in the warehouse as in its Parquet (blocking; the warehouse
+gate).
+- **Means:** per table, the warehouse's count (`left`) against gold's live version (`right`). A
+  table the warehouse lacks counts as 0.
+- **Usual causes:** something wrote to or deleted from the warehouse outside the load; a load
+  that failed for one table, which kept its old rows while gold moved on; or a table never
+  loaded. A load skips tables whose files are unchanged, so this gate is what catches drift
+  in them.
+- **Do:** look at the table's latest rows in `ops.load_audit`. Reload it in full:
+  `uv run --env-file .env hirestream load --target postgres --tables <table> --full`.
 
 ### G-EMP-01
 Exactly one current version per employee in `gold.dim_employee` (blocking).

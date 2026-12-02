@@ -215,3 +215,49 @@ def test_the_load_command_says_what_it_did(
     again = plain(runner.invoke(app, [*args, "c2"]).output)
     assert f"{BOARD}: unchanged, 4 rows (version v1)" in again
     assert out.index("dim_source_channel") < out.index(BOARD)  # gold's order, whatever was asked
+
+
+def test_the_warehouse_gate_and_its_results_reach_the_warehouse(
+    tmp_path: Path, fresh_db: str, monkeypatch: pytest.MonkeyPatch, spark: Any
+) -> None:
+    """X-04 counts the warehouse against gold's Parquet, and the next load brings its result
+    into ops.dq_results (ADR-0033)."""
+    from hirestream.cli import app
+    from hirestream.config import PipelineConfig, SparkConfig
+    from hirestream.transforms import gold
+    from tests.cli import cli_runner, plain
+
+    for name in gold.TABLES:
+        write_gold(tmp_path, name, "v1", [])
+    write_gold(tmp_path, "dim_date", "v1", [{"date_key": 1}, {"date_key": 2}])
+    checks = Path(__file__).parents[2] / "config" / "dq" / "checks.yaml"
+    config = PipelineConfig(
+        env="local",
+        lake_root=str(tmp_path),
+        dq_checks=checks,
+        spark=SparkConfig(master="local[2]", shuffle_partitions=2),
+    )
+    monkeypatch.setattr("hirestream.config.load_pipeline_config", lambda: config)
+    monkeypatch.setenv("HIRESTREAM_WAREHOUSE_DSN", fresh_db)
+    monkeypatch.delenv("HIRESTREAM_SLACK_WEBHOOK", raising=False)
+    runner = cli_runner()
+    first = runner.invoke(app, ["load", "--run-id", "l1"])
+    assert first.exit_code == 0, first.output
+    assert "dq results: 0 attempts loaded" in plain(first.output)
+    gate = ["dq", "run", "--layer", "warehouse", "--as-of", "2025-03-02T00:00:00Z", "--run-id"]
+    passed = runner.invoke(app, [*gate, "w1"])
+    assert passed.exit_code == 0, passed.output
+    assert "X-04 warehouse.counts: pass 0 (threshold 0)" in plain(passed.output)
+    second = runner.invoke(app, ["load", "--run-id", "l2"])
+    assert "dq results: 1 attempt loaded" in plain(second.output)
+    with psycopg.connect(fresh_db, autocommit=True) as conn:
+        found = select(
+            conn, "SELECT run_id, layer, check_id, status, observed_value FROM ops.dq_results"
+        )
+        conn.execute(b"DELETE FROM gold.dim_date WHERE date_key = 1")
+    assert found == [("w1", "warehouse", "X-04", "pass", 0.0)]
+    failed = runner.invoke(app, [*gate, "w2"])
+    assert failed.exit_code == 1
+    assert "X-04 warehouse.counts: fail 1 (threshold 0)" in plain(failed.output)
+    third = runner.invoke(app, ["load", "--run-id", "l3"])
+    assert "dq results: 1 attempt loaded" in plain(third.output)  # w2's, failure included
