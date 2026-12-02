@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -83,10 +84,10 @@ def story(spark: SparkSession, tmp_path_factory: pytest.TempPathFactory) -> Stor
     daily: dict[str, list[tuple[Any, ...]]] = {}
     files: dict[str, dict[int, set[str]]] = {}
 
-    def step(run_id: str, mode: gold.GoldMode = "incremental") -> None:
+    def step(run_id: str, mode: gold.GoldMode = "incremental", days: int = 0) -> None:
         context = RunContext(run_id, STARTED)
         runs[run_id] = gold.run(
-            lake, context, tables=TABLES, mode=mode, as_of=STARTED, reprocess_days=0
+            lake, context, tables=TABLES, mode=mode, as_of=STARTED, reprocess_days=days
         )
         for table, out in ((fct_jobboard_event, events), (agg_jobboard_req_daily, daily)):
             live = versions.live(lake, gold.pointer(table.TABLE))
@@ -108,6 +109,9 @@ def story(spark: SparkSession, tmp_path_factory: pytest.TempPathFactory) -> Stor
     board(lake, "b2", "incremental", hour(5, 0))
     step("g2")
     step("g3", mode="full")
+    step("g4", days=1)  # nothing new from silver: the trailing day alone
+    board(lake, "b3", "bulk", hour(5, 0))  # silver rebuilt: a new version of it
+    step("g5")
     return Story(runs, events, daily, files)
 
 
@@ -146,3 +150,33 @@ def test_the_daily_view_counts_each_day(story: Story) -> None:
     assert (day2["views"], day2["unique_visitors"], day2["internal_views"]) == (5, 2, 2)
     day3 = dict(zip(names, by_day[20250303], strict=True))
     assert (day3["views"], day3["unique_visitors"]) == (5, 2)
+
+
+def test_the_trailing_window_rewrites_the_newest_date(story: Story) -> None:
+    fourth = story.runs["g4"].tables[fct_jobboard_event.TABLE]
+    assert (fourth.version, fourth.published) == ("g3", False)
+    assert notes(story, "g4")["dates_rewritten"] == 1  # 2025-03-04, silver's newest
+    assert story.events["g4"] == story.events["g3"]
+
+
+def test_a_new_silver_version_builds_a_new_version(story: Story) -> None:
+    fifth = story.runs["g5"].tables[fct_jobboard_event.TABLE]
+    assert (fifth.version, fifth.published, notes(story, "g5")["full"]) == ("g5", True, True)
+    assert notes(story, "g5")["silver_version"] == "b3"
+    assert story.events["g5"] == story.events["g4"]
+
+
+def test_each_table_needs_its_inputs(spark: SparkSession, tmp_path: Path) -> None:
+    lake = Lake(spark, LakePaths.from_root(tmp_path))
+    put_snapshot(lake, date(2025, 3, 1), [employee(date(2025, 3, 1), "E1")])
+    silver_hris.run(lake, TEST_KEY, RunContext("h1", STARTED), mode="bulk", as_of=hour(1, 0))
+
+    def build(run_id: str, table: str) -> None:
+        context = RunContext(run_id, STARTED)
+        gold.run(lake, context, tables=[table], as_of=STARTED, reprocess_days=0)
+
+    build("d1", "dim_employee")
+    with pytest.raises(gold.GoldInputError, match="no jobboard silver yet"):
+        build("x1", fct_jobboard_event.TABLE)
+    with pytest.raises(gold.GoldInputError, match="no fct_jobboard_event yet"):
+        build("x2", agg_jobboard_req_daily.TABLE)
