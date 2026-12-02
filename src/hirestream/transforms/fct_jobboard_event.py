@@ -72,9 +72,15 @@ SCHEMA: Final = StructType(
 )
 
 
-def build(events: DataFrame, employees: DataFrame, requisitions: DataFrame) -> DataFrame:
+def build(
+    events: DataFrame, employees: DataFrame, requisitions: DataFrame, tasks: int | None = None
+) -> DataFrame:
     """Every event of `events` (job board silver, already narrowed to the dates to rebuild)
-    with its keys and bot flags. `employees` is the live dim_employee."""
+    with its keys and bot flags. `employees` is the live dim_employee. `tasks` spreads the
+    visitor-day windows over that many tasks, about one per date: the session's few shuffle
+    partitions would each sort dozens of dates at once (ADR-0029)."""
+    if tasks is not None:
+        events = events.repartition(tasks, "visitor_id", "event_date")
     day = Window.partitionBy("visitor_id", "event_date")
     viewing = F.col("event_type") == "job_view"
     job_page = (F.col("event_type") == "page_view") & (F.col("page_type") == "job_detail")

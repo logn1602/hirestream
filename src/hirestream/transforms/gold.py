@@ -157,6 +157,8 @@ class _Inputs:
     _jobboard: JobboardInputs | None = None
     # A partitioned table's dates to rewrite in its live version; absent: a new version.
     in_place: dict[str, Sequence[date]] = field(default_factory=dict)
+    # A partitioned table's write tasks, about one per partition (ADR-0023, ADR-0029).
+    write_tasks: dict[str, int] = field(default_factory=dict)
 
     @property
     def window(self) -> Window:
@@ -375,6 +377,9 @@ def _jobboard_events(i: _Inputs) -> DataFrame:
     root = lake.paths.silver(silver_jobboard.TABLE)
     events = lake.read_parquet(i.jobboard.version.key(root), silver_jobboard.JOBBOARD_EVENTS_SCHEMA)
     dates = _jobboard_plan(i, versions.live(lake, pointer(table)))
+    every = {d for days in i.jobboard.touched.values() for d in days}  # silver's dates
+    tasks = max(1, len(every if dates is None else dates))
+    i.write_tasks[table] = tasks
     if dates is not None:
         events = events.where(F.col(silver_jobboard.PARTITION).isin(list(dates)))
         i.in_place[table] = dates
@@ -385,7 +390,7 @@ def _jobboard_events(i: _Inputs) -> DataFrame:
         "runs": {"jobboard": seen},  # the silver runs this build has seen
         "silver_version": i.jobboard.version.name,
     }
-    return fct_jobboard_event.build(events, employees, i.ats_table("requisitions"))
+    return fct_jobboard_event.build(events, employees, i.ats_table("requisitions"), tasks)
 
 
 def _jobboard_plan(i: _Inputs, live: versions.Version | None) -> list[date] | None:
@@ -633,7 +638,10 @@ def _build(lake: Lake, table: GoldTable, inputs: _Inputs, run_id: str) -> TableR
     version = versions.target(lake, [root], run_id, live, new=True)
     key = version.key(root)
     partitions = [table.partition_by] if table.partition_by else []
-    rows = lake.write_table(frame, key, partition_by=partitions, sort_by=list(table.sort_by))
+    tasks = inputs.write_tasks.pop(table.name, None)
+    rows = lake.write_table(
+        frame, key, partition_by=partitions, sort_by=list(table.sort_by), tasks=tasks
+    )
     written = lake.read_parquet(key, table.schema)
     notes = dict(inputs.after_write.pop(table.name, _no_notes)(written))
     notes.update(table.check(written) or {})
@@ -651,7 +659,10 @@ def _rewrite_in_place(
     writes the same files. Nothing is published: the live version stays live."""
     assert table.partition_by is not None
     key = live.key(lake.paths.gold(table.name))
-    lake.write_partitioned(frame, key, [table.partition_by], sort_by=list(table.sort_by))
+    tasks = inputs.write_tasks.pop(table.name, None)
+    lake.write_partitioned(
+        frame, key, [table.partition_by], sort_by=list(table.sort_by), tasks=tasks
+    )
     written = lake.read_parquet(key, table.schema)
     notes = dict(inputs.after_write.pop(table.name, _no_notes)(written))
     notes.update(table.check(written) or {})

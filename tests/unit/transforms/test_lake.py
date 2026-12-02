@@ -435,3 +435,17 @@ def test_write_table_of_no_rows_counts_zero(spark: SparkSession, lake: Lake) -> 
     assert lake.write_table(empty, "silver/none", sort_by=["id"]) == 0
     assert lake.write_table(empty, "silver/none_parted", partition_by=["d"], sort_by=["id"]) == 0
     assert lake.read_parquet("silver/none_parted", schema).count() == 0
+
+
+def test_write_table_over_more_tasks_keeps_the_layout(spark: SparkSession, lake: Lake) -> None:
+    key = lake.paths.silver("events")
+    days = [date(2026, 1, d) for d in range(1, 8)]
+    rows = [(f"e{d.day}{n}", n, d) for d in days for n in (2, 1)]
+    written = lake.write_table(
+        spark.createDataFrame(rows, TABLE), key, ["event_date"], ["event_id"], tasks=20
+    )
+    files = [f.key for f in lake.list_files(key)]
+    assert written == len(rows)
+    assert [k.split("/")[2] for k in files] == [f"event_date={d}" for d in days]  # one file each
+    part = spark.read.parquet(lake.paths.uri(files[0]))
+    assert [r.event_id for r in part.collect()] == ["e11", "e12"]  # sorted within the file
