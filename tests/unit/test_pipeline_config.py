@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from hirestream.config import PipelineConfigError, load_pii_key, load_pipeline_config
+from hirestream.generator.config import load_config
 
 REPO_CONFIG = Path(__file__).parents[2] / "config" / "pipeline"
 
@@ -96,3 +97,16 @@ def test_unusable_salts_stop_the_run(environ: dict[str, str], message: str) -> N
         load_pii_key(environ)
     assert "secrets.token_hex(32)" in str(caught.value)
     assert "short-salt" not in str(caught.value)  # a message never repeats the salt
+
+
+@pytest.mark.parametrize("env", ["local", "cloud"])
+def test_the_interviewer_soft_cap_is_the_schedulers(env: str) -> None:
+    """fct_interview's `is_overloaded` and the generator's HT1 labels must use one cap."""
+    environ = {"HIRESTREAM_LAKE_ROOT": "s3a://bucket"} if env == "cloud" else {}
+    config = load_pipeline_config(env, config_dir=REPO_CONFIG, environ=environ)
+    base = Path(__file__).parents[2] / "config" / "generator" / "base.yaml"
+    generator = load_config(base, "dev")
+    assert (
+        config.interviewer_weekly_soft_cap
+        == generator.scheduling.interviewer_selection.weekly_soft_cap
+    )
