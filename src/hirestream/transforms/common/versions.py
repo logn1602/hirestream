@@ -22,14 +22,26 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final, Protocol
 
 from pyspark.sql import DataFrame
 from pyspark.sql.types import StructType
 
-from hirestream.transforms.common.lake import Lake
+from hirestream.transforms.common.lake import Lake, LakePaths
 
 PREFIX: Final = "_v_"
+
+
+class Pointers(Protocol):
+    """What finding a live version reads: a Spark job's `Lake`, or the warehouse load's plain
+    view of a local lake, which reads gold without starting Spark (ADR-0032)."""
+
+    @property
+    def paths(self) -> LakePaths: ...
+
+    def exists(self, key: str) -> bool: ...
+
+    def read_json(self, key: str) -> Any: ...
 
 
 class VersionConflictError(RuntimeError):
@@ -52,11 +64,11 @@ class Version:
         return f"{root}/{PREFIX}{self.name}"
 
 
-def pointer_key(lake: Lake, source: str) -> str:
+def pointer_key(lake: Pointers, source: str) -> str:
     return lake.paths.state("current", f"{source}.json")
 
 
-def live(lake: Lake, source: str) -> Version | None:
+def live(lake: Pointers, source: str) -> Version | None:
     """The source's live version; None before its first publish."""
     key = pointer_key(lake, source)
     if not lake.exists(key):
@@ -64,7 +76,7 @@ def live(lake: Lake, source: str) -> Version | None:
     return Version(str(lake.read_json(key)["version"]))
 
 
-def live_key(lake: Lake, source: str, root: str) -> str | None:
+def live_key(lake: Pointers, source: str, root: str) -> str | None:
     """`root`'s folder in the source's live version, the only place to read it from."""
     current = live(lake, source)
     return None if current is None else current.key(root)
