@@ -153,3 +153,29 @@ def test_a_table_is_read_from_its_live_version_only(lake: Lake) -> None:
     publish(lake, {BOARD: [{"event_id": "a"}]})
     assert tables.is_live(lake, BOARD) and not tables.is_live(lake, "gold.fct_interview")
     assert [r.event_id for r in tables.read(lake, BOARD).collect()] == ["a"]
+
+
+def test_a_gate_is_handed_what_it_cant_read_itself(lake: Lake) -> None:
+    counts = spec(
+        "X-04",
+        "reconciliation",
+        {"sql": "SELECT rows AS left, 3 AS right FROM warehouse_counts"},
+        layer="warehouse",
+        table="warehouse.counts",
+    )
+    frame = lake.spark.createDataFrame([("dim_date", 3)], tables.PROVIDED["warehouse.counts"])
+    found = runner.run(
+        lake,
+        [counts],
+        layer="warehouse",
+        run_id="w1",
+        as_of=AS_OF,
+        window=window,
+        clock=ticking(),
+        provided={"warehouse.counts": frame},
+    )
+    assert [(r.spec.id, r.status, r.observed) for r in found.results] == [("X-04", "pass", 0.0)]
+    with pytest.raises(tables.DqInputError, match=re.escape("no live version of warehouse.counts")):
+        runner.run(lake, [counts], layer="warehouse", run_id="w2", as_of=AS_OF, window=window)
+    with pytest.raises(tables.DqInputError, match="comes from the warehouse"):
+        tables.read(lake, "warehouse.counts")

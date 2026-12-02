@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import functools
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, Final
@@ -51,20 +51,22 @@ def run(
     as_of: datetime,
     window: Callable[[], tuple[date, date]],
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    provided: Mapping[str, DataFrame] | None = None,
 ) -> DqRun:
-    """Run `specs`' checks of `layer` against the live tables. Raises DqInputError, before any
-    check runs, if a table they read has no live version: a gate with missing inputs has nothing
-    to pass."""
+    """Run `specs`' checks of `layer` against the live tables, and any tables the caller
+    `provided` (the warehouse's counts). Raises DqInputError, before any check runs, if a table
+    they read is neither live nor provided: a gate with missing inputs has nothing to pass."""
+    provided = {} if provided is None else provided
     chosen = [s for s in specs if s.layer == layer]
     needed = dict.fromkeys(name for s in chosen for name in s.reads)
-    if missing := [name for name in needed if not tables.is_live(lake, name)]:
+    if missing := [n for n in needed if n not in provided and not tables.is_live(lake, n)]:
         them = "it" if len(missing) == 1 else "them"
         raise tables.DqInputError(
             f"no live version of {', '.join(missing)}: build {them} before checking the gate"
         )
     started = clock()
     attempt = started.astimezone(UTC).strftime(ATTEMPT_FORMAT)
-    ctx = checks.Context(lake, as_of, functools.cache(window), run_id)
+    ctx = checks.Context(lake, as_of, functools.cache(window), run_id, provided)
     results = []
     for spec in chosen:
         outcome = checks.measure(spec, ctx.read(spec.table), ctx)

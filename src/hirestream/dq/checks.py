@@ -53,6 +53,7 @@ class Context:
     as_of: datetime
     window: Callable[[], tuple[date, date]]  # (sim_start, sim_end)
     run_id: str = ""
+    provided: Mapping[str, DataFrame] = field(default_factory=dict)  # e.g. warehouse.counts
     _read: dict[str, DataFrame] = field(default_factory=dict, compare=False, repr=False)
 
     @property
@@ -64,6 +65,8 @@ class Context:
     def read(self, name: str) -> DataFrame:
         """`name` as `tables.read` gives it, read once per run: a table made from records is
         built from them, and every check of the run sees the same rows."""
+        if name in self.provided:
+            return self.provided[name]
         if name not in self._read:
             self._read[name] = tables.read(self.lake, name)
         return self._read[name]
