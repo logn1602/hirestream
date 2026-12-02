@@ -13,7 +13,9 @@ in full from the live ATS silver version each run, which takes seconds and equal
 incremental update would give, since SCD1 keeps no history. dim_employee (SCD2) keeps history, so
 an incremental run reprocesses it from the earliest snapshot date HRIS silver rebuilt since its
 last build, or the trailing `reprocess_days`, whichever is earlier (SPEC §10.5, ADR-0026).
-fct_employee_movement is rebuilt from the live dim_employee each run.
+fct_employee_movement is rebuilt from the live dim_employee each run. fct_application_pipeline
+recomputes the applications that silver's touched dates name since its last build, or every
+one after a full extract, and merges them into its previous version (ADR-0027).
 
 Before publishing, a dimension must have unique surrogate keys, and the unknown key must belong to
 its unknown member alone, the one row with no natural key: a real row keyed -1 would otherwise
@@ -37,9 +39,11 @@ from hirestream.transforms import (
     dim_employee,
     dim_requisition,
     dim_source_channel,
+    fct_application_pipeline,
     fct_employee_movement,
     silver_ats,
     silver_hris,
+    silver_scheduling,
 )
 from hirestream.transforms.common import keys, versions
 from hirestream.transforms.common.ats import EXTRACT_TS_FORMAT, ExtractRecord
@@ -97,6 +101,24 @@ class HrisInputs:
         return max((d for days in self.touched.values() for d in days), default=None)
 
 
+@dataclass(frozen=True)
+class SchedulingInputs:
+    """The scheduling silver version the pipeline reads, and the event dates each silver run
+    rebuilt."""
+
+    version: versions.Version
+    touched: Mapping[str, tuple[date, ...]]  # silver run id -> the event dates it rebuilt
+
+
+@dataclass(frozen=True)
+class AtsTouched:
+    """One ATS silver run's touched file (ADR-0022 §4): per source table, the UTC dates of
+    the rows from new extracts, and whether the baseline changed."""
+
+    dates: Mapping[str, tuple[date, ...]]  # source table, e.g. offers -> dates
+    baseline_changed: bool
+
+
 @dataclass
 class _Inputs:
     """What tables are built from, resolved the first time a table needs it."""
@@ -105,11 +127,14 @@ class _Inputs:
     given_window: Window | None
     mode: GoldMode = "incremental"
     reprocess_days: int = 0
-    # What a build learns only once its table is written (an observed count), for the record.
-    after_write: dict[str, Callable[[], Mapping[str, Any]]] = field(default_factory=dict)
+    run_id: str = ""  # stamped on the rows a fact's merge changes
+    # Run on a table's written version, for the record: what a build learns only once it is
+    # written (an observed count, or a count of the rows it wrote).
+    after_write: dict[str, Callable[[DataFrame], Mapping[str, Any]]] = field(default_factory=dict)
     _window: Window | None = None
     _ats: AtsInputs | None = None
     _hris: HrisInputs | None = None
+    _scheduling: SchedulingInputs | None = None
 
     @property
     def window(self) -> Window:
@@ -129,6 +154,17 @@ class _Inputs:
             self._hris = hris_inputs(self.lake)
         return self._hris
 
+    @property
+    def scheduling(self) -> SchedulingInputs:
+        if self._scheduling is None:
+            self._scheduling = scheduling_inputs(self.lake)
+        return self._scheduling
+
+    def events(self) -> DataFrame:
+        root = self.lake.paths.silver(silver_scheduling.TABLE)
+        key = self.scheduling.version.key(root)
+        return self.lake.read_parquet(key, silver_scheduling.SCHEDULING_EVENTS_SCHEMA)
+
     def ats_table(self, table: str) -> DataFrame:
         name = silver_ats.SILVER_TABLES[table]
         key = self.ats.version.key(self.lake.paths.silver(name))
@@ -140,7 +176,7 @@ class GoldTable:
     name: str
     schema: StructType
     build: Callable[[_Inputs], DataFrame]
-    reads: tuple[str, ...]  # what it is built from: "window", "ats", "hris"
+    reads: tuple[str, ...]  # what it is built from: "window", "ats", "hris", "scheduling"
     sort_by: tuple[str, ...]  # the written rows' order, so a rebuild writes the same file
     # Run on the written version before it is published; what it returns goes into the record.
     check: Callable[[DataFrame], Mapping[str, Any] | None]
@@ -171,7 +207,7 @@ def _employees(i: _Inputs) -> DataFrame:
     snapshots = i.lake.read_parquet(i.hris.version.key(root), silver_hris.SCHEMA)
     previous, since = _employee_baseline(i)
     built = dim_employee.build(snapshots, previous=previous, since=since)
-    i.after_write[dim_employee.TABLE] = lambda: {
+    i.after_write[dim_employee.TABLE] = lambda _written: {
         "since": None if since is None else since.isoformat(),
         "clamped_effective_dates": int(built.clamped.get["clamped"]),
     }
@@ -213,8 +249,92 @@ def _movements(i: _Inputs) -> DataFrame:
     hires = fct_employee_movement.internal_hires(
         i.ats_table("applications"), i.ats_table("offers"), i.ats_table("candidates")
     )
-    i.after_write[fct_employee_movement.TABLE] = lambda: {"dim_employee": live.name}
+    i.after_write[fct_employee_movement.TABLE] = lambda _written: {"dim_employee": live.name}
     return fct_employee_movement.build(employees, hires, i.window.sim_start)
+
+
+def _pipeline(i: _Inputs) -> DataFrame:
+    """fct_application_pipeline: the touched applications recomputed and merged into the
+    previous version, or every application (ADR-0027)."""
+    lake, table = i.lake, fct_application_pipeline.TABLE
+    apps = i.ats_table("applications")
+    changes = i.ats_table("application_stage_changes")
+    offers = i.ats_table("offers")
+    candidates, requisitions = i.ats_table("candidates"), i.ats_table("requisitions")
+    events = i.events()
+    channels = [name for name, _ in dim_source_channel.CHANNELS]
+    live = versions.live(lake, pointer(table))
+    previous = (
+        None
+        if live is None
+        else lake.read_parquet(live.key(lake.paths.gold(table)), fct_application_pipeline.SCHEMA)
+    )
+    ats = ats_touched(lake)
+    plan = _pipeline_plan(i, live, ats)
+    touched = None
+    if plan is not None:
+        touched = fct_application_pipeline.touched_applications(
+            apps, changes, offers, candidates, requisitions, events, *plan
+        )
+        key = fct_application_pipeline.KEY
+        apps, changes, offers = (
+            df.join(touched, key, "left_semi") for df in (apps, changes, offers)
+        )
+    rows = fct_application_pipeline.build(
+        apps, changes, offers, candidates, requisitions, events, channels
+    )
+    seen = {"ats": sorted(ats), "scheduling": sorted(i.scheduling.touched)}
+    stamp = F.col(fct_application_pipeline.UPDATED_RUN) == F.lit(i.run_id)
+    # Counted from what was written, not observed during the build: Spark prunes the plan of
+    # an empty build, and an observation on it then holds no row at all.
+    i.after_write[table] = lambda written: {
+        "full": touched is None,
+        "recomputed": (written if touched is None else touched).count(),
+        "updated": written.where(stamp).count(),
+        "runs": seen,  # the silver runs this build has seen: the next one starts after them
+    }
+    return fct_application_pipeline.merge(rows, previous, touched, i.run_id)
+
+
+def _pipeline_plan(
+    i: _Inputs, live: versions.Version | None, ats: Mapping[str, AtsTouched]
+) -> tuple[Mapping[str, Sequence[date]], Sequence[date]] | None:
+    """What an incremental pipeline build recomputes: per ATS source table, and for scheduling,
+    the dates touched by silver runs the live version's build hasn't seen, plus each source's
+    trailing `reprocess_days`. None means every application: asked for, a first build, a live
+    version whose run left no record of what it saw, or a new ATS baseline (rows may be gone)."""
+    lake = i.lake
+    if i.mode == "full" or live is None or not lake.exists(record_key(lake, live.name)):
+        return None
+    entry = lake.read_json(record_key(lake, live.name))["tables"].get(
+        fct_application_pipeline.TABLE
+    )
+    if entry is None or "runs" not in entry:
+        return None
+    seen_ats, seen_events = set(entry["runs"]["ats"]), set(entry["runs"]["scheduling"])
+    new = [t for run, t in ats.items() if run not in seen_ats]
+    if any(t.baseline_changed for t in new):
+        return None
+    tables: dict[str, set[date]] = {name: set() for name in silver_ats.SILVER_TABLES}
+    for touched in new:
+        for name, days in touched.dates.items():
+            tables[name].update(days)
+    touched_events = i.scheduling.touched
+    event_dates = {
+        d for run, days in touched_events.items() if run not in seen_events for d in days
+    }
+    if i.reprocess_days:
+        span = range(i.reprocess_days)
+        newest = max(
+            (d for t in ats.values() for days in t.dates.values() for d in days), default=None
+        )
+        if newest is not None:
+            for wanted in tables.values():
+                wanted.update(newest - timedelta(days=k) for k in span)
+        latest = max((d for days in touched_events.values() for d in days), default=None)
+        if latest is not None:
+            event_dates.update(latest - timedelta(days=k) for k in span)
+    return {name: sorted(days) for name, days in tables.items()}, sorted(event_dates)
 
 
 TABLES: Final[Mapping[str, GoldTable]] = {
@@ -244,6 +364,14 @@ TABLES: Final[Mapping[str, GoldTable]] = {
             reads=("window", "ats"),
             sort_by=("employee_id", "movement_date_key", "movement_type"),
             check=lambda df: check_movements(df),
+        ),
+        GoldTable(
+            name=fct_application_pipeline.TABLE,
+            schema=fct_application_pipeline.SCHEMA,
+            build=_pipeline,
+            reads=("ats", "scheduling"),
+            sort_by=(fct_application_pipeline.KEY,),
+            check=lambda df: check_pipeline(df),
         ),
     )
 }
@@ -297,7 +425,7 @@ def run(
             if n in recorded
         }
         return GoldRun(run_context.run_id, skipped=True, tables=done, record=record)
-    inputs = _Inputs(lake, window, mode, reprocess_days)
+    inputs = _Inputs(lake, window, mode, reprocess_days, run_context.run_id)
     results = {name: _build(lake, TABLES[name], inputs, run_context.run_id) for name in names}
     reads = {r for name in names for r in TABLES[name].reads}
     record = {
@@ -328,6 +456,9 @@ def run(
             "hris": None
             if "hris" not in reads
             else {"version": inputs.hris.version.name, "runs": sorted(inputs.hris.touched)},
+            "scheduling": None
+            if "scheduling" not in reads
+            else {"version": inputs.scheduling.version.name},
         },
     }
     lake.write_new_json(committed, record)  # what the run built, once every table is published
@@ -353,11 +484,16 @@ def _build(lake: Lake, table: GoldTable, inputs: _Inputs, run_id: str) -> TableR
     version = versions.target(lake, [root], run_id, live, new=True)
     key = version.key(root)
     rows = lake.write_table(table.build(inputs), key, sort_by=list(table.sort_by))
-    notes = dict(inputs.after_write.pop(table.name, dict)())
-    notes.update(table.check(lake.read_parquet(key, table.schema)) or {})
+    written = lake.read_parquet(key, table.schema)
+    notes = dict(inputs.after_write.pop(table.name, _no_notes)(written))
+    notes.update(table.check(written) or {})
     versions.publish(lake, pointer(table.name), version, replacing=live)
     versions.prune(lake, [root], keep=(version, live))
     return TableResult(version.name, rows, published=True, notes=notes)
+
+
+def _no_notes(_written: DataFrame) -> Mapping[str, Any]:
+    return {}
 
 
 def check_keys(df: DataFrame, table: str, key: str, natural: str) -> None:
@@ -404,6 +540,54 @@ def check_movements(df: DataFrame) -> Mapping[str, Any]:
     if bad := sum(b for _, b in found.values()):
         raise GoldKeyError(f"{fct_employee_movement.TABLE}: {bad} row(s) have no to_employee_sk")
     return {"movement_types": {t: found[t][0] for t in fct_employee_movement.TYPES if t in found}}
+
+
+def check_pipeline(df: DataFrame) -> Mapping[str, Any]:
+    """fct_application_pipeline before it is published (G-APP-01): one row per application.
+    Returns its rows per outcome, for the record."""
+    key = fct_application_pipeline.KEY
+    stats = df.agg(F.count(F.lit(1)).alias("rows"), F.countDistinct(key).alias("apps")).first()
+    assert stats is not None  # an aggregate always has one row
+    if stats["rows"] != stats["apps"]:
+        raise GoldKeyError(
+            f"{fct_application_pipeline.TABLE}: {stats['rows'] - stats['apps']} row(s) share an "
+            f"{key} with another row"
+        )
+    found = {r["outcome"]: r["count"] for r in df.groupBy("outcome").count().collect()}
+    order = fct_application_pipeline.OUTCOMES.values()
+    return {"outcomes": {o: found[o] for o in order if o in found}}
+
+
+def ats_touched(lake: Lake) -> dict[str, AtsTouched]:
+    """Every ATS silver run's touched file, by run id (ADR-0022 §4)."""
+    tables = {lake.paths.silver(name): table for table, name in silver_ats.SILVER_TABLES.items()}
+    out = {}
+    for r in lake.read_json_files(lake.paths.state(TOUCHED)):
+        if r.get("source") != silver_ats.SOURCE:
+            continue
+        dates = {}
+        for path, entry in r["tables"].items():
+            if path in tables:
+                [days] = entry.values()  # updated_dates, or change_dates for stage changes
+                dates[tables[path]] = tuple(sorted(date.fromisoformat(d) for d in days))
+        out[r["run_id"]] = AtsTouched(dates, bool(r["baseline_changed"]))
+    return out
+
+
+def scheduling_inputs(lake: Lake) -> SchedulingInputs:
+    """The live scheduling silver version, and the event dates each of its runs rebuilt."""
+    source = silver_scheduling.BRONZE
+    live = versions.live(lake, source)
+    if live is None:
+        raise GoldInputError(
+            "no scheduling silver yet: run `hirestream run silver --source scheduling` first"
+        )
+    touched = {
+        r["run_id"]: tuple(sorted(date.fromisoformat(d) for d in r["event_dates"]))
+        for r in lake.read_json_files(lake.paths.state(TOUCHED))
+        if r.get("source") == source
+    }
+    return SchedulingInputs(live, touched)
 
 
 def hris_inputs(lake: Lake) -> HrisInputs:
