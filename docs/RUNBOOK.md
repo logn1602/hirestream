@@ -432,6 +432,9 @@ its check's section below.
     hour; for a backfilled lake, give the day after `sim_end` (dev: `2026-01-01T00:00:00Z`).
   - `--checks S-JB-01,S-JB-04` runs only those. `--run-id` names the run; the DAG passes its
     own, so both gates of one day share it.
+  - **The checks of a run** (S-SCH-02, S-JB-02, S-JB-07, S-HR-05, X-01) judge the silver runs
+    whose run id is the gate's: give silver and the gate the same `--run-id`, as a pipeline run
+    does. Without such a run they have nothing to judge, pass, and show `-` (ADR-0031).
   - It needs every table its checks read to be live, and S-SCH-04 and S-JB-04 also need the
     generator's run manifest (`_runs/`).
 - **What it prints:** a line per check with its status, observed value and threshold (and the
@@ -468,6 +471,17 @@ its check's section below.
 - **Do:** find the copies (`_source_file`, `_arrival_ts`), then rebuild with `run silver
   --source scheduling --mode bulk`, which dedupes across all of bronze, and rerun the gate.
 
+### S-SCH-02
+The run quarantined at most 1% of the scheduling lines it read (blocking; a warning above 0.3%).
+- **Means:** the run's quarantined lines over the lines it read, from its record; the sample
+  holds both counts.
+- **Usual causes:** a producer sending what the contracts don't allow (a release, or the
+  timezone bug's `UNRESOLVABLE_TIMEZONE`). On a quiet day one malformed line is over 1%: at
+  dev's volume, 9 days a year would fail for one to three such lines (ADR-0031).
+- **Do:** count the run's quarantine by reason (`quarantine/scheduling/`, rows with the run's
+  `_run_id`). A producer problem: fix it at the source. A stray line on a quiet day: see
+  ADR-0031, which leaves that decision to T3.2.
+
 ### S-SCH-03
 Every scheduling enum (event_type, interview_type, interview_format, reason, initiated_by,
 no_show_party, recommendation) holds a value its contracts allow (blocking).
@@ -499,6 +513,11 @@ The newest scheduling arrival is within 26 h of the logical date's end (a warnin
 `event_id` is unique after dedupe in `silver.jobboard_events` (blocking). As S-SCH-01, with
 `--source jobboard`.
 
+### S-JB-02
+The run quarantined at most 1% of the job board lines it read (blocking; a warning above 0.3%).
+As S-SCH-02, with `quarantine/jobboard/`. The job board's volume makes this one stable: at dev no
+day went over 1%, and one went over 0.3%.
+
 ### S-JB-04
 `event_ts_utc` lies within [`sim_start` - 1 day, newest arrival + 1 day] (blocking). As S-SCH-04.
 Silver already quarantines a time below the contracts' minimum or past year 9999
@@ -520,6 +539,16 @@ doesn't block).
   spike means bots or duplicates getting through, or a real surge (a very popular requisition).
 - **Do:** count the day's rows by hour against the same weekday; look at the day's quarantine;
   check G-JB-02's bot share. A real swing needs nothing: that is why it doesn't block.
+
+### S-JB-07
+At most 5% of the run's job board lines were copies of an event (alerts above 5%, warns above
+3%, doesn't block).
+- **Means:** the copies dedupe dropped, over the lines read. At dev it is about 1.5% a day.
+- **Usual causes:** the producer or Firehose retrying (the `duplicate_storm` incident). Silver
+  records duplicates as what's left of the lines read, so a dedupe bug that dropped real events
+  would show here too, and as a low day in S-JB-06.
+- **Do:** compare the day's events with the same weekday; look for a burst of copies of the same
+  `event_id`s in bronze.
 
 ### S-ATS-01
 One row per primary key in each ATS silver table (blocking): `req_id`, `candidate_id`,
@@ -548,6 +577,15 @@ offer_declined happen only at `offer`; a hire may become a no-start.
   `change_id`. If the source is right and the machine is out of date, change S-ATS-03 and the
   generator's state machine together (SPEC §6.4).
 
+### S-ATS-04
+No incremental extract moves a table's watermark back from the extract before it (blocking).
+- **Means:** the sample names the extract, the table, its watermark and the one before.
+  `ingest ats` and `run silver --source ats` refuse such a history too, so they fail first.
+- **Usual causes:** the source's clock moved back, rows rewritten with an older `updated_at`, or
+  a restored backup.
+- **Do:** start a new baseline with `ingest ats --full` (ADR-0021); a full extract resets the
+  watermarks.
+
 ### S-HR-03
 An employee appears once per snapshot (blocking). Two checks share the id:
 - `silver.hris_snapshots`: no duplicate (snapshot_date, employee_id) in the table. Silver
@@ -558,6 +596,55 @@ An employee appears once per snapshot (blocking). Two checks share the id:
 - **Do:** ask for a corrected file, `employees_YYYYMMDD_r2.csv.gz` in the same date's folder.
   The next `run silver --source hris` rebuilds that date from it and the check passes. Gold
   must not publish meanwhile: consumers keep the last good data.
+
+### S-HR-01
+The logical date has an HRIS snapshot (a warning).
+- **Usual causes:** the HRIS didn't send that day (the generator skips one on purpose, ADR-0005),
+  or the file landed under another date.
+- **Do:** look in `bronze/hris/snapshot_date=<date>/`. Silver builds the date when its file
+  lands. Meanwhile S-HR-02 and S-HR-04 have nothing to judge for it.
+
+### S-HR-02
+The logical date's snapshot has within 10% of the rows of the latest snapshot before it
+(blocking; a warning above 5%).
+- **Means:** the sample shows both dates and counts. At dev the count moves at most 0.17% a day.
+- **Usual causes:** a partial file (the `hris_partial_file` drill), a file of malformed rows, or
+  an export run twice.
+- **Do:** compare the file's lines with the previous day's; ask for a corrected revision,
+  `employees_YYYYMMDD_r2.csv.gz`, which silver rebuilds the date from.
+
+### S-HR-04
+At most 0.5% of the previous snapshot's active employees are missing from the logical date's
+(blocking). An employee quarantined that day isn't missing (ADR-0023).
+- **Means:** the sample holds the missing count and the active count. At dev no active employee
+  ever vanished; terminations stay in the export for 90 days.
+- **Usual causes:** a partial file, or employees left out of the export.
+- **Do:** as S-HR-02.
+
+### S-HR-05
+Every file the run read has the expected columns after the alias map, and no others (a warning).
+- **Means:** the sample names the file and its missing or unknown columns. A rename the alias
+  map knows (`mgr_id`) is fine.
+- **Do:** a new alias goes in `silver_hris.ALIASES`, with a test. A missing column is null in
+  silver for that file: ask the HRIS for a corrected revision.
+
+### X-01
+Every line the run read is written, quarantined or a dropped copy, as its record says (blocking).
+- **Means:** per table, each count the run recorded (`left`) against what is there (`right`):
+  its rows in the live table and in quarantine, by `_run_id`, and, for ATS, the rows its
+  extracts landed. `accounted` fails when the run wrote and quarantined more than it read.
+- **Usual causes:** a write that didn't keep every row, a later step removing rows, or a version
+  published without its tables.
+- **Do:** compare the record (`state/bronze_manifest/<source>/_v_<version>/<run_id>.json`) with
+  the table; rebuild the source with `--mode bulk`. An HRIS date that a later run rebuilt holds
+  that run's rows, so judge a run right after it ran.
+
+### X-02
+An external hire who started a week or more before the logical date is in the HRIS (a warning).
+- **Means:** the sample lists the application, the candidate and the start date. No snapshot has
+  an employee with that `ats_candidate_id`. A no-start isn't a hire, so it is left out.
+- **Usual causes:** the HRIS export lags, or the hire's `ats_candidate_id` was never set.
+- **Do:** look the candidate up in `silver.hris_snapshots`.
 
 ### G-EMP-01
 Exactly one current version per employee in `gold.dim_employee` (blocking).
@@ -594,6 +681,15 @@ start; the others have neither.
   (a no-start) not yet merged.
 - **Do:** check the application in ATS silver, then rerun gold; a full build (`--mode full`)
   rules out the incremental merge.
+
+### X-03
+An internal hire who started a week or more before the logical date has its
+`internal_transfer` movement (a warning).
+- **Means:** the sample lists the applications. `fct_employee_movement` matches an internal hire
+  to a change in the employee's own HRIS rows within 7 days of the start (ADR-0026).
+- **Usual causes:** the HRIS showed the change more than 7 days from the start (a retro
+  effective date), or nothing about the employee changed.
+- **Do:** look at the employee's versions in `gold.dim_employee` around the start date.
 
 ### G-INT-01
 One row per (interview, interviewer) in `gold.fct_interview` (blocking). Gold's build refuses

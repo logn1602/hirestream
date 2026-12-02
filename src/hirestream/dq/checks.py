@@ -6,7 +6,10 @@ keeps a sample of the rows that broke the rule; `status` turns the number into p
 - `expression` is a SQL condition that selects the violating rows of its table, and
   `cross_source` a query that returns them. Both read tables as temporary views named like
   `silver_jobboard_events` and may use the run's variables as named parameters: `:sim_start`,
-  `:sim_end`, `:as_of` and `:logical_date`.
+  `:sim_end`, `:as_of`, `:logical_date` and `:run_id`.
+- `reconciliation` is a query returning rows with `left` and `right`: its observed value is the
+  largest gap over them, `difference` |left - right| (the default), `relative` |left - right| /
+  right, or `share` left / right. A right of 0 gives 0 when left is 0 too, else infinity.
 - `freshness` is the hours from the newest value of its column to the end of the logical date.
 - `volume_anomaly` is the robust z-score of the logical date's rows against the same weekday in
   the `history_weeks` weeks before (4: the trailing 28 days), (x - median) / (1.4826 x MAD). The
@@ -21,7 +24,7 @@ import json
 import operator
 import re
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from statistics import median
 from typing import Any, Final
@@ -30,24 +33,27 @@ from pyspark.sql import Column, DataFrame
 from pyspark.sql import functions as F
 
 from hirestream.dq import tables
-from hirestream.dq.spec import COUNTING, SAMPLE_ROWS, CheckSpec, Outcome, Status
+from hirestream.dq.spec import EXACT, SAMPLE_ROWS, CheckSpec, Outcome, Status
 from hirestream.transforms.common.lake import Lake
 
 MAD_SCALE: Final = 1.4826  # makes the MAD estimate a standard deviation for normal data
 HISTORY_WEEKS: Final = 4  # the same weekday in the trailing 28 days (SPEC §12.1)
 MIN_MAD_SHARE: Final = 0.10
-VARIABLES: Final = ("sim_start", "sim_end", "as_of", "logical_date")
+VARIABLES: Final = ("sim_start", "sim_end", "as_of", "logical_date", "run_id")
 _MARKER: Final = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")  # :name, but not a ::cast
 
 
 @dataclass(frozen=True)
 class Context:
-    """What a run knows besides the tables: its time and the variables a query may use, which
-    are resolved only when one does (the simulation window needs the generator's manifest)."""
+    """What a run knows besides the tables: its time, its run id (a check of a run judges the
+    silver runs that share it), and the variables a query may use, resolved only when one does
+    (the simulation window needs the generator's manifest). It reads each table once."""
 
     lake: Lake
     as_of: datetime
     window: Callable[[], tuple[date, date]]  # (sim_start, sim_end)
+    run_id: str = ""
+    _read: dict[str, DataFrame] = field(default_factory=dict, compare=False, repr=False)
 
     @property
     def logical_date(self) -> date:
@@ -55,8 +61,19 @@ class Context:
         at midnight is for the day that just ended."""
         return self.as_of.astimezone(UTC).date() - timedelta(days=1)
 
+    def read(self, name: str) -> DataFrame:
+        """`name` as `tables.read` gives it, read once per run: a table made from records is
+        built from them, and every check of the run sees the same rows."""
+        if name not in self._read:
+            self._read[name] = tables.read(self.lake, name)
+        return self._read[name]
+
     def variables(self, wanted: Iterable[str]) -> dict[str, Any]:
-        found: dict[str, Any] = {"as_of": self.as_of, "logical_date": self.logical_date}
+        found: dict[str, Any] = {
+            "as_of": self.as_of,
+            "logical_date": self.logical_date,
+            "run_id": self.run_id,
+        }
         names = set(wanted)
         if names & {"sim_start", "sim_end"}:
             found["sim_start"], found["sim_end"] = self.window()
@@ -102,6 +119,8 @@ def measure(spec: CheckSpec, df: DataFrame, ctx: Context) -> Outcome:
         return _expression(spec, df, ctx)
     if spec.type == "cross_source":
         return _query(spec, ctx)
+    if spec.type == "reconciliation":
+        return _reconcile(spec, ctx)
     raise ValueError(f"{spec.id}: no measurement for type {spec.type!r}")  # pragma: no cover
 
 
@@ -109,7 +128,7 @@ def status(spec: CheckSpec, outcome: Outcome) -> tuple[Status, float | None]:
     """pass, warn or fail, and the threshold the observed value was judged against: the failing
     one, which a counting check without one sets at 0."""
     p = spec.params
-    fail = p.get("fail", 0 if spec.type in COUNTING else None)
+    fail = p.get("fail", 0 if spec.type in EXACT else None)
     warn = p.get("warn")
     observed = outcome.observed
     if observed is None:  # nothing to judge, except a table with nothing in it to be fresh
@@ -174,7 +193,7 @@ def _referential(df: DataFrame, p: Mapping[str, Any], ctx: Context) -> Outcome:
     orphans = None
     for ref in p["references"]:
         column, target = ref["column"], ref.get("to_column", ref["column"])
-        known = tables.read(ctx.lake, ref["table"]).select(F.col(target).alias("_key")).distinct()
+        known = ctx.read(ref["table"]).select(F.col(target).alias("_key")).distinct()
         missing = (
             df.where(F.col(column).isNotNull())
             .join(known, F.col(column) == F.col("_key"), "left_anti")
@@ -205,10 +224,31 @@ def _expression(spec: CheckSpec, df: DataFrame, ctx: Context) -> Outcome:
 
 
 def _query(spec: CheckSpec, ctx: Context) -> Outcome:
-    for name in spec.reads:
-        tables.read(ctx.lake, name).createOrReplaceTempView(tables.view(name))
-    found = _sql(ctx, spec.params["sql"])
+    found = _views_then_sql(spec, ctx)
     return Outcome(float(found.count()), _sample(found))
+
+
+def _reconcile(spec: CheckSpec, ctx: Context) -> Outcome:
+    found = _views_then_sql(spec, ctx)
+    left, right = F.col("left").cast("double"), F.col("right").cast("double")
+    measure = spec.params.get("measure", "difference")
+    if measure == "difference":
+        gap = F.abs(left - right)
+    else:
+        part = F.abs(left - right) if measure == "relative" else left
+        empty = F.when(left == 0, F.lit(0.0)).otherwise(F.lit(float("inf")))
+        gap = F.when(right == 0, empty).otherwise(F.try_divide(part, right))
+    scored = found.withColumn("gap", gap)
+    worst = scored.agg(F.max("gap")).first()
+    if worst is None or worst[0] is None:  # nothing to reconcile
+        return Outcome(None)
+    return Outcome(float(worst[0]), _sample(scored.orderBy(F.desc("gap"))))
+
+
+def _views_then_sql(spec: CheckSpec, ctx: Context) -> DataFrame:
+    for name in spec.reads:
+        ctx.read(name).createOrReplaceTempView(tables.view(name))
+    return _sql(ctx, spec.params["sql"])
 
 
 def _sql(ctx: Context, query: str) -> DataFrame:

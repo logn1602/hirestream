@@ -1,6 +1,7 @@
 # DQ: HireStream
 
-Data-quality framework and check catalog (SPEC §12, ADR-0030). COE-001 adds S-JB-03 (T5.5).
+Data-quality framework and check catalog (SPEC §12, ADR-0030, ADR-0031). COE-001 adds S-JB-03
+(T5.5).
 
 ## Framework
 Decided in ADR-0030; how to run a gate and what each alert means is in RUNBOOK, "DQ alerts".
@@ -15,13 +16,22 @@ Decided in ADR-0030; how to run a gate and what each alert means is in RUNBOOK, 
   - `null_rate_max`, `row_count_min`, `freshness` (hours from the newest value to the logical
     date's end), `volume_anomaly` (robust z against the same weekday in the trailing 28 days,
     MAD floored at 10% of the median);
-  - `reconciliation` comes in T2.11b.
+  - `reconciliation`: a query's rows of `left` and `right`, judged by the widest gap
+    (`difference`, `relative` or `share`).
 - **Thresholds:** `fail` and `warn` are the largest observed value that still passes (the
   smallest for `row_count_min`). A counting check without them fails on its first violation.
 - **Severity vs blocking:** severity `warn` turns a failure into a warning. A blocking check's
   failure stops what comes after its gate; a non-blocking one only alerts.
 - **SQL** reads tables as views (`silver_jobboard_events`) and may use `:sim_start`, `:sim_end`,
-  `:as_of` and `:logical_date`. The logical date is the day before `as_of`'s UTC date.
+  `:as_of`, `:logical_date` and `:run_id`. The logical date is the day before `as_of`'s UTC
+  date.
+- **Tables made from records** (ADR-0031), built when a check reads them:
+  - `state.silver_runs`: each silver run's recorded counts, beside its rows found by `_run_id`
+    and, for ATS, the rows its extracts landed;
+  - `state.hris_headers`: each file's missing and unknown columns;
+  - `state.ats_extracts`: each extract's rows and watermarks.
+- **The checks of a run** (S-SCH-02, S-JB-02, S-JB-07, S-HR-05, X-01) judge the silver runs
+  whose run id is the gate's, so a pipeline run gives every step one id.
 - **Results** go to `ops/dq_results/<run_id>/<layer>/<attempt>/` (SPEC §12.1's columns), then
   the record `state/dq_runs/<run_id>/<layer>/<attempt>.json` marks them complete. A retried gate
   writes a new attempt; nothing is overwritten. The warehouse's `ops.dq_results` comes in T2.12.
@@ -48,20 +58,22 @@ after dedupe · run 20261202T000000Z-dq-1a2b · docs/RUNBOOK.md#s-jb-01
 - **SNS:** in the cloud, with the monitoring stack that creates the topic (Phase 4).
 
 ## Catalog
-The checks in `config/dq/checks.yaml` (T2.11a). The rest of SPEC §12.2 comes with T2.11b (the
-checks that read run records: S-SCH-02, S-JB-02, S-JB-07, S-ATS-04, S-HR-01/02/04/05, X-01 to
-X-03) and T2.12 (X-04). S-JB-03 is reserved until COE-001.
+The checks in `config/dq/checks.yaml`: all of SPEC §12.2 but X-04, which comes with the warehouse
+(T2.12). S-JB-03 is reserved until COE-001.
 
 | ID | Layer | Table | Check | Severity | Blocking | RUNBOOK |
 |---|---|---|---|---|---|---|
 | S-SCH-01 | silver | `silver.scheduling_events` | event_id is unique after dedupe | error | yes | [S-SCH-01](RUNBOOK.md#s-sch-01) |
+| S-SCH-02 | silver | `silver.scheduling_events` | the run quarantined at most 1% of the lines it read (a warning above 0.3%) | error | yes | [S-SCH-02](RUNBOOK.md#s-sch-02) |
 | S-SCH-03 | silver | `silver.scheduling_events` | every enum holds a value its contracts allow | error | yes | [S-SCH-03](RUNBOOK.md#s-sch-03) |
 | S-SCH-04 | silver | `silver.scheduling_events` | event_ts lies within [sim_start - 1 d, newest arrival + 1 d] | error | yes | [S-SCH-04](RUNBOOK.md#s-sch-04) |
 | S-SCH-05 | silver | `silver.scheduling_events` | the newest arrival is within 26 h of the logical date's end | warn | no | [S-SCH-05](RUNBOOK.md#s-sch-05) |
 | S-JB-01 | silver | `silver.jobboard_events` | event_id is unique after dedupe | error | yes | [S-JB-01](RUNBOOK.md#s-jb-01) |
+| S-JB-02 | silver | `silver.jobboard_events` | the run quarantined at most 1% of the lines it read (a warning above 0.3%) | error | yes | [S-JB-02](RUNBOOK.md#s-jb-02) |
 | S-JB-04 | silver | `silver.jobboard_events` | event_ts_utc lies within [sim_start - 1 d, newest arrival + 1 d] | error | yes | [S-JB-04](RUNBOOK.md#s-jb-04) |
 | S-JB-05 | silver | `silver.jobboard_events` | the newest arrival is within 26 h of the logical date's end | warn | no | [S-JB-05](RUNBOOK.md#s-jb-05) |
 | S-JB-06 | silver | `silver.jobboard_events` | the logical date's event count is in line with the same weekday's last 4 weeks | error | no | [S-JB-06](RUNBOOK.md#s-jb-06) |
+| S-JB-07 | silver | `silver.jobboard_events` | at most 5% of the run's lines were copies of an event (a warning above 3%) | error | no | [S-JB-07](RUNBOOK.md#s-jb-07) |
 | S-ATS-01 | silver | `silver.ats_requisitions` | one row per req_id | error | yes | [S-ATS-01](RUNBOOK.md#s-ats-01) |
 | S-ATS-01 | silver | `silver.ats_candidates` | one row per candidate_id | error | yes | [S-ATS-01](RUNBOOK.md#s-ats-01) |
 | S-ATS-01 | silver | `silver.ats_applications` | one row per application_id | error | yes | [S-ATS-01](RUNBOOK.md#s-ats-01) |
@@ -71,13 +83,21 @@ X-03) and T2.12 (X-04). S-JB-03 is reserved until COE-001.
 | S-ATS-02 | silver | `silver.ats_offers` | every offer's application exists | error | yes | [S-ATS-02](RUNBOOK.md#s-ats-02) |
 | S-ATS-02 | silver | `silver.ats_stage_changes` | every stage change's application exists | error | yes | [S-ATS-02](RUNBOOK.md#s-ats-02) |
 | S-ATS-03 | silver | `silver.ats_stage_changes` | every stage change is one the ATS state machine allows | error | yes | [S-ATS-03](RUNBOOK.md#s-ats-03) |
+| S-ATS-04 | silver | `state.ats_extracts` | no incremental extract moves a table's watermark back | error | yes | [S-ATS-04](RUNBOOK.md#s-ats-04) |
 | S-HR-03 | silver | `silver.hris_snapshots` | employee_id is unique per snapshot after identical rows collapse | error | yes | [S-HR-03](RUNBOOK.md#s-hr-03) |
 | S-HR-03 | silver | `quarantine.hris` | no snapshot holds differing copies of an employee | error | yes | [S-HR-03](RUNBOOK.md#s-hr-03) |
+| S-HR-01 | silver | `silver.hris_snapshots` | the logical date has an HRIS snapshot | warn | no | [S-HR-01](RUNBOOK.md#s-hr-01) |
+| S-HR-02 | silver | `silver.hris_snapshots` | the logical date's snapshot has within 10% of the previous one's rows (a warning above 5%) | error | yes | [S-HR-02](RUNBOOK.md#s-hr-02) |
+| S-HR-04 | silver | `silver.hris_snapshots` | at most 0.5% of the previous snapshot's active employees are missing from it | error | yes | [S-HR-04](RUNBOOK.md#s-hr-04) |
+| S-HR-05 | silver | `state.hris_headers` | every file the run read has the expected columns after the alias map, and no others | warn | no | [S-HR-05](RUNBOOK.md#s-hr-05) |
+| X-01 | silver | `state.silver_runs` | every line the run read is written, quarantined or a dropped copy, as its record says | error | yes | [X-01](RUNBOOK.md#x-01) |
+| X-02 | silver | `silver.ats_applications` | an external hire who started a week or more before the logical date is in the HRIS | warn | no | [X-02](RUNBOOK.md#x-02) |
 | G-EMP-01 | gold | `gold.dim_employee` | exactly one current version per employee | error | yes | [G-EMP-01](RUNBOOK.md#g-emp-01) |
 | G-EMP-02 | gold | `gold.dim_employee` | an employee's versions neither overlap nor leave gaps, and each ends after it starts | error | yes | [G-EMP-02](RUNBOOK.md#g-emp-02) |
 | G-APP-01 | gold | `gold.fct_application_pipeline` | one row per application_id | error | yes | [G-APP-01](RUNBOOK.md#g-app-01) |
 | G-APP-02 | gold | `gold.fct_application_pipeline` | milestones never go back in time (applied <= screen <= ... <= decision <= start) | error | yes | [G-APP-02](RUNBOOK.md#g-app-02) |
 | G-APP-03 | gold | `gold.fct_application_pipeline` | the outcome and current stage agree with the milestones | error | yes | [G-APP-03](RUNBOOK.md#g-app-03) |
+| X-03 | gold | `gold.fct_application_pipeline` | an internal hire who started a week or more before the logical date has its internal_transfer movement | warn | no | [X-03](RUNBOOK.md#x-03) |
 | G-INT-01 | gold | `gold.fct_interview` | one row per (interview_id, interviewer) | error | yes | [G-INT-01](RUNBOOK.md#g-int-01) |
 | G-INT-02 | gold | `gold.fct_interview` | feedback_latency_hours >= 0 | error | yes | [G-INT-02](RUNBOOK.md#g-int-02) |
 | G-INT-03 | gold | `gold.fct_interview` | at most 0.1% of interviewer keys are unresolved (-1) | error | no | [G-INT-03](RUNBOOK.md#g-int-03) |

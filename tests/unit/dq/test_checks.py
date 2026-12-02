@@ -336,3 +336,58 @@ def test_the_logical_date_is_the_day_before_as_ofs_utc_date(
     lake: Lake, as_of: datetime, logical: date
 ) -> None:
     assert context(lake, as_of).logical_date == logical
+
+
+@pytest.mark.parametrize(
+    ("measure", "left", "right", "gap"),
+    [
+        ("difference", 7, 5, 2.0),
+        ("difference", 5, 7, 2.0),
+        ("relative", 9, 10, 0.1),
+        ("relative", 11, 10, 0.1),
+        ("share", 3, 1000, 0.003),
+        ("share", 0, 0, 0.0),  # nothing out of nothing
+        ("relative", 0, 0, 0.0),
+        ("share", 1, 0, float("inf")),  # something out of nothing
+        ("relative", 2, 0, float("inf")),
+    ],
+)
+def test_a_reconciliation_is_judged_by_its_widest_gap(
+    lake: Lake, measure: str, left: int, right: int, gap: float
+) -> None:
+    publish(lake, {BOARD: []})
+    # 'b' is (0, 0): no gap by any measure, so the widest gap is always 'a''s.
+    sql = f"SELECT 'a' AS name, {left} AS left, {right} AS right UNION ALL SELECT 'b', 0, 0"
+    found = spec("reconciliation", {"sql": sql, "measure": measure, "fail": 5})
+    status, outcome = judge(lake, found)
+    assert outcome.observed == pytest.approx(gap)
+    assert status == ("fail" if gap > 5 else "pass")
+    first = json.loads(outcome.sample[0])
+    assert first["name"] == ("a" if gap > 0 else first["name"])  # the widest gap comes first
+
+
+def test_a_reconciliation_without_a_threshold_fails_on_any_gap(lake: Lake) -> None:
+    publish(lake, {BOARD: []})
+    sql = "SELECT 3 AS left, 3 AS right UNION ALL SELECT 4, 5"
+    status, outcome = judge(lake, spec("reconciliation", {"sql": sql}))
+    assert (status, outcome.observed) == ("fail", 1.0)
+    assert [json.loads(s) for s in outcome.sample] == [
+        {"left": 4, "right": 5, "gap": 1.0},
+        {"left": 3, "right": 3, "gap": 0.0},
+    ]
+
+
+def test_a_reconciliation_with_nothing_to_reconcile_passes(lake: Lake) -> None:
+    publish(lake, {BOARD: []})
+    sql = "SELECT left, right FROM VALUES (1, 2) AS t(left, right) WHERE :run_id = 'r9'"
+    found = spec("reconciliation", {"sql": sql})
+    assert judge(lake, found) == ("pass", Outcome(None))
+    ctx = checks.Context(lake, AS_OF, lambda: WINDOW, run_id="r9")
+    assert checks.measure(found, ctx.read(BOARD), ctx).observed == 1.0  # the run's own: judged
+
+
+def test_a_run_reads_each_table_once(lake: Lake) -> None:
+    publish(lake, {BOARD: [{"event_id": "a"}]})
+    ctx = context(lake)
+    assert ctx.read(BOARD) is ctx.read(BOARD)
+    assert ctx.variables(["run_id"]) == {"run_id": ""}

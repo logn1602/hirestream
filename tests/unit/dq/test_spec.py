@@ -81,6 +81,15 @@ def test_a_check_names_every_table_it_reads_once() -> None:
             "history_weeks must be a positive whole number",
         ),
         ({"type": "expression", "params": {"where": "true"}}, "expression needs sample"),
+        ({"type": "reconciliation", "params": {}}, "reconciliation needs sql"),
+        (
+            {"type": "reconciliation", "params": {"sql": "SELECT 1", "measure": "rate"}},
+            "measure must be one of .'difference', 'relative', 'share'.",
+        ),
+        (
+            {"type": "not_null", "params": {"columns": ["event_id"], "measure": "share"}},
+            "measure must be one of .'count', 'rate'.",
+        ),
     ],
 )
 def test_a_check_its_type_cant_run_is_refused(changes: dict[str, Any], message: str) -> None:

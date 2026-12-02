@@ -64,10 +64,10 @@ def run(
         )
     started = clock()
     attempt = started.astimezone(UTC).strftime(ATTEMPT_FORMAT)
-    ctx = checks.Context(lake, as_of, functools.cache(window))
+    ctx = checks.Context(lake, as_of, functools.cache(window), run_id)
     results = []
     for spec in chosen:
-        outcome = checks.measure(spec, tables.read(lake, spec.table), ctx)
+        outcome = checks.measure(spec, ctx.read(spec.table), ctx)
         status, threshold = checks.status(spec, outcome)
         results.append(
             Result(
