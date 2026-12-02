@@ -456,6 +456,18 @@ def run_gold(
     if movements is not None:
         counts = ", ".join(f"{kind} {n:,}" for kind, n in movements.items())
         typer.echo(f"movements: {counts or 'none'}")
+    scheduling = record["inputs"].get("scheduling")
+    if scheduling is not None:
+        typer.echo(f"scheduling silver: version {scheduling['version']}")
+    pipeline = record["tables"].get("fct_application_pipeline", {})
+    if "recomputed" in pipeline:
+        how = "every application" if pipeline["full"] else "the touched ones"
+        typer.echo(
+            f"applications: {pipeline['recomputed']:,} recomputed ({how}), "
+            f"{pipeline['updated']:,} updated"
+        )
+        outcomes = ", ".join(f"{kind} {n:,}" for kind, n in pipeline["outcomes"].items())
+        typer.echo(f"outcomes: {outcomes or 'none'}")
 
 
 def _run_silver_ats(
