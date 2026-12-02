@@ -112,9 +112,10 @@ def live_table(lake: LocalLake, name: str) -> GoldTable:
     if by is None:
         groups = {WHOLE: _files(folder)}
     else:
+        children = sorted(folder.iterdir()) if folder.is_dir() else []  # no rows, no folders
         groups = {
             child.name.split("=", 1)[1]: _files(child)
-            for child in sorted(folder.iterdir())
+            for child in children
             if child.is_dir() and child.name.startswith(f"{by}=")
         }
     partitions = {
@@ -155,6 +156,17 @@ def batches(
     yield from found.scanner(columns=schema.names, batch_size=rows).to_batches()
 
 
+def dq_results(folder: Path, attempt: str) -> Iterator[pa.RecordBatch]:
+    """A DQ attempt's results (`ops/dq_results/<run>/<layer>/<attempt>/`) as ops.dq_results'
+    rows: the lake's columns in order, then the attempt."""
+    files = [str(f) for f in _files(folder)]
+    if not files:
+        return
+    for batch in ds.dataset(files, format="parquet").to_batches(batch_size=BATCH_ROWS):
+        column = pa.array([attempt] * batch.num_rows, pa.string())
+        yield pa.RecordBatch.from_arrays([*batch.columns, column], [*batch.schema.names, "attempt"])
+
+
 def csv(batch: pa.RecordBatch) -> bytes:
     """`batch` as CSV for `COPY ... WITH (FORMAT csv)`, no header."""
     out = io.BytesIO()
@@ -189,6 +201,8 @@ def _sum(column: pa.Array, kind: pa.DataType) -> Any:
 
 
 def _files(folder: Path) -> tuple[Path, ...]:
+    if not folder.is_dir():
+        return ()
     return tuple(sorted(f for f in folder.glob("*.parquet") if not f.name.startswith((".", "_"))))
 
 

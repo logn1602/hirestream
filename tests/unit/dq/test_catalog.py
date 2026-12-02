@@ -35,18 +35,28 @@ def catalog(check_id: str, table: str | None = None) -> CheckSpec:
     return found[0]
 
 
-def judge(lake: Lake, spec: CheckSpec, run_id: str = "p1") -> tuple[str, float | None]:
-    ctx = checks.Context(lake, AS_OF, lambda: WINDOW, run_id)
+def judge(
+    lake: Lake, spec: CheckSpec, run_id: str = "p1", provided: dict[str, Any] | None = None
+) -> tuple[str, float | None]:
+    ctx = checks.Context(lake, AS_OF, lambda: WINDOW, run_id, provided or {})
     outcome = checks.measure(spec, ctx.read(spec.table), ctx)
     return checks.status(spec, outcome)[0], outcome.observed
 
 
 def test_the_whole_catalog_runs_on_empty_tables(lake: Lake) -> None:
     """Every column a check names exists and every query compiles against the real schemas."""
-    publish(lake, {name: [] for name in tables.names() if name not in records.VIEWS})
-    for layer in ("silver", "gold"):
+    stored = [n for n in tables.names() if n not in records.VIEWS and n not in tables.PROVIDED]
+    publish(lake, {name: [] for name in stored})
+    counts = lake.spark.createDataFrame([], tables.PROVIDED["warehouse.counts"])
+    for layer in ("silver", "gold", "warehouse"):
         found = runner.run(
-            lake, CATALOG, layer=layer, run_id="empty", as_of=AS_OF, window=lambda: WINDOW
+            lake,
+            CATALOG,
+            layer=layer,
+            run_id="empty",
+            as_of=AS_OF,
+            window=lambda: WINDOW,
+            provided={"warehouse.counts": counts},
         )
         assert len(found.results) == sum(s.layer == layer for s in CATALOG) > 0
 
@@ -685,3 +695,22 @@ def test_x_03_warns_about_an_internal_hire_without_its_transfer(lake: Lake) -> N
     )
     publish(lake, {PIPELINE: pipeline, "gold.fct_employee_movement": moves}, "t2")
     assert judge(lake, catalog("X-03")) == ("pass", 0.0)
+
+
+def test_x_04_wants_the_warehouse_to_hold_every_gold_row(lake: Lake) -> None:
+    from hirestream.transforms import gold
+
+    publish(lake, {f"gold.{t}": [] for t in gold.TABLES})
+    publish(lake, {"gold.dim_date": [{"date_key": 1}, {"date_key": 2}]}, "t2")
+
+    def counts(**rows: int | None) -> dict[str, Any]:
+        found = [(t, rows.get(t, 0)) for t in gold.TABLES if t not in rows or rows[t] != -1]
+        frame = lake.spark.createDataFrame(found, tables.PROVIDED["warehouse.counts"])
+        return {"warehouse.counts": frame}
+
+    spec = catalog("X-04")
+    assert judge(lake, spec, provided=counts(dim_date=2)) == ("pass", 0.0)
+    assert judge(lake, spec, provided=counts(dim_date=1)) == ("fail", 1.0)
+    assert judge(lake, spec, provided=counts(dim_date=-1)) == ("fail", 2.0)  # not in the warehouse
+    assert judge(lake, spec, provided=counts(dim_date=None)) == ("fail", 2.0)  # counted nothing
+    assert spec.blocking

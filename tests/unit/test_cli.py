@@ -635,7 +635,7 @@ def test_dq_run_without_its_inputs_checks_nothing(board_lake: Lake) -> None:
 @pytest.mark.parametrize(
     ("args", "message"),
     [
-        (["--layer", "warehouse"], "choose from silver, gold"),
+        (["--layer", "bronze"], "choose from silver, gold, warehouse"),
         (["--layer", "silver", "--checks", "S-JB-01,G-JB-01"], "no silver check G-JB-01"),
         (["--layer", "silver", "--as-of", "yesterday"], "not an ISO-8601 time"),
     ],
@@ -679,3 +679,13 @@ def test_load_needs_a_warehouse(silver_lake: Lake, monkeypatch: pytest.MonkeyPat
     result = runner.invoke(app, ["load"])
     assert result.exit_code == 1
     assert "load: no warehouse configured: set HIRESTREAM_WAREHOUSE_DSN" in plain(result.output)
+
+
+def test_dq_run_needs_a_warehouse_to_check_it(
+    silver_lake: Lake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key in ("HIRESTREAM_WAREHOUSE_DSN", "WAREHOUSE_DB_NAME", "WAREHOUSE_DB_USER"):
+        monkeypatch.delenv(key, raising=False)
+    result = runner.invoke(app, ["dq", "run", "--layer", "warehouse"])
+    assert result.exit_code == 1
+    assert "dq run: no warehouse configured: set HIRESTREAM_WAREHOUSE_DSN" in plain(result.output)

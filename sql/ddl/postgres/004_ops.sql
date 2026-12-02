@@ -33,3 +33,21 @@ CREATE TABLE IF NOT EXISTS ops.load_audit (
     detail text,
     PRIMARY KEY (run_id, table_name, started_at)
 );
+
+-- Every DQ result the lake recorded (SPEC §12.1, ADR-0030), one row per check of an attempt,
+-- loaded by `hirestream load` once the attempt's record exists (ADR-0033). The lake's `table`
+-- and `partition` columns are named table_name and partition_value here.
+CREATE TABLE IF NOT EXISTS ops.dq_results (
+    run_id text NOT NULL,
+    layer text NOT NULL,
+    attempt text NOT NULL,
+    check_id text NOT NULL,
+    table_name text NOT NULL,
+    partition_value text,
+    status text NOT NULL,
+    observed_value double precision,
+    threshold double precision,
+    violations_sample jsonb,
+    executed_at timestamptz NOT NULL,
+    PRIMARY KEY (run_id, layer, attempt, check_id, table_name)
+);

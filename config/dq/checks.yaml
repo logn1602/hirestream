@@ -8,8 +8,7 @@
 # `expression`, `cross_source` and `reconciliation` are Spark SQL. They read tables as views named
 # like silver_jobboard_events and may use :sim_start, :sim_end, :as_of, :logical_date and :run_id.
 # The state.* tables are made from the run records (ADR-0031); a check of a run judges the silver
-# runs whose run id is the gate's (:run_id). X-04 comes with the warehouse (T2.12), and S-JB-03 is
-# reserved until COE-001 (SPEC §12.2).
+# runs whose run id is the gate's (:run_id). S-JB-03 is reserved until COE-001 (SPEC §12.2).
 
 # --- silver: scheduling -------------------------------------------------------------------------
 - id: S-SCH-01
@@ -634,3 +633,31 @@
   severity: warn
   blocking: false
   description: at most 15% of events come from suspected bots
+
+# --- warehouse ----------------------------------------------------------------------------------
+- id: X-04
+  layer: warehouse
+  table: warehouse.counts
+  type: reconciliation
+  params:
+    # warehouse.counts is what `dq run --layer warehouse` counted in Postgres (ADR-0033); a gold
+    # table the warehouse lacks counts as 0 rows there.
+    tables: [gold.dim_date, gold.dim_source_channel, gold.dim_requisition, gold.dim_candidate, gold.dim_employee, gold.fct_employee_movement, gold.fct_application_pipeline, gold.fct_interview, gold.fct_jobboard_event, gold.agg_jobboard_req_daily]
+    sql: >-
+      WITH gold AS (
+        SELECT 'dim_date' AS table_name, count(*) AS n FROM gold_dim_date
+        UNION ALL SELECT 'dim_source_channel', count(*) FROM gold_dim_source_channel
+        UNION ALL SELECT 'dim_requisition', count(*) FROM gold_dim_requisition
+        UNION ALL SELECT 'dim_candidate', count(*) FROM gold_dim_candidate
+        UNION ALL SELECT 'dim_employee', count(*) FROM gold_dim_employee
+        UNION ALL SELECT 'fct_employee_movement', count(*) FROM gold_fct_employee_movement
+        UNION ALL SELECT 'fct_application_pipeline', count(*) FROM gold_fct_application_pipeline
+        UNION ALL SELECT 'fct_interview', count(*) FROM gold_fct_interview
+        UNION ALL SELECT 'fct_jobboard_event', count(*) FROM gold_fct_jobboard_event
+        UNION ALL SELECT 'agg_jobboard_req_daily', count(*) FROM gold_agg_jobboard_req_daily
+      )
+      SELECT g.table_name, coalesce(w.rows, 0) AS left, g.n AS right
+      FROM gold g LEFT JOIN warehouse_counts w ON w.table_name = g.table_name
+  severity: error
+  blocking: true
+  description: every gold table has as many rows in the warehouse as in its Parquet
