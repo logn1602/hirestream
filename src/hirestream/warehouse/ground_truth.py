@@ -1,0 +1,242 @@
+"""The warehouse against the generator's ground truth (SPEC §13.2, ADR-0035).
+
+- **ATS counts are exact:** hires by start month, and offers accepted and declined by decision
+  month, each by channel and internal.
+- **Stream counts are within the injected loss:** the job board fact holds exactly the events
+  silver should (the truth's `expected_silver_events`); the scheduling interviews fall short of
+  the truth's scheduled events by at most the lines chaos made unusable.
+- **Hidden truths are recovered in direction and band** (`calibration_targets.hidden_truth_bands`):
+  HT1 from M05, HT2 from the first gate (whose counts are also exact), HT4 from M07. Where the
+  generator's own realized effect misses its band or direction too, as on a preset too small to
+  show it (tiny's HT4), there is nothing to recover: that is a warning, not a failure. HT3 needs
+  each employee's time in role, which gold doesn't keep, so it is reported as not checked.
+- **Movements are exact** once the changes HRIS still held back at the window's end are taken
+  off: M09's transfers and promotions by month.
+"""
+
+from __future__ import annotations
+
+import itertools
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date
+from typing import Any, Final, Literal
+
+import psycopg
+
+Bands = Mapping[str, tuple[float, float]]
+Status = Literal["pass", "fail", "warn", "not checked"]
+BUCKETS: Final = ("<=30", "31-45", "46-60", ">60")  # HT4, as the generator names them
+SAMPLE: Final = 5  # differences shown per check
+
+
+@dataclass(frozen=True)
+class Check:
+    name: str
+    status: Status
+    detail: str
+
+
+def check(conn: psycopg.Connection[Any], truth: Mapping[str, Any], bands: Bands) -> list[Check]:
+    ats, hidden = truth["ats"], truth["hidden_truths"]
+    return [
+        _cells(conn, "ats.hires", _HIRES, ats["hires"], "hires"),
+        _cells(conn, "ats.offers_accepted", _ACCEPTED, ats["offers_accepted"], "offers"),
+        _cells(conn, "ats.offers_declined", _DECLINED, ats["offers_declined"], "offers"),
+        _jobboard(conn, truth["streams"]["jobboard-web"]),
+        _scheduling(conn, truth["streams"]["scheduling-service"]),
+        _ht1(conn, bands["ht1"], hidden["ht1"]["ratio"]),
+        _ht2(conn, hidden["ht2"], bands["ht2"]),
+        Check("ht3", "not checked", "gold keeps no time in role (ADR-0035)"),
+        _ht4(conn, bool(hidden["ht4"]["monotonic"])),
+        _movements(conn, truth["workforce"], truth["hris"]["unexported_changes"]),
+    ]
+
+
+_HIRES: Final = """
+SELECT d.month_start_date, c.channel, p.is_internal, count(*)
+FROM gold.fct_application_pipeline AS p
+JOIN gold.dim_date AS d ON d.date_key = p.start_date_key
+JOIN gold.dim_source_channel AS c ON c.channel_key = p.channel_key
+WHERE p.outcome = 'hired'
+GROUP BY 1, 2, 3
+"""
+_DECIDED: Final = """
+SELECT d.month_start_date, c.channel, p.is_internal, count(*)
+FROM gold.fct_application_pipeline AS p
+JOIN gold.dim_date AS d ON d.date_key = p.offer_decision_date_key
+JOIN gold.dim_source_channel AS c ON c.channel_key = p.channel_key
+WHERE p.outcome IN ({})
+GROUP BY 1, 2, 3
+"""
+_ACCEPTED: Final = _DECIDED.format("'hired', 'no_start'")  # a no-start's offer was accepted
+_DECLINED: Final = _DECIDED.format("'offer_declined'")
+
+
+def _cells(
+    conn: psycopg.Connection[Any], name: str, query: str, expected: Sequence[Any], unit: str
+) -> Check:
+    want = {(r["month"], r["channel"], bool(r["internal"])): int(r["count"]) for r in expected}
+    got = {(_month(m), c, bool(i)): int(n) for m, c, i, n in _rows(conn, query)}
+    diff = sorted(k for k in set(want) | set(got) if want.get(k, 0) != got.get(k, 0))
+    total = sum(want.values())
+    if not diff:
+        return Check(name, "pass", f"{len(want)} month-channel-internal cells, {total:,} {unit}")
+    shown = ", ".join(f"{k}: {got.get(k, 0)} not {want.get(k, 0)}" for k in diff[:SAMPLE])
+    return Check(name, "fail", f"{len(diff)} cells differ, e.g. {shown}")
+
+
+def _jobboard(conn: psycopg.Connection[Any], stream: Mapping[str, Any]) -> Check:
+    found = _one(conn, "SELECT count(*) FROM gold.fct_jobboard_event")
+    expected = int(stream["expected_silver_events"])
+    detail = f"{found:,} events, {expected:,} expected after the injected loss"
+    return Check("streams.jobboard", "pass" if found == expected else "fail", detail)
+
+
+def _scheduling(conn: psycopg.Connection[Any], stream: Mapping[str, Any]) -> Check:
+    found = _one(conn, "SELECT count(DISTINCT interview_id) FROM gold.fct_interview")
+    scheduled = int(stream["events_by_type"]["interview_scheduled"])
+    lost = int(stream["unusable"])
+    short = scheduled - found
+    detail = (
+        f"{found:,} interviews of {scheduled:,} scheduled: {short:,} short, at most {lost:,} lost"
+    )
+    return Check("streams.scheduling", "pass" if 0 <= short <= lost else "fail", detail)
+
+
+def _ht1(conn: psycopg.Connection[Any], band: tuple[float, float], realized: float) -> Check:
+    medians = {
+        flag: _number(
+            conn,
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY feedback_latency_hours)"
+            " FROM metrics.m05_feedback_sla WHERE is_overloaded = %s",
+            (flag,),
+        )
+        for flag in (True, False)
+    }
+    overloaded, normal = medians[True], medians[False]
+    if overloaded is None or not normal:
+        return Check("ht1", "fail", "no feedback to compare")
+    ratio = overloaded / normal
+    return _banded("ht1", ratio, band, realized, "median feedback latency, overloaded / normal")
+
+
+_FIRST_GATE: Final = """
+SELECT c.channel,
+    sum(CASE WHEN p.recruiter_screen_date_key IS NOT NULL THEN 1 ELSE 0 END),
+    sum(CASE WHEN p.recruiter_screen_date_key IS NOT NULL
+        OR (p.outcome_stage = 'applied'
+            AND p.outcome_reason IN ('not_selected', 'candidate_withdrew'))
+        THEN 1 ELSE 0 END)
+FROM gold.fct_application_pipeline AS p
+JOIN gold.dim_source_channel AS c ON c.channel_key = p.channel_key
+GROUP BY 1
+"""
+
+
+def _ht2(
+    conn: psycopg.Connection[Any], truth: Mapping[str, Any], band: tuple[float, float]
+) -> Check:
+    """The first gate: a decision at applied is an advance, `not_selected` or
+    `candidate_withdrew`; closures aren't decisions (ADR-0015 §7)."""
+    found = {c: (int(a), int(d)) for c, a, d in _rows(conn, _FIRST_GATE)}
+    want = {c: (int(v["advanced"]), int(v["decided"])) for c, v in truth["by_channel"].items()}
+    if found != want:
+        diff = sorted(c for c in set(found) | set(want) if found.get(c) != want.get(c))
+        return Check("ht2", "fail", f"first-gate counts differ for {', '.join(diff)}")
+    rate = {c: a / d for c, (a, d) in found.items() if d}
+    if "referral" not in rate or not rate.get("career_site"):
+        return Check("ht2", "fail", "no first-gate decisions to compare")
+    ratio = rate["referral"] / rate["career_site"]  # equal to the truth's, since the counts are
+    return _banded(
+        "ht2", ratio, band, ratio, "first-gate pass rate, referral / career_site; counts exact"
+    )
+
+
+def _ht4(conn: psycopg.Connection[Any], realized: bool) -> Check:
+    found = {
+        b: (int(a), int(d))
+        for b, a, d in _rows(
+            conn,
+            "SELECT days_to_offer, sum(accepted), sum(declined)"
+            " FROM metrics.m07_offer_acceptance GROUP BY 1",
+        )
+    }
+    rates = []
+    for bucket in BUCKETS:  # in order; an empty bucket says nothing
+        accepted, declined = found.get(bucket, (0, 0))
+        if accepted + declined:
+            rates.append((bucket, accepted / (accepted + declined)))
+    falls = all(later <= earlier for (_, earlier), (_, later) in itertools.pairwise(rates))
+    shown = ", ".join(f"{b} {r:.3f}" for b, r in rates)
+    detail = f"offer acceptance by days to offer: {shown}"
+    if rates and falls:
+        return Check("ht4", "pass", detail)
+    if not realized:  # the generator's own acceptance doesn't fall either: nothing to recover
+        return Check("ht4", "warn", f"{detail}; the truth's doesn't fall at this size either")
+    return Check("ht4", "fail", detail)
+
+
+def _movements(
+    conn: psycopg.Connection[Any], workforce: Mapping[str, Any], held: Sequence[Mapping[str, Any]]
+) -> Check:
+    """M09's months against the truth's, less the changes HRIS still held back at the end."""
+    want: dict[str, list[int]] = {}
+    for kind, key in (("transfer", "transfers_by_month"), ("promotion", "promotions_by_month")):
+        for month, n in workforce[key].items():
+            want.setdefault(month, [0, 0])[kind == "promotion"] = int(n)
+    for change in held:
+        if change["kind"] in ("transfer", "promotion"):
+            want.setdefault(change["day"][:7], [0, 0])[change["kind"] == "promotion"] -= 1
+    got = {
+        _month(m): [int(t), int(p)]
+        for m, t, p in _rows(
+            conn,
+            "SELECT month, sum(transfers), sum(promotions) FROM metrics.m09_internal_mobility"
+            " GROUP BY 1",
+        )
+    }
+    months = sorted(got)
+    diff = [m for m in months if got[m] != want.get(m, [0, 0])]
+    if not months:
+        return Check("workforce", "fail", "no complete months to compare")
+    if diff:
+        shown = ", ".join(f"{m}: {got[m]} not {want.get(m, [0, 0])}" for m in diff[:SAMPLE])
+        return Check("workforce", "fail", f"transfers and promotions differ: {shown}")
+    return Check(
+        "workforce",
+        "pass",
+        f"transfers and promotions in {len(months)} months, less what HRIS held back",
+    )
+
+
+def _banded(
+    name: str, value: float, band: tuple[float, float], realized: float, what: str
+) -> Check:
+    """In band passes. Out of band fails, unless the generator's realized value is out of band
+    too: then the data doesn't hold the effect, and the miss is a warning."""
+    low, high = band
+    detail = f"{what}: {value:.3f}, band [{low}, {high}]"
+    if low <= value <= high:
+        return Check(name, "pass", detail)
+    if not low <= realized <= high:
+        return Check(name, "warn", f"{detail}; the truth's own is {realized:.3f}")
+    return Check(name, "fail", detail)
+
+
+def _rows(conn: psycopg.Connection[Any], query: str, args: tuple[Any, ...] = ()) -> list[Any]:
+    return conn.execute(query.encode(), args).fetchall()
+
+
+def _one(conn: psycopg.Connection[Any], query: str) -> int:
+    row = _rows(conn, query)[0]
+    return int(row[0])
+
+
+def _number(conn: psycopg.Connection[Any], query: str, args: tuple[Any, ...]) -> float | None:
+    value = _rows(conn, query, args)[0][0]
+    return None if value is None else float(value)
+
+
+def _month(value: date) -> str:
+    return value.strftime("%Y-%m")
