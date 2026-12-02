@@ -689,3 +689,25 @@ def test_dq_run_needs_a_warehouse_to_check_it(
     result = runner.invoke(app, ["dq", "run", "--layer", "warehouse"])
     assert result.exit_code == 1
     assert "dq run: no warehouse configured: set HIRESTREAM_WAREHOUSE_DSN" in plain(result.output)
+
+
+def test_check_ground_truth_needs_one_run_and_a_warehouse(
+    silver_lake: Lake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key in ("HIRESTREAM_WAREHOUSE_DSN", "WAREHOUSE_DB_NAME", "WAREHOUSE_DB_USER"):
+        monkeypatch.delenv(key, raising=False)
+    none = runner.invoke(app, ["metrics", "check-ground-truth"])
+    assert none.exit_code == 1 and "name the run with --run-id; _runs/ holds none" in plain(
+        none.output
+    )
+    silver_lake.write_new_json("_runs/gt1/ground_truth.json", {"version": 4})
+    silver_lake.write_new_json("_runs/gt1/manifest.json", {"preset": "tiny"})
+    missing = runner.invoke(app, ["metrics", "check-ground-truth", "--run-id", "gt9"])
+    assert missing.exit_code == 1 and "no ground truth for run gt9" in plain(missing.output)
+    nowhere = runner.invoke(app, ["metrics", "check-ground-truth"])
+    assert nowhere.exit_code == 1
+    assert "metrics check-ground-truth: no warehouse configured" in plain(nowhere.output)
+    refresh = runner.invoke(app, ["metrics", "refresh"])
+    assert refresh.exit_code == 1 and "metrics refresh: no warehouse configured" in plain(
+        refresh.output
+    )

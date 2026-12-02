@@ -31,7 +31,7 @@ from hirestream.transforms import gold, silver_ats, silver_hris, silver_jobboard
 from hirestream.transforms.common import stream_silver, versions
 from hirestream.transforms.common.lake import Lake, LakePaths
 from hirestream.transforms.common.lineage import RunContext
-from hirestream.warehouse import load
+from hirestream.warehouse import ground_truth, load, metrics
 from hirestream.warehouse.gold_files import LocalLake
 from tests.pg import integration, throwaway_db
 from tests.pii import TEST_KEY
@@ -139,6 +139,27 @@ def test_tiny_gold_loads_into_the_warehouse(tiny: Tiny, fresh_db: str) -> None:
     assert {t.table: t.rows for t in first.tables}["fct_jobboard_event"] > 0
     assert [t.status for t in again.tables] == ["unchanged"] * len(gold.TABLES)
     assert loaded == (len(gold.TABLES),)
+
+
+def test_tiny_matches_its_ground_truth_in_the_warehouse(
+    tiny: Tiny, fresh_db: str, backfill: BackfillResult, base_config_path: Path
+) -> None:
+    """SPEC §13.2 on tiny (ADR-0035): every exact check passes; a hidden truth tiny is too small
+    to show (its own acceptance doesn't fall across 55 offers) may only warn."""
+    truth = json.loads(Path(backfill.ground_truth_path).read_text())
+    targets = load_config(base_config_path, "tiny").calibration_targets.hidden_truth_bands
+    bands = {name: tuple(getattr(targets, name)) for name in ("ht1", "ht2", "ht3")}
+    with psycopg.connect(fresh_db, autocommit=True) as conn:
+        load.load(conn, LocalLake.at(tiny.lake.paths), list(gold.TABLES), RUN)
+        metrics.refresh(conn)
+        found = {c.name: (c.status, c.detail) for c in ground_truth.check(conn, truth, bands)}
+    exact = ("ats.hires", "ats.offers_accepted", "ats.offers_declined", "streams.jobboard")
+    assert {name: found[name][0] for name in (*exact, "streams.scheduling", "workforce")} == {
+        name: "pass" for name in (*exact, "streams.scheduling", "workforce")
+    }, found
+    assert found["ht2"][0] == "pass" and "counts exact" in found["ht2"][1]
+    assert found["ht1"][0] in ("pass", "warn") and found["ht4"][0] in ("pass", "warn")
+    assert found["ht3"][0] == "not checked"
 
 
 def test_an_event_kept_twice_stops_the_silver_gate(tiny: Tiny) -> None:

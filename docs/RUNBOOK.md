@@ -454,6 +454,20 @@ The metrics are views in the warehouse's `metrics` schema, one per metric, defin
   counts per period and cut: sum them, then divide.
 - **"relation gold.<table> does not exist"** can't happen after a refresh, which creates the
   tables first; an empty warehouse gives empty views.
+- **Check them against the ground truth** (ADR-0035):
+
+  ```bash
+  uv run --env-file .env hirestream metrics check-ground-truth
+  ```
+
+  - It reads `_runs/<run_id>/ground_truth.json` (the lake's only run; `--run-id` names another)
+    and grades each check `pass`, `warn`, `fail` or `not checked`, then exits 1 on a failure.
+  - **A failed exact check** (ATS counts, `streams.jobboard`, `workforce`): something lost or
+    added rows between the source and the warehouse. Each line names the cells that differ.
+    Look at the matching silver and gold rows; a lake changed by hand, as the T2.10 dev lake was,
+    fails `streams.jobboard` by exactly what was added.
+  - **A warning** is a hidden truth the generator itself didn't realize at this size (tiny's
+    HT4): nothing for the warehouse to recover.
 
 ### PII salt (ADR-0022)
 `HIRESTREAM_PII_SALT` keys every `email_hash`. Set it once per lake and never change it.

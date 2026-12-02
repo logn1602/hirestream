@@ -612,6 +612,77 @@ def metrics_refresh() -> None:
         typer.echo(name)
 
 
+@metrics_app.command("check-ground-truth")
+def metrics_check_ground_truth(
+    run_id: Annotated[
+        str | None,
+        typer.Option(help="The generator run whose truth to check. Default: the lake's only run."),
+    ] = None,
+    config: Annotated[
+        Path, typer.Option(help="The generator config holding the hidden-truth bands.")
+    ] = DEFAULT_CONFIG,
+) -> None:
+    """Check the warehouse against the generator's ground truth (SPEC §13.2, ADR-0035): ATS
+    counts exactly, stream counts within the injected loss, hidden truths within their bands.
+    Exits 1 if any check fails."""
+    import json
+
+    import psycopg
+
+    from hirestream.config import PipelineConfigError, load_pipeline_config
+    from hirestream.warehouse import connect, ground_truth
+    from hirestream.warehouse.gold_files import GoldFilesError, LocalLake
+
+    try:
+        lake = LocalLake.at(load_pipeline_config().lake_paths())
+    except (PipelineConfigError, GoldFilesError) as exc:
+        raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
+    runs = lake.path("_runs")
+    found = sorted(p.parent.name for p in runs.glob("*/ground_truth.json")) if runs.is_dir() else []
+    if run_id is None:
+        if len(found) != 1:
+            typer.echo(
+                f"metrics check-ground-truth: name the run with --run-id; _runs/ holds "
+                f"{', '.join(found) or 'none'}",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        run_id = found[0]
+    if run_id not in found:
+        typer.echo(f"metrics check-ground-truth: no ground truth for run {run_id}", err=True)
+        raise typer.Exit(code=1)
+    truth = json.loads((runs / run_id / "ground_truth.json").read_text(encoding="utf-8"))
+    preset = json.loads((runs / run_id / "manifest.json").read_text(encoding="utf-8"))["preset"]
+    targets = load_config(config, preset).calibration_targets.hidden_truth_bands
+    bands = {name: tuple(getattr(targets, name)) for name in ("ht1", "ht2", "ht3")}
+    dsn = connect.resolve_dsn()
+    if dsn is None:
+        typer.echo(
+            "metrics check-ground-truth: no warehouse configured: set HIRESTREAM_WAREHOUSE_DSN, "
+            "or the WAREHOUSE_DB_* keys in .env and run with `uv run --env-file .env`",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            checks = ground_truth.check(conn, truth, bands)
+    except psycopg.Error as exc:
+        typer.echo(f"metrics check-ground-truth: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"run_id={run_id} preset={preset} warehouse={connect.describe(dsn)}")
+    for c in checks:
+        typer.echo(f"{c.name}: {c.status}: {c.detail}")
+    failed = [c.name for c in checks if c.status == "fail"]
+    counts = {s: sum(c.status == s for c in checks) for s in ("pass", "warn", "not checked")}
+    typer.echo(
+        f"checks: {len(checks)} · pass {counts['pass']} · warn {counts['warn']} · "
+        f"fail {len(failed)} · not checked {counts['not checked']}"
+    )
+    if failed:
+        typer.echo(f"metrics check-ground-truth: failed: {', '.join(failed)}", err=True)
+        raise typer.Exit(code=1)
+
+
 @dq_app.command("run")
 def dq_run(
     layer: Annotated[str, typer.Option(help=f"The gate to check: {', '.join(DQ_LAYERS)}.")],
