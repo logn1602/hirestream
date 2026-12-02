@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import secrets
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
@@ -20,6 +20,8 @@ from hirestream.generator.workforce import EventKind
 from hirestream.generator.world import WorldBuildError
 
 if TYPE_CHECKING:  # Spark modules are imported inside the commands that use them
+    from hirestream.dq.runner import DqRun
+    from hirestream.dq.spec import Layer
     from hirestream.transforms.common.lake import Lake
     from hirestream.transforms.common.lineage import RunContext
     from hirestream.transforms.common.manifest import Mode
@@ -35,9 +37,12 @@ run_app = typer.Typer(no_args_is_help=True, help="Run pipeline jobs.")
 app.add_typer(run_app, name="run")
 ingest_app = typer.Typer(no_args_is_help=True, help="Land source data in bronze.")
 app.add_typer(ingest_app, name="ingest")
+dq_app = typer.Typer(no_args_is_help=True, help="Check data quality.")
+app.add_typer(dq_app, name="dq")
 SILVER_SOURCES = ("scheduling", "jobboard", "ats", "hris")  # SPEC §9.2
 HASHED_SOURCES = ("ats", "hris")  # silver hashes their emails: they need the PII salt
 SILVER_MODES = ("incremental", "bulk")
+DQ_LAYERS = ("silver", "gold")  # the warehouse gate (X-04) comes with the warehouse, T2.12
 
 
 @app.callback()
@@ -498,6 +503,118 @@ def run_gold(
             f"bot rules: {rules or 'none'}; unresolved requisition keys {requisitions:,}, "
             f"employee keys {employees:,}"
         )
+
+
+@dq_app.command("run")
+def dq_run(
+    layer: Annotated[str, typer.Option(help=f"The gate to check: {', '.join(DQ_LAYERS)}.")],
+    checks: Annotated[
+        str | None,
+        typer.Option(help="Comma-separated check ids, e.g. S-JB-01. Default: the layer's all."),
+    ] = None,
+    as_of: Annotated[
+        str | None,
+        typer.Option(
+            help="The UTC time the run is for, ISO-8601; the logical date is the day before. "
+            "Default: now, to the hour."
+        ),
+    ] = None,
+    run_id: Annotated[
+        str | None, typer.Option(help="The pipeline run's id. Default: <UTC time>-dq-<4 hex>.")
+    ] = None,
+) -> None:
+    """Run a gate's data quality checks against the live tables (SPEC §12, ADR-0030). Exits 1
+    when a blocking check fails, so what runs after the gate doesn't."""
+    if layer not in DQ_LAYERS:
+        raise typer.BadParameter(f"choose from {', '.join(DQ_LAYERS)}", param_hint="--layer")
+    moment = _as_of(as_of)
+    # Spark is imported here, not at the top, so `generate` never pays for it.
+    from hirestream import alerts
+    from hirestream.config import PipelineConfigError, load_dq_checks, load_pipeline_config
+    from hirestream.dq import runner, tables
+    from hirestream.transforms import gold
+    from hirestream.transforms.common.lake import Lake
+    from hirestream.transforms.common.session import build_spark_session
+
+    try:
+        config = load_pipeline_config()
+        specs = load_dq_checks(config.dq_checks)
+    except PipelineConfigError as exc:
+        raise typer.BadParameter(str(exc), param_hint="config/") from exc
+    if checks is not None:
+        wanted = [c.strip() for c in checks.split(",") if c.strip()]
+        known = {s.id for s in specs if s.layer == layer}
+        if unknown := [c for c in wanted if c not in known]:
+            raise typer.BadParameter(
+                f"no {layer} check {', '.join(unknown)}; choose from {', '.join(sorted(known))}",
+                param_hint="--checks",
+            )
+        specs = tuple(s for s in specs if s.id in wanted)
+    started = datetime.now(UTC)
+    rid = run_id or f"{started:%Y%m%dT%H%M%SZ}-dq-{secrets.token_hex(2)}"
+    spark = build_spark_session(config.spark_settings(app_name=f"dq-{layer}"))
+    lake = Lake(spark, config.lake_paths())
+
+    def window() -> tuple[date, date]:
+        found = gold.generator_window(lake)
+        return found.sim_start, found.sim_end
+
+    try:
+        result = runner.run(
+            lake,
+            specs,
+            layer=cast("Layer", layer),
+            run_id=rid,
+            as_of=moment,
+            window=window,
+        )
+    except (tables.DqInputError, gold.GoldInputError) as exc:
+        typer.echo(f"dq run: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    _dq_report(result)
+    to, problems = alerts.sinks(lambda line: typer.echo(line, err=True))
+    found = [
+        alerts.Alert(
+            r.spec.id,
+            r.spec.table,
+            r.status,
+            r.spec.blocking,
+            r.observed,
+            r.threshold,
+            result.run_id,
+            r.spec.description,
+        )
+        for r in result.results
+        if r.status != "pass"
+    ]
+    for problem in [*problems, *alerts.send(found, to)]:
+        typer.echo(f"dq run: {problem}", err=True)
+    if blocked := result.blocked:
+        names = ", ".join(f"{r.spec.id} ({r.spec.table})" for r in blocked)
+        typer.echo(
+            f"dq run: {len(blocked)} blocking check{'' if len(blocked) == 1 else 's'} failed: "
+            f"{names}; what runs after the {layer} gate must not",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+
+def _dq_report(result: DqRun) -> None:
+    record = result.record
+    typer.echo(
+        f"run_id={result.run_id} layer={result.layer} as_of={record['as_of']} "
+        f"logical_date={record['logical_date']} attempt={result.attempt}"
+    )
+    for r in result.results:
+        observed = "-" if r.observed is None else f"{r.observed:,.4g}"
+        threshold = "" if r.threshold is None else f" (threshold {r.threshold:,.4g})"
+        partition = "" if r.partition is None else f" [{r.partition}]"
+        typer.echo(f"{r.spec.id} {r.spec.table}{partition}: {r.status} {observed}{threshold}")
+    counts = record["status"]
+    typer.echo(
+        f"checks: {record['checks']} · pass {counts['pass']} · warn {counts['warn']} · "
+        f"fail {counts['fail']} · results: {record['results']}"
+    )
 
 
 def _run_silver_ats(
