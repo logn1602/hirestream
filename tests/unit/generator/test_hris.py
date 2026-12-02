@@ -171,6 +171,26 @@ def test_late_exports_carry_their_true_date(
         assert after[14] == day.isoformat()  # appears late, with its true effective date
 
 
+def test_changes_held_back_past_the_end_are_the_ones_no_file_shows(
+    raw_config: dict[str, Any], write_config: WriteConfig, tmp_path: Path
+) -> None:
+    raw_config["chaos"]["hris"].update(retro_effective_share=1.0, retro_effective_days=[5, 5])
+    cfg = load_config(write_config(quiet(raw_config)), "tiny")
+    result = _simulate(cfg, tmp_path)
+    shown: dict[str, str] = {}  # the latest job_effective_date any file shows for an employee
+    for entry in result.files:
+        for row in _read(tmp_path, date.fromisoformat(entry.path.split("=")[1][:10]))[1]:
+            shown[row[1]] = max(shown.get(row[1], ""), row[14])
+    never = sorted(
+        (e.day, e.employee_id, e.kind)
+        for e in result.events
+        if shown.get(e.employee_id, "") < e.day.isoformat()
+    )
+    assert never  # five days late: the last days' changes come due after sim_end
+    assert result.hris_truth.unexported == never
+    assert min(day for day, _, _ in never) >= cfg.window.sim_end - timedelta(days=4)
+
+
 def test_changes_appear_the_same_day_when_nothing_is_late(
     raw_config: dict[str, Any], write_config: WriteConfig, tmp_path: Path
 ) -> None:

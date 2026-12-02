@@ -63,6 +63,8 @@ class HrisTruth:
     partial: tuple[date, int, int] | None = None  # (snapshot day, rows kept, rows dropped)
     deferred_changes: int = 0  # changes held back to be exported late
     late_exports: int = 0  # of those, exported on their late day (not overtaken by a newer change)
+    # (day, employee_id, kind): changes still held back after the last day, so never exported
+    unexported: list[tuple[date, str, str]] = field(default_factory=list)
 
 
 class HrisExport:
@@ -99,6 +101,7 @@ class HrisExport:
         self._lines: dict[str, str] = {}  # published view; insertion order is employee_id order
         self._drop: dict[str, date] = {}  # terminated rows leave the export on this day
         self._pending: dict[str, date] = {}  # late changes and the day they appear
+        self._held: dict[str, list[WorkforceEvent]] = {}  # the events behind each one
         for emp in workforce.world.employees:
             self._publish(emp)
 
@@ -107,19 +110,20 @@ class HrisExport:
         hired = {event.employee_id for event in events if event.kind == "hire"}
         for emp_id in dict.fromkeys(event.employee_id for event in events):
             if emp_id in self._pending:  # a newer change exports the full current state
-                del self._pending[emp_id]
+                del self._pending[emp_id], self._held[emp_id]
                 self._publish(self._workforce.employee(emp_id))
             elif emp_id in hired:  # hires are never exported late (ADR-0005 §6)
                 self._publish(self._workforce.employee(emp_id))
             elif self._rng.random() < self._retro_share:
                 lo, hi = self._retro_days
                 self._pending[emp_id] = day + timedelta(days=int(self._rng.integers(lo, hi + 1)))
+                self._held[emp_id] = [e for e in events if e.employee_id == emp_id]
                 self.truth.deferred_changes += 1
             else:
                 self._publish(self._workforce.employee(emp_id))
         for emp_id, due in list(self._pending.items()):
             if due <= day:
-                del self._pending[emp_id]
+                del self._pending[emp_id], self._held[emp_id]
                 self._publish(self._workforce.employee(emp_id))
                 self.truth.late_exports += 1
         for emp_id, drop in list(self._drop.items()):
@@ -130,6 +134,12 @@ class HrisExport:
             self.truth.missing_days.append(day)
             return None
         return self._write(day)
+
+    def finish(self) -> None:
+        """After the last day: changes still held back were never exported (ADR-0026)."""
+        self.truth.unexported = sorted(
+            (e.day, e.employee_id, e.kind) for held in self._held.values() for e in held
+        )
 
     def _publish(self, emp: Employee) -> None:
         self._lines[emp.employee_id] = _csv_line(emp)
