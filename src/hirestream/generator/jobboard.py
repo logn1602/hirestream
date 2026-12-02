@@ -78,6 +78,8 @@ class JobBoardTruth:
     applications: Counter[str] = field(default_factory=Counter)  # by channel
     ht3_applications: Counter[tuple[str, str]] = field(default_factory=Counter)  # (month, group)
     ht3_employee_days: Counter[tuple[str, str]] = field(default_factory=Counter)
+    # Every bot visitor id, and whether it sends a known bot user agent (ADR-0029)
+    bot_visitors: dict[str, bool] = field(default_factory=dict)
 
     def summary(self) -> dict[str, int]:
         return {
@@ -183,6 +185,10 @@ class JobBoard:
             )
             for k, is_known in enumerate(known)
         ]
+        self.truth.bot_visitors = {
+            self._visitor_id(number): bool(is_known)
+            for (number, _), is_known in zip(self._bots, known, strict=True)
+        }
         self._employee_visitor: dict[str, tuple[int, str, str]] = {}  # id -> visitor, device, UA
         self._midnight_cache: dict[tuple[date, int], int] = {}
 

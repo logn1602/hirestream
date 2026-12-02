@@ -177,3 +177,13 @@ def test_hris_section_mirrors_the_export(backfill: BackfillResult, truth: dict[s
     rows = sum(entry.records or 0 for entry in backfill.simulation.files)
     assert section["expected_silver_rows"] == rows - 1  # the duplicate collapses
     assert set(truth["expected_quarantine"]["hris"].values()) == {0}
+
+
+def test_the_job_boards_bots_are_named(backfill: BackfillResult, truth: dict[str, Any]) -> None:
+    jobboard = truth["jobboard"]
+    pool = backfill.simulation.jobboard_truth.bot_visitors
+    assert jobboard["bot_visitors"] == sorted(pool)
+    assert len(pool) == 40  # base.yaml's distinct_visitor_pool
+    assert set(jobboard["known_bot_agent_visitors"]) <= set(pool)
+    assert 0 < len(jobboard["known_bot_agent_visitors"]) < len(pool)
+    assert jobboard["bot_events"] == backfill.simulation.jobboard_summary["bot_events"] > 0
