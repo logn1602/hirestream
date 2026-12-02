@@ -97,8 +97,101 @@ def wh(tmp_path: Path, fresh_db: str) -> Iterator[psycopg.Connection[Any]]:
         "dim_employee",
         "v1",
         [
-            {"employee_sk": 100, "employee_id": "E1", "org": "eng"},
-            {"employee_sk": 101, "employee_id": "E2", "org": "ops"},
+            # E1 is promoted from L3 to L4 on 2025-02-15; E2 stays in ops at L2.
+            {
+                "employee_sk": 100,
+                "employee_id": "E1",
+                "org": "eng",
+                "job_level": "L3",
+                "employment_status": "active",
+                "effective_from": date(2025, 1, 1),
+                "effective_to": date(2025, 2, 15),
+                "_first_seen_date": date(2025, 1, 1),
+            },
+            {
+                "employee_sk": 101,
+                "employee_id": "E2",
+                "org": "ops",
+                "job_level": "L2",
+                "employment_status": "active",
+                "effective_from": date(2024, 6, 1),
+                "effective_to": date(9999, 12, 31),
+                "_first_seen_date": date(2025, 1, 1),
+            },
+            {
+                "employee_sk": 102,
+                "employee_id": "E1",
+                "org": "eng",
+                "job_level": "L4",
+                "employment_status": "active",
+                "effective_from": date(2025, 2, 15),
+                "effective_to": date(9999, 12, 31),
+                "_first_seen_date": date(2025, 1, 1),
+            },
+        ],
+    )
+    write_gold(
+        tmp_path,
+        "fct_employee_movement",
+        "v1",
+        [
+            {
+                "employee_id": "E1",
+                "movement_date_key": 20250215,
+                "movement_type": "promotion",
+                "from_org": "eng",
+                "from_job_level": "L3",
+                "to_employee_sk": 102,
+            },
+            {
+                "employee_id": "E2",
+                "movement_date_key": 20250310,
+                "movement_type": "internal_transfer",
+                "from_org": "ops",
+                "from_job_level": "L2",
+                "to_employee_sk": 101,
+            },
+        ],
+    )
+    write_gold(
+        tmp_path,
+        "fct_jobboard_event",
+        "v1",
+        [
+            {
+                "event_id": "j1",
+                "event_type": "job_view",
+                "device_type": "mobile",
+                "event_date_key": 20250106,
+            },
+            {
+                "event_id": "j2",
+                "event_type": "apply_start",
+                "device_type": "mobile",
+                "event_date_key": 20250106,
+            },
+            {
+                "event_id": "j3",
+                "event_type": "job_view",
+                "device_type": "mobile",
+                "event_date_key": 20250106,
+                "is_suspected_bot": True,
+            },
+        ],
+    )
+    write_gold(
+        tmp_path,
+        "agg_jobboard_req_daily",
+        "v1",
+        [
+            {
+                "requisition_sk": 7,
+                "event_date_key": 20250106,
+                "views": 5,
+                "apply_starts": 2,
+                "apply_submits": 1,
+                "bot_views_excluded": 3,
+            }
         ],
     )
     jan6 = date(2025, 1, 6)
@@ -321,3 +414,39 @@ def test_the_refresh_command_lists_its_views(
     assert result.exit_code == 0, result.output
     out = plain(result.output)
     assert f"views: {len(metrics.files())}" in out and "metrics.m01_time_to_hire" in out
+
+
+def test_m09_averages_headcount_over_each_complete_month(wh: psycopg.Connection[Any]) -> None:
+    found = rows(
+        wh,
+        "SELECT month, org, job_level, round(CAST(average_headcount AS numeric), 3), transfers,"
+        " promotions FROM metrics.m09_internal_mobility ORDER BY 1, 2, 3",
+    )
+    assert [(m, o, lvl, float(h), t, p) for m, o, lvl, h, t, p in found] == [
+        (date(2025, 1, 1), "eng", "L3", 1.0, 0, 0),
+        (date(2025, 1, 1), "ops", "L2", 1.0, 0, 0),  # E2's days before 2025-01-01 don't count
+        (date(2025, 2, 1), "eng", "L3", 0.5, 0, 1),  # 14 of 28 days, then promoted out of L3
+        (date(2025, 2, 1), "eng", "L4", 0.5, 0, 0),
+        (date(2025, 2, 1), "ops", "L2", 1.0, 0, 0),
+        (date(2025, 3, 1), "eng", "L4", 1.0, 0, 0),
+        (date(2025, 3, 1), "ops", "L2", 1.0, 1, 0),  # April isn't complete as of 2025-03-31
+    ]
+
+
+def test_m10_counts_the_funnel_without_bots(wh: psycopg.Connection[Any]) -> None:
+    assert rows(
+        wh,
+        "SELECT week, device_type, events, bot_events, views, apply_starts, apply_submits"
+        " FROM metrics.m10_jobboard_funnel",
+    ) == [(date(2025, 1, 6), "mobile", 3, 1, 1, 1, 0)]
+    assert rows(
+        wh,
+        "SELECT week, req_id, views, apply_starts, apply_submits, bot_views_excluded"
+        " FROM metrics.m10_requisition_views",
+    ) == [(date(2025, 1, 6), "R7", 5, 2, 1, 3)]
+
+
+def test_m11_shows_every_load_and_its_duration(wh: psycopg.Connection[Any]) -> None:
+    found = rows(wh, "SELECT count(*), min(seconds) >= 0 FROM metrics.m11_load_durations")
+    assert found == [(len(gold.TABLES), True)]
+    assert rows(wh, "SELECT count(*) FROM metrics.m11_dq_results") == [(0,)]  # no gate ran

@@ -1,8 +1,7 @@
 # METRICS: HireStream
 
 **Source of truth** for metric definitions (SPEC §13). SQL lives in `sql/metrics/`. Weeks are ISO
-weeks (Monday start, UTC). M01 to M08 since T2.13a; M09 to M11 and the ground-truth checks come in
-T2.13b.
+weeks (Monday start, UTC).
 
 For each metric: definition, numerator / denominator, grain, cuts, exclusions, SQL file, and
 ground-truth check (if any).
@@ -92,19 +91,60 @@ spellings).
   the ground truth's starts (calibration 0.156).
 
 ## M09 Internal mobility rate
-T2.13b.
+- **Definition:** internal transfers in a month / the month's average active headcount x 12,
+  annualized; the promotion rate the same way.
+- **Counts:** per month, org and level, the `internal_transfer` and `promotion` movements out of
+  that org and level, and its average active headcount: the active employee-days of
+  `dim_employee` in the month / the month's days. Both sum across cuts, so a rate is
+  sum(transfers) / sum(average_headcount) x 12.
+- **Months:** from the first HRIS snapshot (`min(_first_seen_date)`) to the last month complete as
+  of the data's newest event. A version that started before the first snapshot (its hire date)
+  doesn't count days before it.
+- **View:** `metrics.m09_internal_mobility`. At dev: 91 transfers and 201 promotions in 12
+  months, each month equal to the ground truth less the one promotion HRIS still held back.
 
 ## M10 Job board funnel
-T2.13b.
+- **Definition:** views, apply starts and apply submits with suspected bots left out; the top
+  requisitions by views; the bot share of events.
+- **Counts:** per ISO week, internal or not, and device (v2 events name one): events, bot events,
+  and the funnel's three steps. The bot share is bot_events / events.
+- **Top requisitions:** per week and requisition, views, apply starts, apply submits and the bot
+  views left out, from the daily view (`agg_jobboard_req_daily`). A period's top 50 have the
+  largest sum(views).
+- **Views:** `metrics.m10_jobboard_funnel` and `metrics.m10_requisition_views`. At dev: 1,766,800
+  events, 11.9% from bots, and 478,655 views to 48,633 starts to 32,280 submits.
 
 ## M11 Pipeline health
-T2.13b.
+- **Checks:** every DQ result of each run's latest attempt per gate (`ops.dq_results`), with its
+  source and, for freshness (S-SCH-05, S-JB-05), quarantine rate (S-SCH-02, S-JB-02) and
+  duplicate rate (S-JB-07), what its observed value measures.
+- **Loads:** every warehouse load attempt per table (`ops.load_audit`), with its duration.
+- **Not yet:** the quarantine rate by reason needs each silver run's counts by reason in the
+  warehouse. They come with `ops.pipeline_runs` (T3.2).
+- **Views:** `metrics.m11_dq_results` and `metrics.m11_load_durations`.
 
 ## WBR layout
 <!-- 6-12 charts, KPI tiles, week-over-week and year-over-year (SPEC §13.1). -->
 
 ## Ground-truth verification
-<!-- Exact vs banded checks, HT1–HT4 bands (SPEC §13.2). -->
+`uv run --env-file .env hirestream metrics check-ground-truth [--run-id <generator run>]` checks
+the warehouse against the run's ground truth (ADR-0035). It exits 1 if any check fails.
+
+| Check | Compared | Rule |
+|---|---|---|
+| `ats.hires` | hired applications by start month x channel x internal | exact |
+| `ats.offers_accepted` | accepted offers (a no-start's included) by decision month x channel x internal | exact |
+| `ats.offers_declined` | declined offers by decision month x channel x internal | exact |
+| `streams.jobboard` | the job board fact's events against the truth's `expected_silver_events` | exact |
+| `streams.scheduling` | distinct interviews against scheduled events | short by at most the unusable lines |
+| `ht1` | M05's median latency, overloaded / normal | in band |
+| `ht2` | first-gate decisions and advances per channel; referral / career_site pass rate | counts exact, ratio in band |
+| `ht3` | internal applications per employee-day, long / short tenure in role | not checked: gold keeps no time in role |
+| `ht4` | M07's acceptance across the days-to-offer buckets | falls |
+| `workforce` | M09's transfers and promotions by month | exact, less the changes HRIS held back |
+
+A hidden-truth check whose effect the generator itself didn't realize, as on a preset too small to
+show it, is a warning, not a failure: at tiny, acceptance doesn't fall across its 55 offers.
 Each run's `_runs/<run_id>/ground_truth.json` holds the expected values. The HT1–HT3 bands are
 `calibration_targets.hidden_truth_bands` in `config/generator/base.yaml`. The generator's
 calibration (ADR-0015) measures M01, M02, M05, M07 and M08 with the same definitions, so a change
