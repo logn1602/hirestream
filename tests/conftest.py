@@ -47,7 +47,8 @@ def contracts() -> Contracts:
 
 @pytest.fixture(scope="session")
 def spark() -> Iterator[SparkSession]:
-    """One local session for the whole run, built by the pipeline's own factory (~10 s to start).
+    """One local session per test process (each pytest-xdist worker starts its own), built by
+    the pipeline's own factory (~10 s to start).
 
     Tests share it, so they must not stop it, and must restore any runtime setting they change.
     """
