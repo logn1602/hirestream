@@ -1,4 +1,4 @@
-# TUNING — HireStream
+# TUNING: HireStream
 
 Performance methodology and experiment write-ups (SPEC §18). Harness in T5.1; experiments T5.2–T5.4.
 v1.0.0 needs at least four completed experiments with measured numbers.

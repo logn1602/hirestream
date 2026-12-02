@@ -1,9 +1,9 @@
-# TALKING_POINTS — HireStream
+# TALKING_POINTS: HireStream
 
 Decisions, trade-offs, numbers, and likely interview questions, by phase. Each entry: decision,
 rejected alternative, and a question with a strong answer. Finalised in T6.3.
 
-## Phase 0 — Bootstrap
+## Phase 0: Bootstrap
 
 ### Pinning local Spark to the EMR release (ADR-0002)
 - **Decision:** `emr-spark-8.1.0` (Spark 4.1.1, JDK 17, Python 3.11, ARM64). Local `pyspark==4.1.1`
@@ -41,7 +41,7 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
   bypass actors. Pinning checks to the Actions integration ID means another app can't satisfy a
   required check by posting a status with the same name.
 
-## Phase 1 — Generator
+## Phase 1: Generator
 
 ### Deterministic generation with name-keyed random streams (T1.1)
 - **Decision:** one `SeedSequence(seed, spawn_key=(sha256(name)[:4],))` per subsystem (world,
@@ -379,7 +379,7 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
   ignored, and the default would show up weeks later as a calibration miss. Failing at load time
   costs one line of error output.
 
-## Phase 2 — Batch pipeline MVP
+## Phase 2: Batch pipeline MVP
 
 ### A Spark foundation that checks parity instead of assuming it (T2.1, ADR-0018)
 - **Decision:**
@@ -694,11 +694,11 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
     - Keep "as of" explicit in the column's definition. The two differ whenever the data is
       stale, and that difference is itself a freshness signal.
 
-## Phase 3 — Orchestration and incremental processing
+## Phase 3: Orchestration and incremental processing
 
-## Phase 4 — AWS
+## Phase 4: AWS
 
-## Phase 5 — Tuning and COE
+## Phase 5: Tuning and COE
 
 ## Leadership Principles story map (T6.3)
 | Leadership Principle | Story | Evidence |

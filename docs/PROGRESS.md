@@ -1,25 +1,25 @@
-# PROGRESS — HireStream
+# PROGRESS: HireStream
 
-**Current phase:** 2 · **Next task:** T2.7 · **Last updated:** 2026-12-01 (gold dimensions)
+**Current phase:** 2 · **Next task:** T2.7 · **Last updated:** 2026-12-01 (em dash sweep, quiet versioned reads)
 
 How this works: Claude Code takes the first unchecked task (or the one Shubh names), follows `CLAUDE.md`, and ticks the box inside that task's own PR. Branches are `<type>/<task-id>-<slug>`. `§N` refers to `docs/SPEC.md`.
 
-## Phase 0 — Bootstrap (local, free)
-- [x] **T0.1 Repo bootstrap** (§4) — Commit the kit as-is plus LICENSE (MIT), a README stub, `pyproject.toml` (uv, Python 3.11), `src/hirestream/__init__.py`, `tests/`, and a Makefile skeleton. Create `logn1602/hirestream` (public) with `gh repo create logn1602/hirestream --public --source . --remote origin --push` **after approval**. The only task allowed to commit to `main` directly. Commit: `chore(repo): bootstrap repository`.
-- [x] **T0.2 Dev tooling + CI** (§17, §20) — ruff, mypy, pytest + coverage (report only for now), pre-commit (ruff, ruff-format, mypy, gitleaks, check-yaml, end-of-file-fixer, trailing-whitespace, check-added-large-files ≤ 1 MB), Make targets, `ci.yml` with lint, test, secrets. Branch `ci/t0.2-tooling`.
-- [x] **T0.3 Local stack** (§2.1, §5) — `docker/docker-compose.yml` with `ats-db`, `warehouse-db` (Postgres 16), `metabase`; healthchecks; `.env.example`; `make up` / `make down`. Branch `build/t0.3-local-stack`.
-- [x] **T0.4 ADRs** (§3) — ADR-0001 record architecture decisions; ADR-0002 EMR Serverless release + Spark, Python, Java pins (verify `emr-spark-8.0.0` vs `emr-7.13.0` in current AWS docs; pin local pyspark exactly); ADR-0003 local/cloud parity gaps. Branch `docs/t0.4-adrs`.
-- [x] **T0.5 Doc skeletons** (§21) — DESIGN, DATA_MODEL, METRICS, DQ, TUNING, COST, RUNBOOK, NOTES, TALKING_POINTS, `coe/TEMPLATE.md`, `decisions/TEMPLATE.md`. Branch `docs/t0.5-doc-skeletons`.
-- [x] **T0.6 Protect main** (§17) — Propose the ruleset; apply it via `gh api` only after approval (or give Shubh the UI steps).
+## Phase 0: Bootstrap (local, free)
+- [x] **T0.1 Repo bootstrap** (§4): Commit the kit as-is plus LICENSE (MIT), a README stub, `pyproject.toml` (uv, Python 3.11), `src/hirestream/__init__.py`, `tests/`, and a Makefile skeleton. Create `logn1602/hirestream` (public) with `gh repo create logn1602/hirestream --public --source . --remote origin --push` **after approval**. The only task allowed to commit to `main` directly. Commit: `chore(repo): bootstrap repository`.
+- [x] **T0.2 Dev tooling + CI** (§17, §20): ruff, mypy, pytest + coverage (report only for now), pre-commit (ruff, ruff-format, mypy, gitleaks, check-yaml, end-of-file-fixer, trailing-whitespace, check-added-large-files ≤ 1 MB), Make targets, `ci.yml` with lint, test, secrets. Branch `ci/t0.2-tooling`.
+- [x] **T0.3 Local stack** (§2.1, §5): `docker/docker-compose.yml` with `ats-db`, `warehouse-db` (Postgres 16), `metabase`; healthchecks; `.env.example`; `make up` / `make down`. Branch `build/t0.3-local-stack`.
+- [x] **T0.4 ADRs** (§3): ADR-0001 record architecture decisions; ADR-0002 EMR Serverless release + Spark, Python, Java pins (verify `emr-spark-8.0.0` vs `emr-7.13.0` in current AWS docs; pin local pyspark exactly); ADR-0003 local/cloud parity gaps. Branch `docs/t0.4-adrs`.
+- [x] **T0.5 Doc skeletons** (§21): DESIGN, DATA_MODEL, METRICS, DQ, TUNING, COST, RUNBOOK, NOTES, TALKING_POINTS, `coe/TEMPLATE.md`, `decisions/TEMPLATE.md`. Branch `docs/t0.5-doc-skeletons`.
+- [x] **T0.6 Protect main** (§17): Propose the ruleset; apply it via `gh api` only after approval (or give Shubh the UI steps).
 
 Exit: CI green on main; `make up` healthy; ADR-0002 merged.
 
-## Phase 1 — Generator (§6, §7)
+## Phase 1: Generator (§6, §7)
 - [x] **T1.1** Config models, preset loading, fraction → date calendar, SeedSequence plumbing, `hirestream generate` skeleton, run manifest.
 - [x] **T1.2** World builder: orgs, teams, locations, managers, initial employees (seeded Faker, `.example` domains).
 - [x] **T1.3** Workforce dynamics + HRIS snapshot sink + HRIS chaos.
 - [x] **T1.4** Requisition lifecycle, popularity, evergreen seats.
-- [x] **T1.5** Job-board traffic: external, internal (HT3), bots, seasonality, diurnal curves — vectorized.
+- [x] **T1.5** Job-board traffic, vectorized: external, internal (HT3), bots, seasonality, diurnal curves.
 - [x] **T1.6** ATS engine + source DDL (`sql/ats_source/`) + PostgresSink: stages, channels (HT2), offers (HT4), req-closure rejections, no-starts, reapplies. Split (ADR-0008): T1.6a engine; T1.6b DDL + PostgresSink + CI Postgres (ADR-0009).
 - [x] **T1.7** Scheduling engine: phone screens, loops, interviewer selection with load, reschedules / cancels / no-shows, feedback latency (HT1), v2 panels. Split (ADR-0010, ADR-0011):
   - [x] **T1.7a** engine, interviewer selection, disruptions, feedback + HT1, v1 events, ATS integration
@@ -35,7 +35,7 @@ Exit: CI green on main; `make up` healthy; ADR-0002 merged.
 
 Exit: determinism test green; calibration in range at dev and full; `full` ≥ 10 M events.
 
-## Phase 2 — Batch pipeline MVP, local (§8–§14) → v0.1.0
+## Phase 2: Batch pipeline MVP, local (§8 to §14) → v0.1.0
 - [x] **T2.1** Spark foundation: session factory (local / EMR), lake IO, common utilities, shared test fixture. ADR-0018: verified pipeline settings in both modes, Hadoop-FileSystem lake IO with lake-relative keys, run-scoped lineage, Spark import guard.
 - [x] **T2.2** Bronze manifest + `silver.scheduling_events` (timezone resolution, v1/v2, dedupe, quarantine, touched partitions). Split (ADR-0019):
   - [x] **T2.2a** the transform: rules from the contracts, one reason per line, timezone resolution, v1/v2 unification, dedupe within a batch; reconciled with tiny's ground truth
@@ -60,7 +60,7 @@ Exit: determinism test green; calibration in range at dev and full; `full` ≥ 1
 
 Exit: dev end-to-end clean; CI e2e green; ground truth reconciles. Ask Shubh before tagging **v0.1.0**.
 
-## Phase 3 — Orchestration and incremental processing (§15) → v0.2.0
+## Phase 3: Orchestration and incremental processing (§15) → v0.2.0
 - [ ] **T3.1** Airflow in compose (JRE 17 + pinned pyspark + wheel); thin DAG helpers.
 - [ ] **T3.2** `hirestream_daily` DAG with gates + idempotency test (rerun → identical outputs).
 - [ ] **T3.3** `hirestream_backfill` + bulk-vs-incremental equality test at `tiny`.
@@ -70,9 +70,9 @@ Exit: dev end-to-end clean; CI e2e green; ground truth reconciles. Ask Shubh bef
 
 Exit: 14 consecutive simulated days through Airflow with no manual steps.
 
-## Phase 4 — AWS (§16, §17) → v0.3.0 · costs money: every cloud step needs explicit approval
+## Phase 4: AWS (§16, §17) → v0.3.0 · costs money, so every cloud step needs explicit approval
 - [ ] **T4.1** CDK app + six stacks; `cdk synth` job in CI (no credentials, no lookups); add `infra` to required checks (ask first).
-- [ ] **T4.2** Cost guardrails (budget, Redshift usage limit, EMR caps ≤ account vCPU quota (ADR-0003 G9) + auto-stop, lifecycle rules, tags) + COST.md estimate — before any deploy.
+- [ ] **T4.2** Cost guardrails (budget, Redshift usage limit, EMR caps ≤ account vCPU quota (ADR-0003 G9) + auto-stop, lifecycle rules, tags) + COST.md estimate, all before any deploy.
 - [ ] **T4.3** Spark packaging (`requirements-spark.txt`, zip) + `hirestream cloud submit` for EMR Serverless.
   - Also: check whether S3A supports S3's conditional writes (`If-Match`, `If-None-Match`) for the version pointer. If it doesn't, publish the pointer through the AWS SDK, with `If-Match` on the current pointer's ETag (`If-None-Match: *` for a source's first), so publishing is a real compare-and-swap instead of check-then-replace (ADR-0024).
 - [ ] **T4.4** Redshift baseline DDL + Data API loader (`hirestream cloud load`) + verification.
@@ -81,7 +81,7 @@ Exit: 14 consecutive simulated days through Airflow with no manual steps.
 
 Exit: reproducible cloud run from a clean deploy; costs logged; everything destroyed.
 
-## Phase 5 — Tuning and COE (§18, §19) → v0.4.0
+## Phase 5: Tuning and COE (§18, §19) → v0.4.0
 - [ ] **T5.1** Benchmark harness + suite + results → TUNING.md.
 - [ ] **T5.2** Postgres baseline + E4, E5, E6.
 - [ ] **T5.3** Redshift baseline + E1–E3 in one bounded cloud session (estimate first).
@@ -90,9 +90,9 @@ Exit: reproducible cloud run from a clean deploy; costs logged; everything destr
 
 Exit: ≥ 4 measured experiments; COE-001 closed with merged action items.
 
-## Phase 6 — Polish (§21, §23) → v1.0.0
+## Phase 6: Polish (§21, §23) → v1.0.0
 - [ ] **T6.1** README final (real numbers, diagram, screenshots, quickstart, limitations, next steps).
-- [ ] **T6.2** DESIGN.md final — alternatives: Kinesis vs MSK vs self-managed Kafka; micro-batch vs Structured Streaming; Redshift vs Athena + Iceberg; CDK vs Terraform; custom DQ vs Deequ / Glue Data Quality; Airflow vs Step Functions; snapshot-based SCD2 vs CDC.
+- [ ] **T6.2** DESIGN.md final, with the alternatives: Kinesis vs MSK vs self-managed Kafka; micro-batch vs Structured Streaming; Redshift vs Athena + Iceberg; CDK vs Terraform; custom DQ vs Deequ / Glue Data Quality; Airflow vs Step Functions; snapshot-based SCD2 vs CDC.
 - [ ] **T6.3** TALKING_POINTS.md final + Leadership Principles story map.
 - [ ] **T6.4** Optional stretch (at most two, ask first).
 - [ ] **T6.5** Release v1.0.0 with notes; propose a Featured Work row for the `logn1602/logn1602` profile README (edit that repo only after approval).
@@ -135,3 +135,4 @@ Exit: ≥ 4 measured experiments; COE-001 closed with merged action items.
 | 2026-11-30 | T2.3 (perf) | [#32](https://github.com/logn1602/hirestream/pull/32) | Each stream line is parsed once (ADR-0019 amended): pushing the keep and reject filters through the classification substituted the JSON parse into them 133 times (`PushDownPredicates` and its standalone `PushPredicateThroughNonJoin`, found by excluding rules in combination); the sources now observe the classified lines between the classification and the filters, a floor Spark never pushes a filter below; the job board's full bulk 5,389 s → 221 s, scheduling's 151 s → 42 s, all equal the ground truth on the 1 GB heap; a test counts the parse in the optimized plans; `_confs` applies settings inside its `try` |
 | 2026-11-30 | T2.2 (follow-up) | [#33](https://github.com/logn1602/hirestream/pull/33) | Versioned silver tables (ADR-0024): a bulk run, every ATS rebuild and a source's first run fill a version folder (`_v_<run_id>`, which Spark and pyarrow skip at a table's root) and publish it by replacing `state/current/<source>.json` (one `os.replace` locally, one PUT on S3); a failed run leaves the old version live; the replaced version is kept for a rollback; incremental runs write into the live version; pre-versioning lakes need one bulk run; Iceberg stays §23's stretch; dev bulk times unchanged and equal to the ground truth; pyarrow added as a dev dependency for the load-path test |
 | 2026-12-01 | T2.6 | [#34](https://github.com/logn1602/hirestream/pull/34) | Four gold dimensions (ADR-0025): xxhash64 surrogate keys and INT `yyyymmdd` date keys in `transforms/common/keys.py`; an unknown member `-1` in each (text "unknown"; natural key and ids null); a key guard before every publish (no null or shared keys, no real row keyed -1, exactly one unknown member); each gold table versioned with its own pointer, and `state/gold_runs/<run_id>.json` as the run's record; the four rebuild in full each run, since SCD1 keeps no history; `days_open` counts to the extract's watermark, the data's newest change, so re-extracting the same data gives the same gold (a test, and three extracts of dev with identical `dim_requisition`), where counting to the extract's time read 335 days high in a replayed lake; `hirestream run gold [--tables]`; at dev on a throwaway ATS database, rows equal the generated rows + 1, every key is unique and recomputes from its natural key, 5.5 s at a 285 MB peak heap |
+| 2026-12-01 | T2.6 (follow-up) | [#36](https://github.com/logn1602/hirestream/pull/36) | Every em dash in docs/ and CLAUDE.md rewritten (159: 12 titles, 64 headings, 82 in body text, 1 in a code block), each sentence reworded rather than the character swapped; NOTES's older headings take its newer form; en dashes (173) are left for a separate change. The session drops Spark's "All paths were ignored" warning, which every read of a `_v_` version logged, with a log4j2 filter on that one message, so the `DataSource` logger's other warnings still print; a test reads a version folder and checks what the logger wrote; first opened as [#35](https://github.com/logn1602/hirestream/pull/35), which merged into #34's branch instead of main (NOTES) |

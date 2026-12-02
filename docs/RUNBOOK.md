@@ -1,4 +1,4 @@
-# RUNBOOK — HireStream
+# RUNBOOK: HireStream
 
 Alert → diagnosis → fix. Every DQ alert links to an anchor here. Anchors use the check ID
 (e.g. `#s-jb-01`).
@@ -145,7 +145,7 @@ bypass actors.
 - **Emergency disable** (admin only; re-enable straight after):
   `gh api -X PUT repos/logn1602/hirestream/rulesets/<id> -f enforcement=disabled`
 
-**Symptom:** every PR shows "Expected — Waiting for status to be reported" on a check and can't merge.
+**Symptom:** every PR shows a check as "Expected", with "Waiting for status to be reported", and can't merge.
 **Cause:** a CI job was renamed or removed, so the required check name never reports.
 **Fix:** rename a job in `ci.yml` and the context in `main.json` in the same PR, then reapply the
 ruleset once it merges. Adding a required check (e.g. `e2e-tiny` in T2.15, `infra` in T4.1) follows
@@ -184,6 +184,10 @@ state/current/scheduling.json      {"source": "scheduling", "version": <run_id>,
   building. Check that no other job for the source is running, then rerun.
 - **What stays:** after a publish, the new version and the one it replaced; everything else
   under the source's folders is deleted.
+- **Spark's "All paths were ignored" warning** no longer prints. Spark logged it for every read
+  of a `_v_` folder, because the name starts with `_`, and then read the folder anyway. The
+  session drops that one message (`session.drop_ignored_paths_warning`). The `DataSource`
+  logger's other warnings still print, so a warning from it now means something else.
 
 ### Silver from stream bronze (T2.2b, T2.3; ADR-0019, ADR-0020)
 Every command below takes `--source scheduling` or `--source jobboard`; the examples use
@@ -383,9 +387,6 @@ Needs HRIS bronze (`make generate`) and the PII salt (below).
   - `state/gold_runs/<run_id>.json`, write-once: per table, its version, rows and `published`;
     the inputs; mode, as-of and reprocess days;
   - `state/current/gold/<table>.json`: each table's live version.
-- **`WARN DataSource: All paths were ignored: …/_v_<version>`** is harmless. Spark warns when an
-  explicit path's name starts with `_`, then reads it anyway. Every read of a versioned table
-  logs it.
 - **Speed (a 10-core Mac, dev):** all four take 5.5 s, most of it Spark starting, with a peak heap
   of 285 MB: 761 dates, 6 channels, 405 requisitions and 36,726 candidates, each count including
   the unknown member.

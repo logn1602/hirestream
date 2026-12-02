@@ -1,4 +1,4 @@
-# HireStream — Technical Specification
+# HireStream: Technical Specification
 
 Version 1.0 · Owner: Shubh Dave (GitHub `logn1602`) · Status: approved for build
 
@@ -34,10 +34,10 @@ HireStream simulates the recruiting and internal-mobility systems of **Halcyon**
 
 ## 1. Scope and non-goals
 In scope: everything in §0.1. Out of scope:
-- Real personal data of any kind. **No demographic or protected attributes exist anywhere** in the generator, lake, or warehouse — by design.
+- Real personal data of any kind. **No demographic or protected attributes exist anywhere** in the generator, lake, or warehouse, by design.
 - Candidate scoring or any ML that ranks people.
 - Long-running streaming jobs. Events land in S3 as micro-batches (the trade-off is argued in DESIGN.md).
-- Managed Airflow (MWAA), Kubernetes, RDS — cost. Airflow runs locally; the ATS stays a local Postgres "on-prem" source even in cloud mode.
+- Managed Airflow (MWAA), Kubernetes and RDS, because of their cost. Airflow runs locally; the ATS stays a local Postgres "on-prem" source even in cloud mode.
 - Dashboard auth or hosting beyond localhost.
 
 ## 2. Architecture
@@ -183,18 +183,18 @@ hirestream cloud {deploy,destroy,status,upload-artifacts,submit,load,bench}   # 
 ```
 Every command logs a `run_id` and writes `ops` records. `hirestream cloud …` refuses to run unless `AWS_PROFILE` is set, and prints what it is about to do before doing it.
 
-## 6. Generator — the Halcyon simulation
+## 6. Generator: the Halcyon simulation
 Parameters: `config/generator/base.yaml`. Code never hard-codes a rate or distribution.
 
 ### 6.1 Principles
 - **Day-stepped discrete simulation** over `[sim_start, sim_end]`. Each entity (employee, requisition, application, interview) is a small state machine advanced once per simulated day; intra-day timestamps are sampled from diurnal curves.
-- **Deterministic.** One `numpy.random.SeedSequence(seed)` spawns an independent child generator per subsystem (world, workforce, requisitions, jobboard, ats, scheduling, chaos, hris_chaos — ADR-0005), keyed by name, so changing one subsystem doesn't reshuffle the others. Faker is seeded. Emission order is deterministic. Same code + preset + seed ⇒ byte-identical outputs (file hashes recorded in the manifest).
+- **Deterministic.** One `numpy.random.SeedSequence(seed)` spawns an independent child generator per subsystem (world, workforce, requisitions, jobboard, ats, scheduling, chaos, and hris_chaos from ADR-0005), keyed by name, so changing one subsystem doesn't reshuffle the others. Faker is seeded. Emission order is deterministic. Same code + preset + seed ⇒ byte-identical outputs (file hashes recorded in the manifest).
 - **Memory-bounded streaming output.** Never materialize the full event set. Vectorize the clickstream with numpy; serialize with orjson; use Faker only for person attributes.
-- **Special events are fractions of the window** (`at: 0.5`) resolved to concrete dates in the run manifest, so every preset — including CI's `tiny` — exercises every code path.
+- **Special events are fractions of the window** (`at: 0.5`) resolved to concrete dates in the run manifest, so every preset, including CI's `tiny`, exercises every code path.
 - **Ground truth is recorded as it is created** (what actually happened, before chaos), so downstream metrics can be verified.
 
 ### 6.2 Time model
-- `event_ts` — when it truly happened. `sent_ts` — `event_ts` + 0–5 s producer delay. `arrival_ts` — `sent_ts` + chaos delivery lag (§6.8).
+- `event_ts` is when it truly happened, `sent_ts` is `event_ts` plus a 0 to 5 s producer delay, and `arrival_ts` is `sent_ts` plus the chaos delivery lag (§6.8).
 - Clickstream: bimodal diurnal curve around the configured local hours of the visitor's location. Interviews: weekdays, business hours in the interviewer's timezone.
 - Local bronze files are bucketed by **arrival hour (UTC)**, the way Firehose buckets by arrival.
 
@@ -215,7 +215,7 @@ Parameters: `config/generator/base.yaml`. Code never hard-codes a rate or distri
 - External expected views per open req-day = `base_daily_views_per_open_req` × popularity × seasonality(month) × day-of-week × posting-age decay (half-life; evergreen reqs don't decay).
 - Views are grouped into sessions (geometric size, capped), with optional search, home page, saves, `apply_start`, and `apply_submit` per the configured probabilities. `returning_visitor_share` reuses `visitor_id`s.
 - Internal: each active employee browses with daily probability `p_employee_browses_per_day`; at or beyond the tenure-in-role threshold, browsing × `browse_multiplier` and applying × `apply_multiplier` (HT3). Internal sessions carry `employee_id`.
-- Every `apply_submit` creates an ATS application (`career_site` or `internal`) with the same `application_id` — the cross-source join key.
+- Every `apply_submit` creates an ATS application (`career_site` or `internal`) with the same `application_id`, the cross-source join key.
 - Bots: `session_share` of sessions come from a small visitor pool with 30–300 job views and no applies; a quarter use known bot user agents, the rest spoof browsers.
 - Schema v2 (`chaos.schema_v2.jobboard_at`) adds `device_type` to `context`.
 - Session structure, pacing, referrers, bot pacing, sinks before T1.8, and candidate/application ids: **ADR-0007**.
@@ -226,7 +226,7 @@ Parameters: `config/generator/base.yaml`. Code never hard-codes a rate or distri
 - Stage machine: `applied → recruiter_screen → phone_screen → onsite → offer`. At each gate: advance, withdraw, or reject per `p_advance` / `p_withdraw` (external vs internal). `first_gate_channel_multiplier` scales the `applied → recruiter_screen` advance probability (HT2), capped at 0.95.
 - Time in `applied` and `recruiter_screen`: lognormal `stage_delay_days` (rejections × `rejection_delay_multiplier`). Time in `phone_screen` and `onsite` is **emergent**: scheduling lead time + reschedules + the wait for all feedback (capped at `feedback_wait_cap_days`) + `interview_stage_decision_delay_days`. Slow feedback therefore slows hiring, on purpose.
 - The gate decision is sampled first; interview recommendations are then sampled consistent with it (`recommendation_given_decision`).
-- Offers: accept probability = base − `per_day` × max(0, days_to_offer − `threshold_days`), floored at `accept_probability_floor` (HT4). Accepted offers get a start date. `no_start_probability` of accepted offers flip to `no_start` 1–10 days after the start date — a late correction the accumulating snapshot must absorb.
+- Offers: accept probability = base − `per_day` × max(0, days_to_offer − `threshold_days`), floored at `accept_probability_floor` (HT4). Accepted offers get a start date. `no_start_probability` of accepted offers flip to `no_start` 1 to 10 days after the start date: a late correction the accumulating snapshot must absorb.
 - Writes go to the ATS schema in §7.4. Backfill mode bulk-loads the final state plus the full `application_stage_changes` history with `COPY`; live-tail mode applies daily inserts and updates.
 - Interview-stage stand-in until T1.7, offers and seats, how hires join the workforce, no-starts, and the ATS go-live ramp: **ADR-0008**.
 
@@ -260,9 +260,9 @@ How stream chaos is drawn (per delivered copy, a fixed number of draws per event
 
 ### 6.10 Run outputs
 Under `<lake>/_runs/<run_id>/`:
-- `manifest.json` — preset, seed, config hash, git commit, the resolved special-event calendar, per-file sha256 and counts.
-- `ground_truth.json` — realized facts before chaos: hires and offers by month × channel × internal; transfers and promotions by month; feedback latency quantiles overall and by overload flag; realized HT1–HT4 effect sizes; injected duplicates, malformed, and unresolvable counts by source and kind; expected quarantine counts by reason.
-- `generation_report.md` — counts per source and event type, calibration results against `calibration_targets` (pass/warn), runtime, peak RSS.
+- `manifest.json` holds the preset, seed, config hash, git commit, the resolved special-event calendar, and per-file sha256 and counts.
+- `ground_truth.json` holds realized facts before chaos: hires and offers by month × channel × internal; transfers and promotions by month; feedback latency quantiles overall and by overload flag; realized HT1 to HT4 effect sizes; injected duplicates, malformed, and unresolvable counts by source and kind; expected quarantine counts by reason.
+- `generation_report.md` holds counts per source and event type, calibration results against `calibration_targets` (pass/warn), runtime, and peak RSS.
 
 What each count and calibration target means, UTC months, expected quarantine, and which file is hashed: **ADR-0015**.
 
@@ -293,12 +293,12 @@ JSON Schemas live in `contracts/<source>/<event_type>.v<N>.json`. They are the s
 | event_type | Payload fields (v1) | v2 changes |
 |---|---|---|
 | `interview_scheduled` | `interview_id`, `application_id`, `req_id`, `interview_type` (phone_screen, onsite), `loop_id` (null for phone), `session_index` (null for phone), `interviewer_id`, `scheduled_start` (local ISO-8601 **with offset**), `duration_minutes`, `timezone` (IANA), `coordinator_id` | `interviewer_id` → `interviewer_ids` (array); adds `interview_format` (virtual, in_person) |
-| `interview_rescheduled` | `interview_id`, `previous_start`, `new_start` (same rules as `scheduled_start`), `timezone`, `reason` (candidate_conflict, interviewer_conflict, other), `initiated_by` (candidate, interviewer, coordinator) | — |
-| `interview_cancelled` | `interview_id`, `reason` (candidate_withdrew, position_filled, interviewer_unavailable, other) | — |
-| `interview_completed` | `interview_id`, `actual_start`, `actual_end` (UTC `Z`) | — |
-| `interview_no_show` | `interview_id`, `no_show_party` (candidate, interviewer) | — |
-| `feedback_submitted` | `feedback_id`, `interview_id`, `interviewer_id`, `recommendation` (strong_hire, hire, no_hire, strong_no_hire), `word_count` | — |
-| `feedback_updated` | `feedback_id`, `interview_id`, `interviewer_id`, `recommendation` | — |
+| `interview_rescheduled` | `interview_id`, `previous_start`, `new_start` (same rules as `scheduled_start`), `timezone`, `reason` (candidate_conflict, interviewer_conflict, other), `initiated_by` (candidate, interviewer, coordinator) | none |
+| `interview_cancelled` | `interview_id`, `reason` (candidate_withdrew, position_filled, interviewer_unavailable, other) | none |
+| `interview_completed` | `interview_id`, `actual_start`, `actual_end` (UTC `Z`) | none |
+| `interview_no_show` | `interview_id`, `no_show_party` (candidate, interviewer) | none |
+| `feedback_submitted` | `feedback_id`, `interview_id`, `interviewer_id`, `recommendation` (strong_hire, hire, no_hire, strong_no_hire), `word_count` | none |
+| `feedback_updated` | `feedback_id`, `interview_id`, `interviewer_id`, `recommendation` | none |
 
 `event_ts` is the moment the action occurred (for feedback, the submission time).
 
@@ -313,14 +313,14 @@ JSON Schemas live in `contracts/<source>/<event_type>.v<N>.json`. They are the s
 | `apply_submit` | `req_id`, `application_id`, `candidate_id` |
 
 ### 7.4 ATS source schema (Postgres database `ats`)
-Treat it as a vendor schema: the pipeline adapts to it, never the reverse. Timestamps are `timestamp without time zone` holding UTC — a documented quirk.
+Treat it as a vendor schema: the pipeline adapts to it, never the reverse. Timestamps are `timestamp without time zone` holding UTC, a documented quirk.
 
 | Table | Columns (primary key first) |
 |---|---|
 | `candidates` | `candidate_id`, first_name, last_name, email, phone, location_city, location_country, is_internal, employee_id, created_at, updated_at |
 | `requisitions` | `req_id`, title, role_family, job_level, org, team, location_city, headcount, hiring_manager_id, recruiter_id, status (open, on_hold, filled, cancelled), is_evergreen, is_internal_only, opened_at, closed_at, created_at, updated_at |
 | `applications` | `application_id`, candidate_id, req_id, source_channel (career_site, referral, sourced, agency, internal), applied_at, current_stage, status (active, rejected, withdrawn, hired, offer_declined, no_start), status_reason, updated_at |
-| `application_stage_changes` | `change_id` (bigserial), application_id, from_stage, to_stage, from_status, to_status, reason, changed_at, changed_by — append-only |
+| `application_stage_changes` | `change_id` (bigserial), application_id, from_stage, to_stage, from_status, to_status, reason, changed_at, changed_by (append-only) |
 | `offers` | `offer_id`, application_id (unique), extended_at, status (extended, accepted, declined, rescinded), decided_at, start_date, updated_at |
 
 Index every `updated_at`, and `application_stage_changes(change_id)`. DDL: `sql/ats_source/001_schema.sql`; connection, overwrite, constraints, and payload hashes: **ADR-0009**.
@@ -330,7 +330,7 @@ A full export of all employees (active, on leave, and terminated within the rete
 
 Columns: `snapshot_date, employee_id, first_name, last_name, work_email, hire_date, org, team, role_family, job_level, manager_id, location_city, employment_status (active, leave, terminated), termination_date, job_effective_date, ats_candidate_id`.
 
-## 8. Bronze — raw landing, immutable
+## 8. Bronze: raw landing, immutable
 ```
 bronze/
   scheduling/yyyy=…/mm=…/dd=…/hh=…/*.jsonl.gz      # arrival time (UTC), Firehose-style
@@ -344,7 +344,7 @@ bronze/
 - ATS extract (`hirestream ingest ats`): mutable tables are pulled incrementally with `updated_at > watermark − 1 h overlap` (catches in-flight transactions; the resulting duplicates are resolved in silver). `application_stage_changes` is pulled with `change_id > last_max_change_id`. Watermarks advance only after the extract is durably written: one write-once record per extract under `state/ats_watermarks/` (ADR-0021 replaced the single `state/ats_watermarks.json`). Known limitation: hard deletes are invisible to watermark extraction (CDC is a stretch goal, §23). One snapshot for all tables, COPY → Parquet, the watermark records, reloaded sources, and the `change_id` limitation: **ADR-0021**.
 - HRIS landing checks that the file exists, is non-empty, and has a header, then copies it unchanged.
 
-## 9. Silver — cleaned and conformed
+## 9. Silver: cleaned and conformed
 
 ### 9.1 Common rules
 - Parquet (snappy). Stream tables are partitioned by `event_date` (UTC date of `event_ts`), ATS stage changes by `change_date`, HRIS by `snapshot_date`.
@@ -366,10 +366,10 @@ bronze/
 | `silver.ats_stage_changes` | one row per `change_id` | Append-only |
 | `silver.hris_snapshots` | one row per (`snapshot_date`, `employee_id`) | Column alias map (`mgr_id` → `manager_id`); identical duplicate rows collapsed; conflicting duplicates quarantined + DQ error; names dropped, email hashed |
 
-## 10. Gold — Kimball model
+## 10. Gold: Kimball model
 
 ### 10.1 Conventions
-- Surrogate keys: `BIGINT = xxhash64(<natural key parts>)` — deterministic, so rebuilds are idempotent. Every dimension has an unknown member with key `-1`; facts that can't resolve a key get `-1` and are re-resolved when their partitions are reprocessed.
+- Surrogate keys are `BIGINT = xxhash64(<natural key parts>)`. They are deterministic, so rebuilds are idempotent. Every dimension has an unknown member with key `-1`; facts that can't resolve a key get `-1` and are re-resolved when their partitions are reprocessed.
 - Date keys are `INT yyyymmdd`; timestamps are UTC; durations are precomputed (`DOUBLE`, days or hours, 2 decimals).
 - Physical format: Parquet in `gold/<table>/`; large facts partitioned by date key.
 
@@ -380,10 +380,10 @@ bronze/
 | `dim_employee` | **SCD2** | `employee_sk` | Type 2: org, team, role_family, job_level, manager_id, location_city, employment_status, termination_date. Type 1: hire_date, email_hash, ats_candidate_id. Plus `employee_id`, `effective_from`, `effective_to` (exclusive; `9999-12-31` when current), `is_current`, `version_number`, `record_hash` |
 | `dim_interviewer` | role-playing view over `dim_employee` | `employee_sk` | same as `dim_employee` |
 | `dim_requisition` | SCD1 | `requisition_sk` | req_id, title, role_family, job_level, org, team, location_city, headcount, is_evergreen, is_internal_only, status, opened_date, closed_date, hiring-manager and recruiter employee ids, days_open |
-| `dim_candidate` | SCD1 | `candidate_sk` | candidate_id, is_internal, employee_id, location_city, location_country, email_hash, first_applied_date — no names |
+| `dim_candidate` | SCD1 | `candidate_sk` | candidate_id, is_internal, employee_id, location_city, location_country, email_hash, first_applied_date; no names |
 | `dim_source_channel` | static | `channel_key` | channel, channel_group (inbound: career_site; outbound: sourced, agency; referral; internal) |
 
-### 10.3 SCD2 algorithm — `dim_employee` from daily snapshots
+### 10.3 SCD2 algorithm: `dim_employee` from daily snapshots
 1. Process snapshots in date order; compute `record_hash` over the Type 2 attributes.
 2. A change is a hash that differs from the employee's current version.
 3. `effective_from` = `job_effective_date` when it is ≤ the snapshot date and later than the current version's `effective_from`; otherwise the snapshot date. (Honors retro changes; clamps impossible dates and emits a DQ warning.)
@@ -391,30 +391,30 @@ bronze/
 5. First sighting: `effective_from = hire_date` if it is ≤ the snapshot date, else the snapshot date.
 6. **Absence never closes a version.** Terminations come only from `employment_status`. Active employees disappearing unexpectedly is a DQ signal (S-HR-04), not a dimension change.
 7. Missing snapshot days produce no gaps: changes appear the next day with their true effective dates.
-8. Two modes — full rebuild, and incremental (new snapshot dates plus a re-process of the last N days when late or corrected files arrive) — must produce identical tables (tested).
+8. Two modes, a full rebuild and an incremental one (new snapshot dates plus a re-process of the last N days when late or corrected files arrive), must produce identical tables (tested).
 
 Point-in-time lookup for facts: `effective_from ≤ event_date < effective_to`, resolved **in Spark at fact build**, so warehouse joins are equi-joins on `employee_sk`.
 
 ### 10.4 Facts
-**`fct_application_pipeline`** — accumulating snapshot, one row per `application_id`.
+**`fct_application_pipeline`**: accumulating snapshot, one row per `application_id`.
 - Columns: application_id, candidate_sk, requisition_sk, channel_key, is_internal; milestone date keys `applied`, `recruiter_screen`, `phone_screen`, `onsite`, `offer`, `offer_decision`, `start` (nullable except applied; each is the first entry into that stage); current_stage; outcome (in_progress, hired, rejected, withdrawn, offer_declined, no_start); outcome_stage; outcome_reason; lags `days_applied_to_screen`, `days_screen_to_phone`, `days_phone_to_onsite`, `days_onsite_to_offer`, `days_applied_to_offer`, `days_offer_to_decision`, `days_applied_to_accept` (time to hire); interview_count; feedback_pending_count; last_event_ts; row_hash; `_updated_run_id`.
 - Build: recompute rows for applications touched in the window (a stage change, offer update, or interview event in touched partitions) from their full history, then MERGE on `application_id` where `row_hash` changed.
 
-**`fct_interview`** — one row per (`interview_id`, interviewer).
+**`fct_interview`**: one row per (`interview_id`, interviewer).
 - Columns: interview_id, interviewer_employee_sk (point-in-time at the scheduled date), interviewer_employee_id, application_id, requisition_sk, candidate_sk, interview_type, loop_id, session_index, interview_format, original_scheduled_start_utc, scheduled_start_utc (final), scheduled_date_key, reschedule_count, final_status (scheduled, completed, cancelled, no_show_candidate, no_show_interviewer), completed_at_utc, feedback_submitted_at_utc, feedback_latency_hours, feedback_within_24h, feedback_within_48h, feedback_missing (completed with no feedback after 7 days), recommendation (latest), recommendation_updated, interviewer_weekly_load (that interviewer's interviews that ISO week, excluding cancelled), is_overloaded (load > soft cap), start_tz_inferred.
 - The grain was chosen so the v2 scalar → array change explodes cleanly: a panel produces two rows, each with its own feedback.
 
-**`fct_jobboard_event`** — one row per deduped event, partitioned by `event_date_key`.
+**`fct_jobboard_event`**: one row per deduped event, partitioned by `event_date_key`.
 - Columns: event_id, event_ts_utc, event_date_key, event_type, session_id, visitor_id, employee_sk (null for external visitors; `-1` if unresolved), is_internal, requisition_sk (null when the event has no req; `-1` if unresolved), application_id, page_type, referrer_type, device_type, results_count, position_in_results, is_suspected_bot, bot_rule.
 - Bot rules (per visitor-day): more than 60 job views in any 10-minute window; or a known bot user agent; or a session with more than 100 job views and no other event types.
 
-**`agg_jobboard_req_daily`** — req × day: views, unique_visitors, internal_views, saves, apply_starts, apply_submits, bot_views_excluded. Bots are excluded from every other measure.
+**`agg_jobboard_req_daily`** (req × day): views, unique_visitors, internal_views, saves, apply_starts, apply_submits, bot_views_excluded. Bots are excluded from every other measure.
 
-**`fct_employee_movement`** — one row per `dim_employee` version transition, plus hires and terminations.
+**`fct_employee_movement`**: one row per `dim_employee` version transition, plus hires and terminations.
 - Columns: employee_id, movement_date_key, movement_type, from/to org, team, level, manager, location; change flags `org_changed`, `team_changed`, `level_changed`, `manager_changed`, `location_changed`; via_internal_application; application_id; from/to employee_sk.
 - Classification, first match wins: `termination` (status → terminated) → `new_hire` (first version) → `reorg_move` (≥ 5 members of one team change org on the same day) → `internal_transfer` (matches an ATS internal hire whose start date is within ± 7 days) → `promotion` (level up) → `lateral_move` (org or team change) → `manager_change` → `location_change`.
 
-**`fct_headcount_monthly`** (added by tuning experiment E5) — periodic snapshot: month × org × team × level × location headcount.
+**`fct_headcount_monthly`** (added by tuning experiment E5) is a periodic snapshot: headcount by month × org × team × level × location.
 
 ### 10.5 Reprocessing window
 Gold rebuilds the affected partitions: touched partitions reported by silver ∪ the trailing 7 days as a safety net. Dimensions rebuild incrementally; facts re-resolve keys against the current dimensions each time.
@@ -422,7 +422,7 @@ Gold rebuilds the affected partitions: touched partitions reported by silver ∪
 ## 11. Warehouse
 - Schemas: `gold` (tables), `staging` (load targets), `ops` (dq_results, pipeline_runs, load_audit), `metrics` (views for dashboards).
 - **Local Postgres**: DDL in `sql/ddl/postgres/`; B-tree indexes on foreign keys and date keys to start. Alternatives are tuning experiments, not defaults.
-- **Redshift**: DDL in `sql/ddl/redshift/` — a baseline with `DISTSTYLE AUTO` and no explicit sort keys. Tuned variants live in `sql/tuning/`.
+- **Redshift**: DDL in `sql/ddl/redshift/`, a baseline with `DISTSTYLE AUTO` and no explicit sort keys. Tuned variants live in `sql/tuning/`.
 - Load protocol per table, in one transaction where supported:
   1. Gold Parquet is final in the lake.
   2. Load into `staging.<table>`. Local: pyarrow scan → psycopg `COPY … FROM STDIN` in batches. Cloud: `COPY … FROM 's3://…' IAM_ROLE … FORMAT AS PARQUET` through the Redshift Data API.
@@ -518,9 +518,9 @@ For M01, M03, M05, M07, M08, and M09: a **6-12 chart** (trailing 6 ISO weeks bes
   - HT4: offer acceptance falls monotonically across the days-to-offer buckets
 
 ## 14. Dashboards
-`dashboards/metabase_bootstrap.py` is idempotent (matches objects by name) and uses the Metabase REST API — verify endpoints against the running version. It completes first-time setup, registers `warehouse-db`, creates native-SQL questions from `sql/metrics/*.sql`, and builds two dashboards:
-- **HireStream WBR** — 6-12 charts and KPI tiles for M01, M03, M05, M07, M08, M09, plus M10.
-- **Pipeline Health** — M11 and the latest DQ failures.
+`dashboards/metabase_bootstrap.py` is idempotent (matches objects by name) and uses the Metabase REST API (verify endpoints against the running version). It completes first-time setup, registers `warehouse-db`, creates native-SQL questions from `sql/metrics/*.sql`, and builds two dashboards:
+- **HireStream WBR**: 6-12 charts and KPI tiles for M01, M03, M05, M07, M08, M09, plus M10.
+- **Pipeline Health**: M11 and the latest DQ failures.
 
 Screenshots go to `docs/img/`.
 
@@ -577,8 +577,8 @@ Each experiment: hypothesis → one change → median and p90 before/after → p
 v1.0.0 needs at least four completed experiments with measured numbers.
 
 ## 19. Incident drills and COE
-- **Drills (Phase 3, documented in RUNBOOK)**: `late_burst` — corrections flow through the reprocessing window; `hris_partial_file` — S-HR-02 and S-HR-04 trip the circuit breaker and nothing is published.
-- **COE-001 (Phase 5)**: run `silent_schema_break` at `dev` against the Phase 2 catalog. The renamed field parses as a *valid* event with `req_id = null`, so nothing is quarantined and the key-coverage checks pass (null is not the same as unresolved) — the job-board funnel silently loses a day of attribution. Capture the impact, write `docs/coe/COE-001-silent-schema-break.md`, implement the action items (S-JB-03 null-rate check on `req_id` for req-bearing events; an unknown-field drift check against the contracts; a producer contract test), backfill the affected partitions, and show the metrics restored.
+- **Drills (Phase 3, documented in RUNBOOK)**: in `late_burst`, corrections flow through the reprocessing window; in `hris_partial_file`, S-HR-02 and S-HR-04 trip the circuit breaker and nothing is published.
+- **COE-001 (Phase 5)**: run `silent_schema_break` at `dev` against the Phase 2 catalog. The renamed field parses as a *valid* event with `req_id = null`, so nothing is quarantined and the key-coverage checks pass (null is not the same as unresolved). The job-board funnel silently loses a day of attribution. Capture the impact, write `docs/coe/COE-001-silent-schema-break.md`, implement the action items (S-JB-03 null-rate check on `req_id` for req-bearing events; an unknown-field drift check against the contracts; a producer contract test), backfill the affected partitions, and show the metrics restored.
 - COE template: Summary · Impact (who, what, how long) · Timeline (UTC) · Detection · Root cause (5 Whys) · What went well / what didn't · Action items (owner, priority, status, PR) · Lessons · Appendix (queries, charts).
 
 ## 20. Testing
@@ -590,7 +590,7 @@ v1.0.0 needs at least four completed experiments with measured numbers.
 ## 21. Documentation deliverables
 | File | Content |
 |---|---|
-| README.md | Pitch, architecture diagram, results with real numbers, screenshots, 3-command quickstart, repo tour, limitations, next steps, "synthetic data — no real people" note |
+| README.md | Pitch, architecture diagram, results with real numbers, screenshots, 3-command quickstart, repo tour, limitations, next steps, "synthetic data, no real people" note |
 | DESIGN.md | Narrative design doc with the alternatives considered and why each was rejected |
 | DATA_MODEL.md | ERD (Mermaid), grains, keys, SCD rules |
 | METRICS.md | Metric definitions (§13) |
@@ -604,18 +604,18 @@ v1.0.0 needs at least four completed experiments with measured numbers.
 | coe/ | COE write-ups |
 
 ## 22. Glossary
-- **Accumulating snapshot** — one row per process instance; milestone dates fill in as it progresses.
-- **SCD Type 2** — a new row per change, with a validity range.
-- **Role-playing dimension** — one dimension used in several roles (an employee as interviewer).
-- **Periodic snapshot** — state captured at fixed intervals.
-- **Right-censoring** — recent cohorts haven't had time to convert yet.
-- **Point-in-time join** — joining to the dimension version valid when the event happened.
-- **Circuit breaker** — a failing gate stops publishing.
-- **WBR 6-12 chart** — trailing 6 weeks beside trailing 12 months.
-- **COE** — Correction of Error, Amazon's postmortem format.
-- **Medallion** — bronze (raw) → silver (clean) → gold (modeled).
+- **Accumulating snapshot**: one row per process instance; milestone dates fill in as it progresses.
+- **SCD Type 2**: a new row per change, with a validity range.
+- **Role-playing dimension**: one dimension used in several roles (an employee as interviewer).
+- **Periodic snapshot**: state captured at fixed intervals.
+- **Right-censoring**: recent cohorts haven't had time to convert yet.
+- **Point-in-time join**: joining to the dimension version valid when the event happened.
+- **Circuit breaker**: a failing gate stops publishing.
+- **WBR 6-12 chart**: trailing 6 weeks beside trailing 12 months.
+- **COE**: Correction of Error, Amazon's postmortem format.
+- **Medallion**: bronze (raw) → silver (clean) → gold (modeled).
 
-## 23. Stretch (Phase 6 — pick at most two, ask first)
+## 23. Stretch (Phase 6: pick at most two, ask first)
 - DynamoDB "current candidate status" table fed by a Lambda on the interview stream (NoSQL serving layer).
 - Debezium CDC for the ATS (captures deletes and intermediate states), compared with watermark extraction.
 - Iceberg tables + Athena for the lake (MERGE in the lake; cost comparison with Redshift).

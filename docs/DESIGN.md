@@ -1,4 +1,4 @@
-# DESIGN — HireStream
+# DESIGN: HireStream
 
 Narrative design: what the system does, how it is built, and why each alternative lost.
 Requirements live in `SPEC.md`; individual decisions in `decisions/`. Finalised in T6.2.

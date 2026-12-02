@@ -1,4 +1,4 @@
-# COST — HireStream
+# COST: HireStream
 
 Cloud cost: a written estimate before the first deploy (T4.2), then the actual cost of every cloud
 session from Cost Explorer, logged the next day. Rules: `CLAUDE.md` → Cloud and cost guardrails.

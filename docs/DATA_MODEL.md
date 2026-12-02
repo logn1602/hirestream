@@ -1,4 +1,4 @@
-# DATA_MODEL — HireStream
+# DATA_MODEL: HireStream
 
 Gold Kimball model: grains, keys, SCD rules (SPEC §10). T2.6 built the four dimensions below;
 T2.7 to T2.10 add `dim_employee` and the facts.

@@ -1,17 +1,17 @@
-# NOTES — HireStream engineering log
+# NOTES: HireStream engineering log
 
 Honest log of real problems, newest last. Not polished: what broke, why, and what changed.
 
 Entry template:
 ```markdown
-## YYYY-MM-DD — T<id>: <one-line problem>
+## YYYY-MM-DD: <one-line problem> (T<id>)
 - **Symptom:**
 - **Root cause:**
 - **Fix:**
 - **Lesson:**
 ```
 
-## 2026-09-23 — T0.4: the spec's Spark default was already stale
+## 2026-09-23: the spec's Spark default was already stale (T0.4)
 - **Symptom:** the spec named `emr-spark-8.0.0` (Spark 4.0.x) as the default. The EMR Serverless
   release list showed `emr-spark-8.1.0` (Spark 4.1.1, LTS), published 2026-09-08.
 - **Root cause:** the spec was written before 8.1.0 shipped. Version tables in design docs go stale
@@ -24,7 +24,7 @@ Entry template:
 - **Lesson:** treat every version in the spec as a hypothesis. Check it at the task that uses it,
   and keep the checked value in code so a test can enforce it.
 
-## 2026-09-24 — T1.1: numpy 2.5 dropped Python 3.11
+## 2026-09-24: numpy 2.5 dropped Python 3.11 (T1.1)
 - **Symptom:** PyPI's latest numpy (2.5.3) declares `requires-python >=3.12`. We are pinned to 3.11
   by ADR-0002 (EMR's default PySpark Python).
 - **Root cause:** numpy follows the scientific-Python support schedule (SPEC 0) and drops old Python
@@ -34,7 +34,7 @@ Entry template:
 - **Lesson:** a runtime pin (Python 3.11) quietly caps every library. When ADR-0002 is superseded
   (for example, EMR defaulting to 3.12), revisit this cap.
 
-## 2026-09-24 — T1.1: two conftest.py files broke mypy
+## 2026-09-24: two conftest.py files broke mypy (T1.1)
 - **Symptom:** the mypy pre-commit hook failed with `Duplicate module named "conftest"` once
   `tests/unit/generator/conftest.py` joined `tests/conftest.py`. The commit was blocked.
 - **Root cause:** without `__init__.py`, mypy maps both files to the top-level module `conftest`.
@@ -43,7 +43,7 @@ Entry template:
 - **Lesson:** decide the test-package layout before the second conftest appears. The hook caught it
   before it reached CI.
 
-## 2026-09-24 — T1.1: CLI test passed locally, failed in CI
+## 2026-09-24: CLI test passed locally, failed in CI (T1.1)
 - **Symptom:** `test_bad_arguments_exit_2[--seed]` failed only on GitHub Actions. The output did
   contain `--seed`, but it was wrapped in `\x1b[...m` sequences.
 - **Root cause:** rich (used by Typer for error boxes) turns colour on when it detects CI
@@ -54,7 +54,7 @@ Entry template:
 - **Lesson:** assertions on human-facing output must normalise it. The branch ruleset blocked the
   merge until CI passed, which is exactly what T0.6 was for.
 
-## 2026-09-24 — T1.2: Faker's en_IN names include a curly apostrophe
+## 2026-09-24: Faker's en_IN names include a curly apostrophe (T1.2)
 - **Symptom:** while checking which characters Faker emits, one en_IN surname came back as
   `D’Alia`, with U+2019 RIGHT SINGLE QUOTATION MARK rather than an ASCII apostrophe. Ruff's
   ambiguous-character rules (RUF001/RUF002) also flagged it when it went into a test and a
@@ -68,7 +68,7 @@ Entry template:
   hashing (`lower(trim(email))`) is safe because addresses are already ASCII, but names must stay
   UTF-8 all the way through.
 
-## 2026-09-24 — T1.3: dev showed fewer leave starts than the config implies
+## 2026-09-24: dev showed fewer leave starts than the config implies (T1.3)
 - **Symptom:** one dev run produced 44 leave starts. `leave_annual` 0.02 × 3,000 employees suggests
   about 60.
 - **Root cause:** not a bug. Across 20 seeds the mean is 54 (sd 4). Leave only starts for *active*
@@ -80,7 +80,7 @@ Entry template:
   every workforce count at full is about 17% below "rate × starting headcount". T1.10's
   calibration has to use exposure (employee-days), not starting headcount.
 
-## 2026-09-24 — T1.4: Pareto(1.2) popularity was unstable
+## 2026-09-24: Pareto(1.2) popularity was unstable (T1.4)
 - **Symptom:** while sizing the plan, 1M popularity draws normalized to mean 1 had a sample mean
   of 1.84 and a maximum of 969,000×.
 - **Root cause:** Pareto with α ≤ 2 has infinite variance, and at α = 1.2 the mean converges very
@@ -91,7 +91,7 @@ Entry template:
 - **Lesson:** measure a distribution's sample behaviour at realistic sizes before wiring it into a
   simulation. Interviewer popularity (T1.7, α = 1.5) has the same problem.
 
-## 2026-09-24 — T1.4: the growth plan crashed once no team was left
+## 2026-09-24: the growth plan crashed once no team was left (T1.4)
 - **Symptom:** the one-team edge test (the team dissolves under heavy attrition) raised inside
   `rng.integers(0)`.
 - **Root cause:** the plan kept opening growth seats (headcount below target) and tried to copy an
@@ -100,7 +100,7 @@ Entry template:
 - **Lesson:** the degenerate-org fixture from T1.3 paid for itself again. Every new subsystem should
   run on it.
 
-## 2026-09-24 — T1.5: the test suite slowed from ~70 s to 212 s
+## 2026-09-24: the test suite slowed from ~70 s to 212 s (T1.5)
 - **Symptom:** after the job board joined the day loop, `make test` took 212 s under coverage. HRIS
   and CLI tests took 14–36 s each.
 - **Root cause:** every test that called `simulate()` now generated about 250k job-board events it
@@ -111,7 +111,7 @@ Entry template:
 - **Lesson:** when a subsystem joins a shared loop, check the test-time cost for everyone else, not
   just for its own tests.
 
-## 2026-09-24 — T1.5: a calibration check was flaky at reduced volume
+## 2026-09-24: a calibration check was flaky at reduced volume (T1.5)
 - **Symptom:** a bot-share test failed at 17.2% (target 5–15%) on a run with base views cut to a
   third to keep collected events small.
 - **Root cause:** the run had only about 31 bot sessions, each with a uniform 30–300 views, so the bot
@@ -122,7 +122,7 @@ Entry template:
 - **Lesson:** calibration bands need samples large enough for the band to mean something. Work out
   the variance before choosing the fixture.
 
-## 2026-09-25 — T1.6a: evergreen reqs take most hires, so regular reqs rarely fill
+## 2026-09-25: evergreen reqs take most hires, so regular reqs rarely fill (T1.6a)
 - **Symptom:** at dev, 109 reqs filled against 173 expired, a `req_fill_rate` of about 39% (target
   80–92%). Headcount shrinks about 3% a year even though the growth plan targets +5%.
 - **Root cause:** evergreen reqs (popularity × 25, 20–50 seats refilled every month) take about 71%
@@ -134,7 +134,7 @@ Entry template:
 - **Lesson:** close the loop early. Calibration problems only show once every subsystem runs
   together.
 
-## 2026-09-25 — T1.6a: two test assumptions the engine was right to break
+## 2026-09-25: two test assumptions the engine was right to break (T1.6a)
 - **Symptom:** with `no_start_probability = 0` there were still no-starts, and 48 internal hires
   came from only 41 distinct employees.
 - **Root cause:** an internal hire can't start if the employee leaves or the team empties before the
@@ -144,7 +144,7 @@ Entry template:
   and transfer events equal internal hires.
 - **Lesson:** when a test fails, check the assumption before the code. Here the engine was right.
 
-## 2026-10-06 — T1.7a: HT1 came out at 4.46 because almost nobody was overloaded
+## 2026-10-06: HT1 came out at 4.46 because almost nobody was overloaded (T1.7a)
 - **Symptom:** at dev the overloaded / normal median feedback-latency ratio was 4.46, against a
   band of [1.6, 2.4] for a ×2.0 multiplier.
 - **Root cause:** the multiplier worked; the comparison group was tiny.
@@ -163,7 +163,7 @@ Entry template:
 - **Lesson:** with a heavy-tailed population, check how many distinct units carry an effect before
   trusting a ratio of medians. Ten people make a sample of ten, not of 300 rows.
 
-## 2026-10-06 — T1.7a: actions scheduled for "today" were silently dropped
+## 2026-10-06: actions scheduled for "today" were silently dropped (T1.7a)
 - **Symptom:** the median latency of submitted feedback was 22 h, but the draws had a median of
   18 h.
 - **Root cause:** `step` popped today's agenda list and then iterated over it. Anything scheduled
@@ -174,7 +174,7 @@ Entry template:
 - **Lesson:** event-queue simulations need "schedule into the current tick" handled explicitly.
   The bug only showed when I measured what was emitted rather than what was drawn.
 
-## 2026-10-06 — T1.7a: a reopened req crashed on a recruiter who had left
+## 2026-10-06: a reopened req crashed on a recruiter who had left (T1.7a)
 - **Symptom:** `KeyError` in `Requisitions._index` while I was instrumenting a run.
 - **Root cause:** a filled req keeps its `recruiter_id`. If that recruiter leaves before a no-start
   reopens the seat, `reopen_seat` re-indexes a recruiter who is no longer in the load table. Seed
@@ -185,7 +185,7 @@ Entry template:
 - **Lesson:** "closed" objects keep references to the world as it was. Re-validate them when they
   come back to life.
 
-## 2026-10-06 — T1.7b: two test assumptions the new data broke
+## 2026-10-06: two test assumptions the new data broke (T1.7b)
 - **Symptom:** after panels changed the random draws, two T1.7a tests failed on tiny. One said a
   decision came before the feedback cap. The other said a reschedule's `previous_start` didn't
   match the interview's start.
@@ -203,7 +203,7 @@ Entry template:
   new feature that shifts the draws, is a free fuzz run, so treat its failures as questions about
   the test as much as about the code.
 
-## 2026-10-07 — T1.8a: orjson's bytes kept a 4 KiB buffer each
+## 2026-10-07: orjson's bytes kept a 4 KiB buffer each (T1.8a)
 - **Symptom:** with bronze writing on, dev's peak memory went from 142 MB to 247 MB, though the
   delivery queue never held more than about 13k lines.
 - **Root cause:** tracemalloc pointed at one line, `orjson.dumps(body)`: 5.7k live allocations of
@@ -215,7 +215,7 @@ Entry template:
   retained memory with tracemalloc. And speed-focused libraries make memory trade-offs you only see
   when results are kept.
 
-## 2026-10-07 — T1.8a: flushing at the next midnight wrote 146 straggler parts
+## 2026-10-07: flushing at the next midnight wrote 146 straggler parts (T1.8a)
 - **Symptom:** tiny's bronze had 146 hours with a second part, though every hour held far fewer
   lines than the roll limit.
 - **Root cause:** I flushed day D's queue at D+1's UTC midnight, assuming the next day's events
@@ -226,7 +226,7 @@ Entry template:
 - **Lesson:** in a day-stepped simulation with local time zones, "the day" is not a UTC day.
   Ask what the earliest timestamp of tomorrow's work can be.
 
-## 2026-10-07 — T1.8a: timings swung 3× from run to run on WSL2
+## 2026-10-07: timings swung 3× from run to run on WSL2 (T1.8a)
 - **Symptom:** the same dev backfill took 1:04, then 1:41, then 2:17. Main took 26–47 s through
   the day.
 - **Root cause:** bronze adds 16.5k hour folders and files per dev run. On this WSL2 virtual disk,
@@ -239,7 +239,7 @@ Entry template:
 - **Lesson:** on a shared or virtualized disk, one wall-clock number is an anecdote. Profile, and
   compare against a baseline taken at the same moment.
 
-## 2026-10-07 — T1.8b: a batch-limit test that tested the other limit
+## 2026-10-07: a batch-limit test that tested the other limit (T1.8b)
 - **Symptom:** none. The test passed, which was the problem. I wrote 600 records of 10 KB "so the
   5 MiB cap splits them" and asserted two calls.
 - **Root cause:** 500 records × 10 KB is 5.0 MB, under 5 MiB, so the 500-record count limit made
@@ -249,7 +249,7 @@ Entry template:
 - **Lesson:** a limit test should be impossible to pass through any other limit. Work out which
   constraint binds before writing the assertion.
 
-## 2026-10-07 — T1.9: JSON Schema details that would have weakened the contracts
+## 2026-10-07: JSON Schema details that would have weakened the contracts (T1.9)
 - **Symptom:** none in the end. A design review tried candidate contracts and test helpers against
   jsonschema before anything shipped, and found three traps.
 - **Root cause:**
@@ -269,7 +269,7 @@ Entry template:
 - **Lesson:** a schema is code. Test it with mutations that must fail in exactly one way, and
   validate the bytes consumers will actually read.
 
-## 2026-10-07 — T1.10a: sorted JSON keys scrambled the HT4 buckets
+## 2026-10-07: sorted JSON keys scrambled the HT4 buckets (T1.10a)
 - **Symptom:** the first `ground_truth.json` listed the HT4 buckets as `31-45`, `46-60`, `<=30`,
   `>60`.
 - **Root cause:** byte-stable output needs `json.dumps(sort_keys=True)`, which sorts keys by code
@@ -279,7 +279,7 @@ Entry template:
   computed from the raw rates in bucket order, and a test pins the order.
 - **Lesson:** canonical JSON is for bytes. When order means something, use a list.
 
-## 2026-10-07 — T1.10a: I blamed the measurement for a sampling fluke (HT2)
+## 2026-10-07: I blamed the measurement for a sampling fluke (HT2) (T1.10a)
 - **Symptom:** at tiny (seed 1602), the realized HT2 ratio was 2.11 against a configured 1.8, at
   the top of its [1.5, 2.1] band.
 - **First theory (wrong):** censoring in the stage history. Rejections are decided a little faster
@@ -293,7 +293,7 @@ Entry template:
 - **Lesson:** before explaining a gap with a mechanism, measure the quantity at its source and
   across seeds.
 
-## 2026-10-08 — T1.10b: regular reqs weren't starved of traffic, they were starved of hires
+## 2026-10-08: regular reqs weren't starved of traffic, they were starved of hires (T1.10b)
 - **Symptom:** the req fill rate was 0.40 against 0.80–0.92 (dev, seed 1602).
 - **First theory (wrong):** posting-age decay, with a 21-day half-life, cut traffic before reqs
   could fill. Without any decay, the fill rate reached only 0.65, and time to fill went to 84 days.
@@ -316,7 +316,7 @@ Entry template:
 - **Lesson:** look at what the failing units actually received before tuning the inputs. The
   expired reqs' application counts pointed at the funnel, not the traffic.
 
-## 2026-10-08 — T1.10b: a fill's same-day closures were dropped
+## 2026-10-08: a fill's same-day closures were dropped (T1.10b)
 - **Symptom:** after tuning, `test_closed_reqs_reject_early_applications` found an application
   still in `applied` on a req filled 10 days before the window closed.
 - **Root cause:**
@@ -334,7 +334,7 @@ Entry template:
   I should have done that in T1.7a. Done now: the ATS's other queues use delays of at least a day,
   or are read after everything that writes to them.
 
-## 2026-10-08 — T1.10b: HT4 failed on half the seeds whatever I tuned
+## 2026-10-08: HT4 failed on half the seeds whatever I tuned (T1.10b)
 - **Symptom:** HT4's strict "acceptance never rises" check failed on 2 of 4 seeds for every
   candidate config, the final one included.
 - **Root cause:** statistical power, not the simulation.
@@ -348,7 +348,7 @@ Entry template:
 - **Lesson:** before tuning toward a check, work out whether the sample can pass it. A check that
   fails half the time on correct data is measuring noise.
 
-## 2026-10-09 — T1.11: I blamed the reorg for a slowdown the host caused
+## 2026-10-09: I blamed the reorg for a slowdown the host caused (T1.11)
 - **Symptom:** full run 1 went from about 1.7 s per simulated day to 6–31 s for days 410–482.
   The slowdown began right after day 409, the day of the reorg.
 - **First theory (wrong):** the reorg made some per-day work grow, such as interviewer pools by
@@ -370,7 +370,7 @@ Entry template:
 - **Lesson:** on a VM, rank performance by work that doesn't depend on the machine (call counts,
   events), not by time. Run the same thing twice before believing a slowdown.
 
-## 2026-10-09 — T1.11: three clocks, three runtimes
+## 2026-10-09: three clocks, three runtimes (T1.11)
 - **Symptom:** one full run measured 34 min wall, 1,417 s by the report, and 1,341 s of CPU. The
   next, identical, took 12 h 20 min wall and 2,535 s by the report.
 - **Root cause:**
@@ -384,7 +384,7 @@ Entry template:
   CPU, the ATS load included. Run 1's 1,341 "CPU seconds" were about 45% time the host took.
 - **Lesson:** a timing without its clock and its machine is an anecdote.
 
-## 2026-10-09 — T1.11: Docker Desktop was running, but WSL couldn't reach it
+## 2026-10-09: Docker Desktop was running, but WSL couldn't reach it (T1.11)
 - **Symptom:** after Docker Desktop started, `docker` in WSL said it "could not be found in this
   WSL 2 distro". Then `/usr/bin/docker` appeared, but `Cannot connect to the Docker daemon at
   unix:///var/run/docker.sock`. Polling for five minutes didn't help.
@@ -401,7 +401,7 @@ Entry template:
 - **Lesson:** "can't connect" with the engine up means the bridge, not the daemon. The reason was
   one grep away in the backend log (now in the RUNBOOK).
 
-## 2026-11-02 — T2.1: a UTC session still collected New York times
+## 2026-11-02: a UTC session still collected New York times (T2.1)
 - **Symptom:** with `spark.sql.session.timeZone=UTC`, `SELECT timestamp'2026-01-01 00:00:00'`
   collected as `datetime(2025, 12, 31, 19, 0)` on my laptop. The same query gives `00:00` on CI.
 - **Root cause:** PySpark converts a TIMESTAMP into a naive `datetime` with
@@ -417,7 +417,7 @@ Entry template:
 - **Lesson:** "the session is UTC" covers Spark SQL only. Every process that turns an instant into
   wall-clock time has its own zone, and each one needs pinning.
 
-## 2026-11-02 — T2.1: Spark workers started the wrong Python
+## 2026-11-02: Spark workers started the wrong Python (T2.1)
 - **Symptom:** a probe script run as `.venv/bin/python probe.py` (not `uv run`) failed on the first
   Python-side job: `[PYTHON_VERSION_MISMATCH] Python in worker has different version: 3.12 than
   that in driver: 3.11`.
@@ -430,7 +430,7 @@ Entry template:
   launcher is set up differently. I also ran that first probe from the repo root and it wrote a
   `lake/` directory there; I deleted it, and later probes ran in the scratch directory.
 
-## 2026-11-02 — T2.1: `_metadata.file_path` and Hadoop spell paths differently
+## 2026-11-02: `_metadata.file_path` and Hadoop spell paths differently (T2.1)
 - **Symptom:** a probe on a root containing a space reported `.../my%20lake/...` from
   `_metadata.file_path` but `.../my lake/...` from `FileSystem.listFiles`.
 - **Root cause:** Spark keeps file paths as URL-encoded URIs internally (`SparkPath`). Hadoop's
@@ -442,7 +442,7 @@ Entry template:
 - **Lesson:** when two components report "the same" identifier, check that they spell it the same
   way before joining on it. The manifest (T2.2) joins on exactly this key.
 
-## 2026-11-02 — T2.2a: one Spark run per test made the module take 261 s
+## 2026-11-02: one Spark run per test made the module take 261 s (T2.2a)
 - **Symptom:** the first version of `test_silver_scheduling.py` passed 42 of 44 tests in 261 s,
   about 6 s each. The rest of the suite takes 3.5 min in total.
 - **Root cause:** each test built its own DataFrame and collected twice. Every collect plans and
@@ -458,7 +458,7 @@ Entry template:
 - **Lesson:** with Spark, the unit of cost is the job, not the row. Batch the cases and keep the
   assertions per case.
 
-## 2026-11-02 — T2.2a: the new range check rejected my own test data
+## 2026-11-02: the new range check rejected my own test data (T2.2a)
 - **Symptom:** the dedupe test found no rows at all. All four copies of the event had been
   quarantined.
 - **Root cause:** the test's arrival times (2025-02-15) were earlier than the example event's
@@ -469,7 +469,7 @@ Entry template:
 - **Lesson:** a plausibility rule is a rule about fixtures too. Synthetic data has to obey the
   invariants the pipeline now enforces.
 
-## 2026-11-02 — T2.2a: an unknown time zone would have failed the whole job
+## 2026-11-02: an unknown time zone would have failed the whole job (T2.2a)
 - **Symptom (probe, before writing the transform):** `to_utc_timestamp(ts, 'Mars/Base')` threw
   `DateTimeException: [INVALID_TIMEZONE]`.
 - **Root cause:** Spark resolves the zone per row and throws on an unknown one. ANSI mode or not,
@@ -485,7 +485,7 @@ Entry template:
 - **Lesson:** "parse untrusted input with `try_*`" isn't enough when the function you need has no
   `try_` form. Validate its arguments first.
 
-## 2026-11-03 — T2.2b: listing 1,378 files took 11–78 s through py4j
+## 2026-11-03: listing 1,378 files took 11 to 78 s through py4j (T2.2b)
 - **Symptom:** planning T2.2b, I timed `Lake.list_files` on tiny's scheduling bronze.
   - Hadoop `listFiles` took 11.5 s, then 78.5 s on a second run.
   - A recursive `listStatus` took 14.6 s.
@@ -500,7 +500,7 @@ Entry template:
 - **Lesson:** with py4j, count the round trips, not the work. Ask the JVM for the whole answer
   in one call. The zone-list fix in T2.2a (`String.join`) was the same lesson in miniature.
 
-## 2026-11-03 — T2.2b: `.option("wholetext", "true")` was silently ignored
+## 2026-11-03: `.option("wholetext", "true")` was silently ignored (T2.2b)
 - **Symptom:** the first incremental run after a bulk run failed in `manifest.records` with
   `JSONDecodeError: Expecting property name ... line 1 column 2`.
 - **Root cause:** `DataFrameReader.text()` takes `wholetext=False` as a keyword argument and sets
@@ -512,7 +512,7 @@ Entry template:
   defaults over earlier `.option()` calls. Set options through the method's arguments, or use
   `format(...).load(...)`.
 
-## 2026-11-03 — T2.2b: Spark never lists an empty file
+## 2026-11-03: Spark never lists an empty file (T2.2b)
 - **Symptom:** the test for an unexpected bronze key passed nothing to the layout check. The stray
   file was invisible.
 - **Root cause:** the test wrote a zero-byte file. Spark makes no input split for an empty file,
@@ -523,7 +523,7 @@ Entry template:
 - **Lesson:** "list the files" through a data source means "list the files it would read". The
   edge cases are its edge cases.
 
-## 2026-11-03 — T2.3: a test that passed only because another module started Spark first
+## 2026-11-03: a test that passed only because another module started Spark first (T2.3)
 - **Symptom:** while moving the contract checks into `stream.py`, a scheduling unit test failed
   when run on its own but passed in the full suite.
 - **Root cause:** it built a Column with `F.lit` without asking for the `spark` fixture. In the
@@ -532,7 +532,7 @@ Entry template:
 - **Lesson:** a PySpark Column needs a live session even when nothing runs. Run a moved test
   module alone (`pytest path::test`) before trusting a green suite.
 
-## 2026-11-03 — T2.3: `timestamp_millis` throws instead of returning null
+## 2026-11-03: `timestamp_millis` throws instead of returning null (T2.3)
 - **Symptom:** a probe with `event_ts = 2**63 - 1` failed the whole query with
   `ArithmeticException: long overflow`, even with every other input parsed through `try_*`.
 - **Root cause:** there is no `try_timestamp_millis`; ANSI mode makes the multiply overflow fatal.
@@ -542,7 +542,7 @@ Entry template:
 - **Lesson:** "ANSI on, use `try_*`" only covers functions that have a `try_` twin. For the rest,
   guard the input.
 
-## 2026-11-04 — T2.4a: an empty string came back from the extract as NULL
+## 2026-11-04: an empty string came back from the extract as NULL (T2.4a)
 - **Symptom:** the integration test for values round-tripping through the extract failed:
   a candidate's `phone = ''` landed in Parquet as null.
 - **Root cause:** the extract uses COPY with `NULL '\N'`, so that NULL and `''` look different in
@@ -554,7 +554,7 @@ Entry template:
 - **Lesson:** a text format between two systems means two sets of null rules. Test `''` and NULL
   side by side, in every column type that can hold them.
 
-## 2026-11-04 — T2.4b: Spark's `trim` and Python's `strip()` disagree
+## 2026-11-04: Spark's `trim` and Python's `strip()` disagree (T2.4b)
 - **Symptom:** while planning email hashing, a check of the SPEC's `lower(trim(email))` showed
   `trim('\ta@b.com\n')` comes back unchanged from Spark, while Python's `strip()` returns
   `a@b.com`.
@@ -566,7 +566,7 @@ Entry template:
 - **Lesson:** "trim" means different things in different engines. When a value is a join key,
   write its normalization once and pin it with fixed test values.
 
-## 2026-11-04 — T2.4b: `write_new_parquet` failed without sort columns
+## 2026-11-04: `write_new_parquet` failed without sort columns (T2.4b)
 - **Symptom:** a new test calling `Lake.write_new_parquet(df, key)` failed with
   `[CANNOT_BE_EMPTY] At least one cols must be specified`.
 - **Root cause:** its default `sort_by=()` became `sortWithinPartitions()`, which PySpark 4
@@ -575,7 +575,7 @@ Entry template:
   `write_table`, and a test for the default (`0c0a3e7`).
 - **Lesson:** a default argument is code. If no test calls it, it hasn't run.
 
-## 2026-11-04 — T2.4a/b: the mypy hook sees files that aren't staged
+## 2026-11-04: the mypy hook sees files that aren't staged (T2.4a/b)
 - **Symptom:** a commit holding only a test refactor was rejected by mypy over a file that wasn't
   part of it: the new extract, untracked, called a `Lake` method still unstaged.
 - **Root cause:** pre-commit stashes unstaged changes to tracked files, but untracked files stay on
@@ -586,7 +586,7 @@ Entry template:
   Each commit's full suite also runs in a separate worktree checked out at that commit.
 - **Lesson:** "every commit passes" is only true if each commit is checked as its own tree.
 
-## 2026-11-04 — T2.4b: reading ATS bronze cost seven times the scan
+## 2026-11-04: reading ATS bronze cost seven times the scan (T2.4b)
 - **Symptom:** at full, an ATS silver rebuild took 201 s, four times the extract that lands the
   same 2.39 M rows. Timing each phase: reading and summarizing took 25-78 s per large table,
   78 s for 1.37 M stage changes.
@@ -848,8 +848,8 @@ Entry template:
     - Open requisitions now read 0.49 to 516.5 days (median 55.07).
 - **Every read of a version logs "All paths were ignored".** Spark's `DataSource` warns when
   every path it is given has a hidden name (`_v_…` starts with `_`), then reads them anyway. It
-  has been in the logs since ADR-0024; gold's CLI output is where it showed. The RUNBOOK says it
-  is harmless. Silencing it takes a log4j setting, left for later.
+  has been in the logs since ADR-0024; gold's CLI output is where it showed. The session drops
+  it now (next entry).
 - **A finished run claimed it had published.**
   - **Symptom:** rerunning a finished gold run printed "(published)" for each table.
   - **Cause:** the tables were read back from the record.
@@ -861,3 +861,41 @@ Entry template:
     built.
   - Take a derived value's as-of time from the data, not from when the data was read. Then a
     re-extract changes nothing, and a test can say so.
+
+## 2026-12-01: dropping one Spark warning without the rest of its logger (T2.6 follow-up)
+- **Symptom:** every read of a table version logged `WARN DataSource: All paths were ignored`,
+  then read the folder anyway.
+- **Root cause:** Spark warns when every path it is given has a hidden name, and `_v_<run_id>`
+  starts with `_` on purpose (ADR-0024).
+- **What else that logger says:**
+  - Setting the whole `DataSource` logger to ERROR would have been one line.
+  - The class has other messages too, such as "Multiple sources found for …" and "Falling back
+    to inferred dataType", which can matter.
+  - Finding those took a detour. macOS `strings` refuses `.class` files: their `CAFEBABE` magic
+    is also the Mach-O "fat binary" magic, so it reports a truncated fat file. A few lines of
+    Python pulled the text out instead.
+- **Fix:** the session adds a log4j2 `StringMatchFilter` on that logger that drops only this
+  message, once however often a session is built.
+  - A test reads a `_v_` folder and checks what the logger wrote: nothing about ignored paths,
+    while another warning sent through the same logger still arrives.
+  - Without the filter, the test sees the warning.
+- **One worry that didn't happen:** Spark's console filter for PySpark sessions hides INFO. I
+  thought it might let a logger's INFO through once that logger has its own configuration, which
+  the filter needs. A real `run gold` printed no `DataSource` INFO lines.
+- **Lesson:** to silence noise, filter the message, not the logger. A logger's other messages are
+  why it exists.
+
+## 2026-12-01: a stacked PR merged into its base branch, not main (T2.6 follow-up)
+- **Symptom:** #34 and #35 both showed as merged, 18 seconds apart, but main had only #34. Main's
+  CI passed. The only sign was that main still had 153 lines with an em dash.
+- **Root cause:** #35 was stacked: its base was #34's branch, so its diff showed only its own two
+  commits. GitHub moves a stacked PR to main when its base branch is deleted after that branch's
+  PR merges. #34 merged without deleting its branch, so #35 kept that branch as its base, and
+  merging it put its commits there. #35's description said GitHub would move it, without saying
+  it should not be merged until it had.
+- **Fix:** #36, the same branch opened against main: the same two commits, plus a third for
+  this entry and PROGRESS's link.
+- **Lesson:** a PR is done when its commits are on main, not when it says merged. Before merging a
+  stacked PR, check that its base is main. Either run `gh pr edit <n> --base main` once the PR
+  under it merges, or turn on GitHub's "Automatically delete head branches" setting: it deletes
+  the lower branch when its PR merges, which moves the PR above it to main.

@@ -1,6 +1,10 @@
 import os
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 import pytest
 from pyspark.sql import SparkSession
@@ -8,11 +12,14 @@ from pyspark.sql import functions as F
 from pyspark.sql.types import IntegerType
 
 from hirestream.transforms.common.session import (
+    DATA_SOURCE_LOGGER,
+    IGNORED_PATHS_WARNING,
     LAUNCH_CONFS,
     PIPELINE_CONFS,
     SparkSessionError,
     SparkSettings,
     build_spark_session,
+    drop_ignored_paths_warning,
     jvm,
     jvm_default_timezone,
     launch_confs,
@@ -107,3 +114,66 @@ def test_pin_utc_process_timezone() -> None:
         pin_utc_process_timezone()
     assert time.localtime(0).tm_hour == 0
     assert time.tzname == ("UTC", "UTC")
+
+
+@contextmanager
+def data_source_log(spark: SparkSession) -> Iterator[Any]:
+    """What Spark's DataSource logger writes while the block runs, after its filters."""
+    core = jvm(spark).org.apache.logging.log4j.core
+    writer = jvm(spark).java.io.StringWriter()
+    layout = core.layout.PatternLayout.newBuilder().withPattern("%m%n").build()
+    name = "test-data-source"
+    appender = (
+        core.appender.WriterAppender.newBuilder()
+        .setName(name)
+        .setTarget(writer)
+        .setLayout(layout)
+        .build()
+    )
+    appender.start()
+    context = core.LoggerContext.getContext(False)
+    logger = context.getConfiguration().getLoggerConfig(DATA_SOURCE_LOGGER)
+    logger.addAppender(appender, None, None)
+    context.updateLoggers()
+    try:
+        yield writer
+    finally:
+        logger.removeAppender(name)
+        appender.stop()
+        context.updateLoggers()
+
+
+def test_reading_a_table_version_logs_no_ignored_paths_warning(
+    spark: SparkSession, tmp_path: Path
+) -> None:
+    version = str(tmp_path / "table" / "_v_r1")  # a hidden name, as every version's is
+    spark.range(3).write.parquet(version)
+    other = "Multiple sources found for parquet"  # another message DataSource has
+    with data_source_log(spark) as log:
+        assert spark.read.parquet(version).count() == 3
+        jvm(spark).org.apache.logging.log4j.LogManager.getLogger(DATA_SOURCE_LOGGER).warn(other)
+    text = str(log.toString())
+    assert IGNORED_PATHS_WARNING not in text
+    assert other in text  # the logger itself still speaks
+
+
+def test_the_warning_filter_is_added_once(spark: SparkSession) -> None:
+    drop_ignored_paths_warning(spark)  # the session added it already
+    core = jvm(spark).org.apache.logging.log4j.core
+    config = core.LoggerContext.getContext(False).getConfiguration()
+    logger = config.getLoggerConfig(DATA_SOURCE_LOGGER)
+    assert str(logger.getName()) == DATA_SOURCE_LOGGER
+    assert str(logger.getFilter()).count(IGNORED_PATHS_WARNING) == 1
+
+
+def test_a_data_source_logger_configured_elsewhere_gets_the_filter(spark: SparkSession) -> None:
+    core = jvm(spark).org.apache.logging.log4j.core
+    config = core.LoggerContext.getContext(False).getConfiguration()
+    logger = config.getLoggerConfig(DATA_SOURCE_LOGGER)
+    try:
+        logger.removeFilter(logger.getFilter())  # as if a log4j2 file had set the logger up
+        assert IGNORED_PATHS_WARNING not in str(logger.getFilter())
+        drop_ignored_paths_warning(spark)
+        assert str(logger.getFilter()).count(IGNORED_PATHS_WARNING) == 1
+    finally:
+        drop_ignored_paths_warning(spark)  # leave the session as it was

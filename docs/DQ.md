@@ -1,4 +1,4 @@
-# DQ — HireStream
+# DQ: HireStream
 
 Data-quality framework and check catalog (SPEC §12). Filled in T2.11; COE-001 adds S-JB-03 (T5.5).
 

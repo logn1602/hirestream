@@ -140,8 +140,8 @@ because its purpose is to regenerate the sources.
 
 | Preset | Files | Rows | On disk | Wall time | Peak memory |
 |---|---|---|---|---|---|
-| tiny | 89 | 26,701 | 0.9 MB | 0.3 s | — |
-| dev | 364 | 1,051,521 | 32.5 MB | 5.4 s | — |
+| tiny | 89 | 26,701 | 0.9 MB | 0.3 s | not measured |
+| dev | 364 | 1,051,521 | 32.5 MB | 5.4 s | not measured |
 | full | 545 | 12,766,493 | 378 MB | 84 s (whole backfill) | 114 MB |
 
 ## References

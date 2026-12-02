@@ -137,7 +137,7 @@ sourced and agency applications.
 
 | Preset | Events | Bot share | Sessions | Applications (career site / internal) | Backfill wall time | Peak memory |
 |---|---|---|---|---|---|---|
-| tiny | 251,460 | 9.8% | 32,948 | 2,741 (2,703 / 38) | 3 s | — |
+| tiny | 251,460 | 9.8% | 32,948 | 2,741 (2,703 / 38) | 3 s | not measured |
 | dev | 1,927,793 | 12.8% | 242,766 | 21,837 (20,193 / 1,644) | 24 s | 87 MB |
 
 - Building the envelopes dominated the cost, not generating traffic. A cached-date ISO formatter,

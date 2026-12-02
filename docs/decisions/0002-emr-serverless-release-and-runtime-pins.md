@@ -17,7 +17,7 @@ What the AWS docs said on 2026-09-23:
 |---|---|---|---|---|---|
 | `emr-spark-8.1.0` (LTS) | 4.1.1-amzn-0 | 17, 21 | 3.11, 3.13 | 2026-09-08 | 2029-09-07 |
 | `emr-spark-8.0.0` | 4.0.2-amzn-0 | 17, 21 | 3.11, 3.13 | 2026-05-21 | 2028-05-20 |
-| `emr-7.14.0` | 3.5.8 | 17 | 3.11 | — | — |
+| `emr-7.14.0` | 3.5.8 | 17 | 3.11 | not recorded | not recorded |
 
 - Both 8.x releases are listed for EMR Serverless and are available in us-east-1. Only the two
   Middle East regions are excluded.
