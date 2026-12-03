@@ -172,13 +172,14 @@ the warehouse against the run's ground truth (ADR-0035). It exits 1 if any check
 | `streams.scheduling` | distinct interviews against scheduled events | short by at most the unusable lines |
 | `ht1` | M05's median latency, overloaded / normal | in band |
 | `ht2` | first-gate decisions and advances per channel; referral / career_site pass rate | counts exact, ratio in band |
-| `ht3` | internal applications per employee-day, long / short tenure in role | not checked: gold keeps no time in role |
+| `ht3` | internal applications by their employee's days in role that day, over active employee-days, long / short in role (`dim_employee.role_start_date`, ADR-0038) | in band |
 | `ht4` | M07's acceptance across the days-to-offer buckets | falls |
 | `workforce` | M09's transfers and promotions by month | exact, less the changes HRIS held back |
 
 A hidden-truth check whose effect the generator itself didn't realize, as on a preset too small to
-show it, is a warning, not a failure: at tiny, acceptance doesn't fall across its 55 offers.
-Each run's `_runs/<run_id>/ground_truth.json` holds the expected values. The HT1–HT3 bands are
+show it, is a warning, not a failure: at tiny, acceptance doesn't fall across its 55 offers, and
+HT3's own ratio misses its band on 8 short-tenure applications.
+Each run's `_runs/<run_id>/ground_truth.json` holds the expected values. The HT1 to HT3 bands are
 `calibration_targets.hidden_truth_bands` in `config/generator/base.yaml`. The generator's
 calibration (ADR-0015) measures M01, M02, M05, M07 and M08 with the same definitions, so a change
 to one of them here must change ADR-0015's too.

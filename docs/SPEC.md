@@ -377,7 +377,7 @@ bronze/
 | Table | Type | Key | Attributes |
 |---|---|---|---|
 | `dim_date` | static | `date_key` | date, ISO year and week, `week_start_date` (Monday), month, quarter, year, `month_start_date`, day_of_week, is_weekend. Range: sim_start − 30 d → sim_end + 365 d |
-| `dim_employee` | **SCD2** | `employee_sk` | Type 2: org, team, role_family, job_level, manager_id, location_city, employment_status, termination_date. Type 1: hire_date, email_hash, ats_candidate_id. Plus `employee_id`, `effective_from`, `effective_to` (exclusive; `9999-12-31` when current), `is_current`, `version_number`, `record_hash` |
+| `dim_employee` | **SCD2** | `employee_sk` | Type 2: org, team, role_family, job_level, manager_id, location_city, employment_status, termination_date. Type 1: hire_date, email_hash, ats_candidate_id. Plus `employee_id`, `effective_from`, `effective_to` (exclusive; `9999-12-31` when current), `is_current`, `version_number`, `record_hash`; `is_inferred` and `_first_seen_date` (ADR-0026); `role_start_date`, when the current role began (ADR-0038) |
 | `dim_interviewer` | role-playing view over `dim_employee` | `employee_sk` | same as `dim_employee` |
 | `dim_requisition` | SCD1 | `requisition_sk` | req_id, title, role_family, job_level, org, team, location_city, headcount, is_evergreen, is_internal_only, status, opened_date, closed_date, hiring-manager and recruiter employee ids, days_open |
 | `dim_candidate` | SCD1 | `candidate_sk` | candidate_id, is_internal, employee_id, location_city, location_country, email_hash, first_applied_date; no names |

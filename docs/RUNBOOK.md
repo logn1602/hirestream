@@ -461,6 +461,9 @@ Needs HRIS bronze (`make generate`) and the PII salt (below).
   "rebuilt"), and after `make generate` (a new window for `dim_date`). Extracting unchanged data
   again (`ingest ats --full` on the same ats-db) gives the same gold: `days_open` counts to the
   data's newest change, not to when the extract ran.
+- **A lake from before T2.16** (ADR-0038): its live `dim_employee` has no `role_start_date`, so
+  the next build of it runs in full, once, and its run record says `"since": null`. The
+  warehouse adds the column at its next load.
 - **"no ATS silver yet":** run `ingest ats`, then `run silver --source ats`.
 - **"needs the simulation window from exactly one generator run":** `_runs/` holds no run
   manifest, or several. `make generate` leaves exactly one.
@@ -498,6 +501,7 @@ with pyarrow, so it needs no Spark and no salt, only the lake and the warehouse'
   - The warehouse comes from `HIRESTREAM_WAREHOUSE_DSN`, else from the `WAREHOUSE_DB_*` keys,
     which `--env-file .env` brings in. No message prints the password.
   - The DDL in `sql/ddl/postgres/` is applied first, every time; each statement is idempotent.
+    A column gold gained later (T2.16's `role_start_date`) is added there, at the table's end.
 - **What it does, per table, in one transaction:**
   - it compares the live version's files with what the warehouse holds (`ops.load_state`);
   - it copies what changed into `staging.<table>`;
@@ -562,7 +566,12 @@ The metrics are views in the warehouse's `metrics` schema, one per metric, defin
     Look at the matching silver and gold rows; a lake changed by hand, as the T2.10 dev lake was,
     fails `streams.jobboard` by exactly what was added.
   - **A warning** is a hidden truth the generator itself didn't realize at this size (tiny's
-    HT4): nothing for the warehouse to recover.
+    HT3 and HT4): nothing for the warehouse to recover.
+  - **HT3's line** shows the warehouse's applications and employee-days, long and short in role,
+    beside the truth's. They differ by about a day per hire and transfer (ADR-0038).
+  - **HT3 failing with "active versions have no role start":** the warehouse's `dim_employee`
+    came from a gold build older than T2.16. Run `run gold --tables dim_employee`, which
+    rebuilds it in full on such a lake, then load it again.
 
 ### Dashboards (T2.14; ADR-0036)
 Metabase's HireStream WBR and Pipeline Health dashboards, built over the `metrics` views.
