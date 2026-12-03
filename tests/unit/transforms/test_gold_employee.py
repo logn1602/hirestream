@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from pyspark.sql import SparkSession
+from pyspark.sql.types import StructType
 
 from hirestream.transforms import dim_employee, fct_employee_movement, gold, silver_ats, silver_hris
 from hirestream.transforms.common import versions
@@ -124,7 +125,17 @@ def story(spark: SparkSession, tmp_path_factory: pytest.TempPathFactory) -> Stor
     step("g5", mode="full")
     step("g6", days=3)  # nothing new: the trailing window alone
     step("g7")  # nothing new, no window: nothing to fold
+    without_role_starts(lake, "g7")  # as a version written before T2.16 would be
+    step("g8")
     return Story(lake, runs, seen)
+
+
+def without_role_starts(lake: Lake, version: str) -> None:
+    """Rewrite a dim_employee version without `role_start_date`."""
+    key = versions.Version(version).key(lake.paths.gold(dim_employee.TABLE))
+    old = StructType([f for f in dim_employee.SCHEMA.fields if f.name != dim_employee.ROLE_START])
+    kept = lake.read_parquet(key, dim_employee.SCHEMA).drop(dim_employee.ROLE_START).collect()
+    lake.spark.createDataFrame(kept, old).write.mode("overwrite").parquet(lake.paths.uri(key))
 
 
 def since(story: Story, run: str) -> str | None:
@@ -183,6 +194,21 @@ def test_the_trailing_window_reaches_back_from_the_newest_snapshot(story: Story)
     want = story.tables["g5"][dim_employee.TABLE]
     for run in ("g6", "g7"):
         assert want and story.tables[run][dim_employee.TABLE] == want
+
+
+def test_a_version_without_role_starts_is_rebuilt_in_full(story: Story) -> None:
+    """g7's dim_employee has no role_start_date, so it can't seed the fold: g8 builds in full
+    and equals the full build of the same silver (ADR-0038)."""
+    assert since(story, "g8") is None
+    want = story.tables["g5"][dim_employee.TABLE]
+    assert want and story.tables["g8"][dim_employee.TABLE] == want
+    names = dim_employee.SCHEMA.fieldNames()
+    role_starts = [
+        dict(zip(names, values, strict=True))[dim_employee.ROLE_START]
+        for values in story.tables["g8"][dim_employee.TABLE]
+        if values[names.index(dim_employee.NATURAL)] is not None
+    ]
+    assert role_starts and None not in role_starts
 
 
 def test_each_table_says_what_it_needs(spark: SparkSession, tmp_path: Path) -> None:

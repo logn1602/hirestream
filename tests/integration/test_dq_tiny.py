@@ -145,21 +145,27 @@ def test_tiny_matches_its_ground_truth_in_the_warehouse(
     tiny: Tiny, fresh_db: str, backfill: BackfillResult, base_config_path: Path
 ) -> None:
     """SPEC §13.2 on tiny (ADR-0035): every exact check passes; a hidden truth tiny is too small
-    to show (its own acceptance doesn't fall across 55 offers) may only warn."""
+    to show (its own acceptance doesn't fall across 55 offers, and its HT3 rests on 8 short-tenure
+    applications) may only warn. HT3's applications match the truth's (ADR-0038)."""
     truth = json.loads(Path(backfill.ground_truth_path).read_text())
-    targets = load_config(base_config_path, "tiny").calibration_targets.hidden_truth_bands
+    config = load_config(base_config_path, "tiny")
+    targets = config.calibration_targets.hidden_truth_bands
     bands = {name: tuple(getattr(targets, name)) for name in ("ht1", "ht2", "ht3")}
+    long_in_role = config.workforce.mobility_propensity.tenure_in_role_threshold_days
     with psycopg.connect(fresh_db, autocommit=True) as conn:
         load.load(conn, LocalLake.at(tiny.lake.paths), list(gold.TABLES), RUN)
         metrics.refresh(conn)
-        found = {c.name: (c.status, c.detail) for c in ground_truth.check(conn, truth, bands)}
+        checks = ground_truth.check(conn, truth, bands, long_in_role)
+    found = {c.name: (c.status, c.detail) for c in checks}
     exact = ("ats.hires", "ats.offers_accepted", "ats.offers_declined", "streams.jobboard")
     assert {name: found[name][0] for name in (*exact, "streams.scheduling", "workforce")} == {
         name: "pass" for name in (*exact, "streams.scheduling", "workforce")
     }, found
     assert found["ht2"][0] == "pass" and "counts exact" in found["ht2"][1]
-    assert found["ht1"][0] in ("pass", "warn") and found["ht4"][0] in ("pass", "warn")
-    assert found["ht3"][0] == "not checked"
+    for name in ("ht1", "ht3", "ht4"):
+        assert found[name][0] in ("pass", "warn"), found
+    apps = truth["hidden_truths"]["ht3"]["applications"]
+    assert f"applications {apps['long']:,} / {apps['short']:,} over" in found["ht3"][1], found
 
 
 def test_an_event_kept_twice_stops_the_silver_gate(tiny: Tiny) -> None:

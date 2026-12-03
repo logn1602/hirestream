@@ -1,6 +1,6 @@
 # ADR-0035: M09 to M11, and the warehouse checked against the ground truth
 
-- **Status:** Accepted (HT3 left for a later task, below)
+- **Status:** Accepted; decision 5 replaced by ADR-0038, which checks HT3
 - **Date:** 2026-12-02
 - **Task:** T2.13 (T2.13b)
 
@@ -63,7 +63,7 @@
    need each employee's role start on every day. `dim_employee` keeps versions, not when a role
    began, and a version changes for reasons that don't reset the role (a new manager). Rebuilding
    it in SQL would guess at the generator's definition. A later task adds a role start to
-   `dim_employee` and the check with it; PROGRESS records it.
+   `dim_employee` and the check with it; PROGRESS records it. (T2.16 did: ADR-0038.)
 
 ## Alternatives considered
 - **Bands failing even where the truth misses them:** tiny's e2e would fail on HT4 for a sample

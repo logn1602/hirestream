@@ -6,20 +6,21 @@
   silver should (the truth's `expected_silver_events`); the scheduling interviews fall short of
   the truth's scheduled events by at most the lines chaos made unusable.
 - **Hidden truths are recovered in direction and band** (`calibration_targets.hidden_truth_bands`):
-  HT1 from M05, HT2 from the first gate (whose counts are also exact), HT4 from M07. Where the
-  generator's own realized effect misses its band or direction too, as on a preset too small to
-  show it (tiny's HT4), there is nothing to recover: that is a warning, not a failure. HT3 needs
-  each employee's time in role, which gold doesn't keep, so it is reported as not checked.
+  HT1 from M05, HT2 from the first gate (whose counts are also exact), HT3 from dim_employee's
+  role starts (ADR-0038), HT4 from M07. Where the generator's own realized effect misses its band
+  or direction too, as on a preset too small to show it (tiny's HT3 and HT4), there is nothing
+  to recover: that is a warning, not a failure.
 - **Movements are exact** once the changes HRIS still held back at the window's end are taken
   off: M09's transfers and promotions by month.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Final, Literal
 
 import psycopg
@@ -37,7 +38,14 @@ class Check:
     detail: str
 
 
-def check(conn: psycopg.Connection[Any], truth: Mapping[str, Any], bands: Bands) -> list[Check]:
+def check(
+    conn: psycopg.Connection[Any],
+    truth: Mapping[str, Any],
+    bands: Bands,
+    long_in_role_days: int,
+) -> list[Check]:
+    """Every check. `long_in_role_days` is the generator's `tenure_in_role_threshold_days`: from
+    that many days in a role on, HT3 counts an employee as long in it."""
     ats, hidden = truth["ats"], truth["hidden_truths"]
     return [
         _cells(conn, "ats.hires", _HIRES, ats["hires"], "hires"),
@@ -47,7 +55,7 @@ def check(conn: psycopg.Connection[Any], truth: Mapping[str, Any], bands: Bands)
         _scheduling(conn, truth["streams"]["scheduling-service"]),
         _ht1(conn, bands["ht1"], hidden["ht1"]["ratio"]),
         _ht2(conn, hidden["ht2"], bands["ht2"]),
-        Check("ht3", "not checked", "gold keeps no time in role (ADR-0035)"),
+        _ht3(conn, hidden["ht3"], truth["window"], bands["ht3"], long_in_role_days),
         _ht4(conn, bool(hidden["ht4"]["monotonic"])),
         _movements(conn, truth["workforce"], truth["hris"]["unexported_changes"]),
     ]
@@ -153,6 +161,102 @@ def _ht2(
     )
 
 
+# Each internal application by its employee's days in role on its date, from the version the
+# fact resolved for that date. The unknown member has no role start, so its events are unresolved.
+_HT3_APPLICATIONS: Final = """
+SELECT
+    sum(CASE WHEN v.role_start_date IS NULL THEN 1 ELSE 0 END),
+    sum(CASE WHEN d.date - v.role_start_date >= %s::integer THEN 1 ELSE 0 END),
+    sum(CASE WHEN d.date - v.role_start_date < %s::integer THEN 1 ELSE 0 END)
+FROM gold.fct_jobboard_event AS e
+JOIN gold.dim_date AS d ON d.date_key = e.event_date_key
+LEFT JOIN gold.dim_employee AS v ON v.employee_sk = e.employee_sk
+WHERE e.is_internal AND e.event_type = 'apply_submit'
+"""
+# Each active version's days in the window, split on the day its role turns long.
+_HT3_DAYS: Final = """
+WITH spans AS (
+    SELECT
+        greatest(effective_from, %s::date) AS s,
+        least(effective_to, %s::date) AS e,
+        role_start_date + %s::integer AS turns
+    FROM gold.dim_employee
+    WHERE employee_id IS NOT NULL AND employment_status = 'active'
+)
+SELECT
+    sum(CASE WHEN turns IS NULL THEN 1 ELSE 0 END),
+    sum(CASE WHEN turns IS NULL THEN 0 ELSE greatest(0, e - greatest(s, turns)) END),
+    sum(CASE WHEN turns IS NULL THEN 0 ELSE greatest(0, least(e, turns) - s) END)
+FROM spans
+"""
+
+
+@dataclass(frozen=True)
+class Ht3Counts:
+    applications: tuple[int, int]  # long, short in role
+    employee_days: tuple[int, int]  # long, short
+    unresolved: int  # applications whose employee had no version that day
+    no_role_start: int  # active versions without a role start: not loaded since ADR-0038
+
+
+def ht3_counts(
+    conn: psycopg.Connection[Any], start: date, end: date, long_in_role_days: int
+) -> Ht3Counts:
+    """HT3's counts in the warehouse: internal applications and active employee-days in
+    [start, end], long or short in role, as the generator counts them (ADR-0038)."""
+    days = long_in_role_days
+    unresolved, apps_long, apps_short = _counts(conn, _HT3_APPLICATIONS, (days, days))
+    stop = end + timedelta(days=1)
+    missing, days_long, days_short = _counts(conn, _HT3_DAYS, (start, stop, days))
+    return Ht3Counts((apps_long, apps_short), (days_long, days_short), unresolved, missing)
+
+
+def _ht3(
+    conn: psycopg.Connection[Any],
+    truth: Mapping[str, Any],
+    window: Mapping[str, str],
+    band: tuple[float, float],
+    long_in_role_days: int,
+) -> Check:
+    found = ht3_counts(
+        conn,
+        date.fromisoformat(window["sim_start"]),
+        date.fromisoformat(window["sim_end"]),
+        long_in_role_days,
+    )
+    if found.no_role_start:
+        return Check(
+            "ht3",
+            "fail",
+            f"{found.no_role_start:,} active versions have no role start: load dim_employee "
+            "again from a gold build that has them (ADR-0038)",
+        )
+    (apps_long, apps_short), (days_long, days_short) = found.applications, found.employee_days
+    want_apps, want_days = truth["applications"], truth["employee_days"]
+    counts = (
+        f"applications {apps_long:,} / {apps_short:,} over {days_long:,} / {days_short:,}"
+        f" employee-days (truth {want_apps['long']:,} / {want_apps['short']:,} over"
+        f" {want_days['long']:,} / {want_days['short']:,})"
+    )
+    if found.unresolved:
+        counts += f"; {found.unresolved:,} unresolved"
+    realized = truth["ratio"]
+    if not (days_long and days_short and apps_short):
+        status: Status = "warn" if realized is None else "fail"
+        return Check("ht3", status, f"no ratio to compare: {counts}")
+    ratio = (apps_long / days_long) / (apps_short / days_short)
+    if realized is None:  # the truth's own had no short applications
+        return Check("ht3", "warn", f"{ratio:.3f}, and the truth has no ratio: {counts}")
+    graded = _banded(
+        "ht3",
+        ratio,
+        band,
+        float(realized),
+        "internal applications per employee-day, long / short in role",
+    )
+    return dataclasses.replace(graded, detail=f"{graded.detail}; {counts}")
+
+
 def _ht4(conn: psycopg.Connection[Any], realized: bool) -> Check:
     found = {
         b: (int(a), int(d))
@@ -231,6 +335,11 @@ def _rows(conn: psycopg.Connection[Any], query: str, args: tuple[Any, ...] = ())
 def _one(conn: psycopg.Connection[Any], query: str) -> int:
     row = _rows(conn, query)[0]
     return int(row[0])
+
+
+def _counts(conn: psycopg.Connection[Any], query: str, args: tuple[Any, ...]) -> list[int]:
+    """One row of sums; a sum over no rows is 0."""
+    return [int(n or 0) for n in _rows(conn, query, args)[0]]
 
 
 def _number(conn: psycopg.Connection[Any], query: str, args: tuple[Any, ...]) -> float | None:

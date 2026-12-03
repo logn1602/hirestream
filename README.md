@@ -7,8 +7,8 @@ warehouse, data-quality gates, WBR-style metrics, query tuning, and an AWS deplo
 > **Status:** Phase 2, the batch pipeline, runs end to end locally: four sources into bronze,
 > silver and gold in Spark, a Postgres warehouse behind three data-quality gates, the metrics
 > views and two Metabase dashboards, checked against the generator's ground truth on every pull
-> request. The internal-mobility check (HT3) and a full-size run close the phase; Airflow comes
-> next. See [`docs/PROGRESS.md`](docs/PROGRESS.md).
+> request. A full-size run closes the phase; Airflow comes next. See
+> [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
 - Design and requirements: [`docs/SPEC.md`](docs/SPEC.md)
 - Simulation parameters: [`config/generator/base.yaml`](config/generator/base.yaml)

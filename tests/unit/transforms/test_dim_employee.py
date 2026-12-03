@@ -105,6 +105,32 @@ def snapshots() -> list[Row]:
     rows += rows_for("e13", [5, 6], job_effective_date=day(5))
     terminated = {"employment_status": "terminated", "termination_date": day(7)}
     rows += rows_for("e13", [7, 8], job_effective_date=day(7), **terminated)
+    # Role starts (ADR-0038). A lateral move starts a role; the new manager and city after it
+    # don't.
+    rows += rows_for("e14", [0, 1, 2])
+    moved = {"team": "Data"}
+    rows += rows_for("e14", [4, 5, 6], job_effective_date=day(4), **moved)
+    managed = {**moved, "manager_id": "E901"}
+    rows += rows_for("e14", [7, 8], job_effective_date=day(7), **managed)
+    rows += rows_for("e14", [9, 10, 11], job_effective_date=day(9), location_city="Lima", **managed)
+    # A transfer (a new team, org, role family and level at once), then a reorg that moves the
+    # team to another org: only the transfer starts a role.
+    transfer = {"team": "Data", "org": "Sales", "role_family": "data", "job_level": "L5"}
+    rows += rows_for("e15", [n for n in every if n < 6])
+    rows += rows_for("e15", [6, 7, 8, 9], job_effective_date=day(6), **transfer)
+    rows += rows_for("e15", [10, 11], job_effective_date=day(10), **{**transfer, "org": "Ops"})
+    # A new role family alone starts a role too.
+    rows += rows_for("e16", [n for n in every if n < 5])
+    rows += rows_for(
+        "e16", [n for n in every if n >= 5], role_family="data", job_effective_date=day(5)
+    )
+    # First seen in a role that began after the hire: the version goes back to the hire, the
+    # role start doesn't.
+    rows += rows_for("e17", every, job_effective_date=date(2024, 9, 1))
+    # A move and its revert: going back to the old team is another new role.
+    rows += rows_for("e18", [0, 1, 2])
+    rows += rows_for("e18", [4, 5, 6, 7], team="Data", job_effective_date=day(4))
+    rows += rows_for("e18", [8, 9, 10, 11], job_effective_date=day(8))
     return rows
 
 
@@ -116,7 +142,8 @@ def frame(spark: SparkSession, rows: list[Row]) -> DataFrame:
 
 
 def reference(rows: list[Row]) -> tuple[list[Row], int]:
-    """SPEC §10.3 with ADR-0026's split, one employee at a time; and the clamped starts."""
+    """SPEC §10.3 with ADR-0026's split and ADR-0038's role starts, one employee at a time; and
+    the clamped starts."""
     history: dict[str, list[Row]] = defaultdict(list)
     for r in rows:
         history[r["employee_id"]].append(r)
@@ -128,30 +155,45 @@ def reference(rows: list[Row]) -> tuple[list[Row], int]:
         for i, r in enumerate(seen):
             state = {c: r[c] for c in TYPE2}
             when = r["snapshot_date"]
+            retro = r["job_effective_date"]
             if i == 0:
                 end = r["termination_date"]
                 hired = r["hire_date"]
                 if r["employment_status"] == "terminated" and hired and end and hired < end <= when:
                     active = {**state, "employment_status": "active", "termination_date": None}
-                    made.append(
-                        {**active, "effective_from": hired, "is_inferred": True, "seen": when}
-                    )
-                    made.append(
-                        {**state, "effective_from": end, "is_inferred": False, "seen": when}
-                    )
+                    both = {"seen": when, "role_start": hired}
+                    made.append({**active, "effective_from": hired, "is_inferred": True, **both})
+                    made.append({**state, "effective_from": end, "is_inferred": False, **both})
                 else:
                     start = hired if hired is not None and hired <= when else when
+                    began = hired is not None and retro is not None and hired <= retro <= when
+                    role_start = retro if began else start
                     made.append(
-                        {**state, "effective_from": start, "is_inferred": False, "seen": when}
+                        {
+                            **state,
+                            "effective_from": start,
+                            "is_inferred": False,
+                            "seen": when,
+                            "role_start": role_start,
+                        }
                     )
             elif state != {c: seen[i - 1][c] for c in TYPE2}:
-                retro = r["job_effective_date"]
                 if retro is not None and retro <= when and retro > made[-1]["effective_from"]:
                     start = retro
                 else:
                     start = when
                     clamped += retro is not None
-                made.append({**state, "effective_from": start, "is_inferred": False, "seen": when})
+                same_role = all(state[c] == made[-1][c] for c in dim_employee.ROLE)
+                role_start = made[-1]["role_start"] if same_role else start
+                made.append(
+                    {
+                        **state,
+                        "effective_from": start,
+                        "is_inferred": False,
+                        "seen": when,
+                        "role_start": role_start,
+                    }
+                )
         latest = seen[-1]
         for n, v in enumerate(made):
             to = made[n + 1]["effective_from"] if n + 1 < len(made) else OPEN_END
@@ -166,6 +208,7 @@ def reference(rows: list[Row]) -> tuple[list[Row], int]:
                     "version_number": n + 1,
                     "is_inferred": v["is_inferred"],
                     "_first_seen_date": v["seen"],
+                    "role_start_date": v["role_start"],
                 }
             )
     return out, clamped
@@ -181,6 +224,7 @@ COMPARED = [
     "version_number",
     "is_inferred",
     "_first_seen_date",
+    "role_start_date",
 ]
 
 
@@ -242,6 +286,23 @@ def test_the_rules_each_employee_stands_for(full: tuple[dim_employee.Built, list
         "active",
         "terminated",
     ]
+
+    def role_starts(emp: str) -> list[date]:
+        return [v["role_start_date"] for v in by_emp[emp]]
+
+    assert role_starts("e01") == [HIRED, day(5)]  # a promotion starts a role
+    assert role_starts("e02") == [HIRED, day(4)]  # a late move, on its true date
+    assert role_starts("e03") == [HIRED] * 3  # a new city doesn't, clamped or not
+    assert role_starts("e04") == [HIRED] * 2  # nor does a new manager
+    assert role_starts("e06") == [HIRED] * 3  # nor a new org
+    assert role_starts("e07") == [day(2)]  # hired in the window
+    assert role_starts("e09") == [date(2024, 6, 22)] * 2  # split: the hire, on both
+    assert role_starts("e13") == [HIRED] * 4  # nor a leave, a return or a termination
+    assert role_starts("e14") == [HIRED, day(4), day(4), day(4)]
+    assert role_starts("e15") == [HIRED, day(6), day(6)]
+    assert role_starts("e16") == [HIRED, day(5)]
+    assert starts("e17") == [HIRED] and role_starts("e17") == [date(2024, 9, 1)]
+    assert role_starts("e18") == [HIRED, day(4), day(8)]
 
 
 def test_keys_and_hashes(spark: SparkSession, full: tuple[dim_employee.Built, list[Row]]) -> None:

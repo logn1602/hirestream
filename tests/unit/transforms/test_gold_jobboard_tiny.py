@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import shutil
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import BooleanType, StructField, StructType
 
+from hirestream.generator.config import load_config
 from hirestream.generator.run import BackfillResult
 from hirestream.transforms import dim_employee, fct_jobboard_event, silver_hris, silver_jobboard
 from hirestream.transforms.common import stream_silver, versions
@@ -31,11 +33,16 @@ class Tiny:
     rows: DataFrame  # the fact, each row tagged: is its visitor a bot, and a known-agent one?
     silver_rows: int
     truth: dict[str, Any]
+    employees: list[dict[str, Any]]  # dim_employee
+    long_in_role_days: int
 
 
 @pytest.fixture(scope="module")
 def tiny(
-    spark: SparkSession, backfill: BackfillResult, tmp_path_factory: pytest.TempPathFactory
+    spark: SparkSession,
+    backfill: BackfillResult,
+    base_config_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
 ) -> Tiny:
     source = backfill.manifest_path.parents[2]  # <lake>/_runs/<run_id>/manifest.json
     root = tmp_path_factory.mktemp("jobboard-tiny")
@@ -79,7 +86,14 @@ def tiny(
     rows = spark.createDataFrame(tagged.collect(), schema).withColumn(
         "bot", F.col("known").isNotNull()
     )
-    return Tiny(rows, events.count(), truth)
+    mobility = load_config(base_config_path, "tiny").workforce.mobility_propensity
+    return Tiny(
+        rows,
+        events.count(),
+        truth,
+        [r.asDict() for r in employees.collect()],
+        mobility.tenure_in_role_threshold_days,
+    )
 
 
 def test_every_silver_event_is_a_row(tiny: Tiny) -> None:
@@ -116,3 +130,57 @@ def test_internal_visitors_resolve_to_an_employee(tiny: Tiny) -> None:
     internal = tiny.rows.where(F.col("is_internal"))
     unresolved = internal.where(F.col("employee_sk") == -1).count()
     assert internal.count() > 0 and unresolved <= 0.001 * internal.count()
+
+
+def test_role_starts_recover_the_truths_ht3_counts(tiny: Tiny) -> None:
+    """dim_employee's role starts against the generator's role clock (ADR-0038): internal
+    applications and active employee-days in the window, long or short in role, as the truth
+    counts them. Gold dates a day's hires and transfers that day, where the generator's job
+    board ran before them, and HRIS never exported some changes, so the days differ a little."""
+    ht3 = tiny.truth["hidden_truths"]["ht3"]
+    window = tiny.truth["window"]
+    start, end = date.fromisoformat(window["sim_start"]), date.fromisoformat(window["sim_end"])
+    found = ht3_counts(tiny.employees, applications(tiny.rows), start, end, tiny.long_in_role_days)
+    assert found["unresolved"] == 0
+    for group in ("long", "short"):
+        apps, days = ht3["applications"][group], ht3["employee_days"][group]
+        assert abs(found[f"applications_{group}"] - apps) <= 1, (group, found, ht3)
+        assert abs(found[f"days_{group}"] - days) <= 0.005 * days, (group, found, ht3)
+
+
+def applications(rows: DataFrame) -> list[tuple[int, int]]:
+    """(employee_sk, event_date_key) of every internal application."""
+    submitted = rows.where(F.col("is_internal") & (F.col("event_type") == "apply_submit"))
+    return [(r["employee_sk"], r["event_date_key"]) for r in submitted.collect()]
+
+
+def ht3_counts(
+    employees: list[dict[str, Any]],
+    submitted: list[tuple[int, int]],
+    start: date,
+    end: date,
+    long_days: int,
+) -> dict[str, int]:
+    """HT3's counts from gold: each application by its employee's days in role on its date,
+    and each active version's days in [start, end], split where its role turns long."""
+    by_key = {e["employee_sk"]: e for e in employees if e["employee_id"] is not None}
+    found = dict.fromkeys(
+        ("applications_long", "applications_short", "days_long", "days_short", "unresolved"), 0
+    )
+    for sk, key in submitted:
+        version = by_key.get(sk)
+        if version is None or version["role_start_date"] is None:
+            found["unresolved"] += 1
+            continue
+        on = date(key // 10000, key // 100 % 100, key % 100)
+        long = (on - version["role_start_date"]).days >= long_days
+        found["applications_long" if long else "applications_short"] += 1
+    stop = end + timedelta(days=1)
+    for v in by_key.values():
+        if v["employment_status"] != "active":
+            continue
+        s, e = max(v["effective_from"], start), min(v["effective_to"], stop)
+        turns = v["role_start_date"] + timedelta(days=long_days)
+        found["days_long"] += max(0, (e - max(s, turns)).days)
+        found["days_short"] += max(0, (min(e, turns) - s).days)
+    return found
