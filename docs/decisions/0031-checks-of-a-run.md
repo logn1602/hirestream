@@ -1,7 +1,7 @@
 # ADR-0031: The checks of a run: record tables, reconciliation and the gate's run id
 
-- **Status:** Accepted (one question left open for T3.2, below); decision 7's week for X-02
-  replaced by ADR-0042's two weeks
+- **Status:** Accepted (one question left open for T3.2, below); decision 7's week replaced
+  by two weeks, for X-02 (ADR-0042) and X-03 (ADR-0043)
 - **Date:** 2026-12-02
 - **Task:** T2.11 (T2.11b)
 
@@ -69,7 +69,7 @@
    watermark back from the extract before it, and a full extract starts over. It reads all of
    the history, as that function does.
 7. **X-02 and X-03 judge hires that started a week or more before the logical date,** so that
-   both sources had time to show them; both are warnings (X-02 now waits two weeks, ADR-0042):
+   both sources had time to show them; both are warnings (both now wait two weeks, ADR-0042 and ADR-0043):
    - X-02: an external hire (a no-start isn't one) with no HRIS snapshot naming their
      `ats_candidate_id`.
    - X-03: an internal hire with no `internal_transfer` movement for its application.

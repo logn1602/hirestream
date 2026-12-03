@@ -975,12 +975,14 @@ start; the others have neither.
   rules out the incremental merge.
 
 ### X-03
-An internal hire who started a week or more before the logical date has its
+An internal hire who started two weeks or more before the logical date has its
 `internal_transfer` movement (a warning).
 - **Means:** the sample lists the applications. `fct_employee_movement` matches an internal hire
-  to a change in the employee's own HRIS rows within 7 days of the start (ADR-0026).
-- **Usual causes:** the HRIS showed the change more than 7 days from the start (a retro
-  effective date), or nothing about the employee changed.
+  to a change in the employee's own HRIS rows within 7 days of the start (ADR-0026). X-03 waits
+  two weeks: an internal no-start reads `hired` for up to 10 days, and the HRIS can export a move
+  up to 14 days late (ADR-0043).
+- **Usual causes:** the move was exported late together with another change, which gold typed
+  instead (a leave start or end, ADR-0041), or nothing about the employee changed.
 - **Do:** look at the employee's versions in `gold.dim_employee` around the start date.
 
 ### G-INT-01

@@ -679,25 +679,33 @@ def test_x_02_warns_about_an_external_hire_the_hris_never_shows(lake: Lake) -> N
     assert judge(lake, catalog("X-02")) == ("pass", 0.0)  # in any snapshot will do
 
 
-def test_x_02_waits_out_the_slowest_no_start_correction() -> None:
+@pytest.mark.parametrize("check_id", ["X-02", "X-03"])
+def test_x_02_and_x_03_wait_out_the_slowest_no_start_correction(check_id: str) -> None:
     """Until the ATS records a no-start, up to the generator's longest delay after the start, the
-    application reads `hired` and the HRIS rightly lacks the person. X-02 must wait longer than
-    that, at every preset (ADR-0042)."""
-    found = re.search(r"date_sub\(:logical_date, (\d+)\)", catalog("X-02").params["sql"])
+    application reads `hired` and the HRIS rightly lacks the move. X-02 and X-03 must wait longer
+    than that, at every preset (ADR-0042, ADR-0043). An internal move can also be exported late,
+    so X-03 must wait at least as long as the longest late export too."""
+    found = re.search(r"date_sub\(:logical_date, (\d+)\)", catalog(check_id).params["sql"])
     assert found is not None
+    grace = int(found.group(1))
     for preset in ("tiny", "dev", "full"):
         config = load_config(REPO / "config" / "generator" / "base.yaml", preset)
-        assert int(found.group(1)) > max(config.ats.offer.no_start_correction_delay_days), preset
+        assert grace > max(config.ats.offer.no_start_correction_delay_days), preset
+        if check_id == "X-03":
+            assert grace >= max(config.chaos.hris.retro_effective_days), preset
 
 
 def test_x_03_warns_about_an_internal_hire_without_its_transfer(lake: Lake) -> None:
+    """X-03 judges a start 14 or more days back (ADR-0043): p2's, exactly 14, and not p5's, an
+    internal no-start the ATS hasn't corrected yet, or p4's."""
     pipeline = [
         {"application_id": a, "is_internal": internal, "outcome": "hired", "start_date_key": key}
         for a, internal, key in (
-            ("p1", True, 20250301),
-            ("p2", True, 20250303),
-            ("p3", False, 20250301),
+            ("p1", True, 20250220),
+            ("p2", True, 20250224),
+            ("p3", False, 20250220),
             ("p4", True, 20250308),
+            ("p5", True, 20250302),
         )
     ]
     moves: list[dict[str, Any]] = [
@@ -705,7 +713,7 @@ def test_x_03_warns_about_an_internal_hire_without_its_transfer(lake: Lake) -> N
         {"employee_id": "E2", "application_id": None, "movement_type": "promotion"},
     ]
     publish(lake, {PIPELINE: pipeline, "gold.fct_employee_movement": moves})
-    assert judge(lake, catalog("X-03")) == ("warn", 1.0)  # p2; p4 started too recently to judge
+    assert judge(lake, catalog("X-03")) == ("warn", 1.0)  # p2; p4 and p5 too recent to judge
     moves.append(
         {"employee_id": "E2", "application_id": "p2", "movement_type": "internal_transfer"}
     )

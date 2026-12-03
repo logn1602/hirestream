@@ -568,10 +568,12 @@
         WHERE movement_type = 'internal_transfer'
       ) m ON m.application_id = p.application_id
       WHERE p.is_internal AND p.outcome = 'hired'
-        AND p.start_date_key <= CAST(date_format(date_sub(:logical_date, 7), 'yyyyMMdd') AS INT)
+        AND p.start_date_key <= CAST(date_format(date_sub(:logical_date, 14), 'yyyyMMdd') AS INT)
+    # An internal no-start reads hired until the ATS records it, 1 to 10 days after the start, and
+    # the HRIS can export a move up to 14 days late, so X-03 waits 14 days (ADR-0043).
   severity: warn
   blocking: false
-  description: an internal hire who started a week or more before the logical date has its internal_transfer movement
+  description: an internal hire who started two weeks or more before the logical date has its internal_transfer movement
 
 # --- gold: interviews ---------------------------------------------------------------------------
 - id: G-INT-01

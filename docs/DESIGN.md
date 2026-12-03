@@ -58,6 +58,7 @@ endpoints. The settings results depend on are verified at startup: [ADR-0018](de
 | One acceptance per candidate | Accepting an offer ends the candidate's other open applications: an offer they hold is declined, the rest are withdrawn, with no random draw | [ADR-0040](decisions/0040-one-acceptance-per-candidate.md) |
 | Movements a snapshot may not show | Ground truth v5 lists each transfer or promotion without a transition of its own, with the reason and the day gold dates it; `workforce` is bounded by them and names each one gold missed | [ADR-0041](decisions/0041-movements-a-snapshot-may-not-show.md) |
 | X-02's grace period | X-02 judges external hires two weeks after the start, past the ATS's longest no-start correction (10 days); SPEC §12.2 amended | [ADR-0042](decisions/0042-x02-waits-two-weeks.md) |
+| X-03's grace period | X-03 waits the same two weeks, which also covers a move exported up to 14 days late | [ADR-0043](decisions/0043-x03-waits-two-weeks.md) |
 
 ## Alternatives considered (T6.2)
 - Kinesis vs MSK vs self-managed Kafka
