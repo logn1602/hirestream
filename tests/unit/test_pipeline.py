@@ -188,6 +188,30 @@ def test_a_gc_log_without_pauses_says_nothing() -> None:
                          full_gcs=0, pauses=1)  # fmt: skip
 
 
+PS_LINES = """\
+    1     0  9000
+  100     1  2048
+  101   100  1024000
+  102   100   512
+  103   102  4096
+  200     1   777
+  PID  PPID   RSS
+"""
+
+
+def test_a_steps_rss_counts_every_process_it_started() -> None:
+    found = pipeline.parse_ps(PS_LINES)
+    assert len(found) == 6  # the header is no process
+    assert pipeline.tree_kib(found, 100) == 2048 + 1024000 + 512 + 4096  # the JVM, 101, included
+    assert pipeline.tree_kib(found, 103) == 4096
+    assert pipeline.tree_kib(found, 999) == 0  # gone between the samples
+
+
+def test_ps_lists_this_process() -> None:
+    found = pipeline.processes()
+    assert found is not None and found[os.getpid()][0] == os.getppid()
+
+
 def test_rss_is_bytes_on_macos_and_kibibytes_on_linux() -> None:
     assert pipeline.rss_mib(3 * 2**20, "darwin") == 3.0
     assert pipeline.rss_mib(3 * 2**10, "linux") == 3.0

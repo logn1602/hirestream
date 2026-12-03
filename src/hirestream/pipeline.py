@@ -9,9 +9,10 @@ A run for day D is as of the next midnight (UTC), which makes D the gates' logic
 rebuilds everything, for a freshly backfilled lake's first run: an incremental stream run lists
 only the 48 hours before its as-of, so it would see two days of a year of bronze.
 
-`run` can also measure each step, for the smoke (`run smoke`): its time, its own process's peak
-RSS, and for a step that starts Spark, the driver's heap from its GC log (`-Xlog:gc`, through
-`JAVA_TOOL_OPTIONS`, so no Spark setting changes).
+`run` can also measure each step, for the smoke (`run smoke`): its time, the peak RSS of its
+processes (Spark's JVM included, sampled with `ps`), and for a step that starts Spark, the
+driver's heap from its GC log (`-Xlog:gc`, through `JAVA_TOOL_OPTIONS`, so no Spark setting
+changes).
 """
 
 from __future__ import annotations
@@ -33,6 +34,8 @@ MODES: Final = ("incremental", "bulk")
 SILVER_SOURCES: Final = ("scheduling", "jobboard", "ats", "hris")  # SPEC §15's order
 RUNS: Final = "_runs"  # the generator's run folders (ADR-0015)
 GC_LOG: Final = "gc-%p.log"  # %p: the JVM's pid; spark-submit's launcher writes one too
+PS: Final = ("ps", "-A", "-o", "pid=,ppid=,rss=")  # RSS in KiB, on macOS and Linux alike
+SAMPLE_EVERY: Final = 0.5  # seconds between a running step's RSS samples
 
 
 class PipelineError(RuntimeError):
@@ -129,7 +132,7 @@ class StepResult:
     step: Step
     exit_code: int
     seconds: float
-    max_rss_mib: float | None = None  # the step's own process, not its JVM
+    max_rss_mib: float | None = None  # its processes together, the JVM included
     heap: Heap | None = None
 
     @property
@@ -141,12 +144,57 @@ Execute = Callable[[Step, Mapping[str, str]], tuple[int, float | None]]
 
 
 def execute(step: Step, env: Mapping[str, str]) -> tuple[int, float | None]:
-    """Run the step with this process's stdout and stderr; its exit code and its own peak RSS,
-    from wait4 (Spark's JVM is a child of the step's process, measured by its GC log instead)."""
+    """Run the step with this process's stdout and stderr; its exit code and the peak RSS of its
+    processes in MiB: the step's own and every one it started, Spark's JVM included, summed in
+    each sample. wait4's peak of the step's own process, exact between samples, is the floor:
+    it can't see the JVM, which the step never waits for."""
     proc = subprocess.Popen(step.command(), env=dict(env))
-    _, status, usage = os.wait4(proc.pid, 0)
+    peak_kib = 0
+    while True:
+        pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
+        if pid:
+            break
+        if (found := processes()) is not None:
+            peak_kib = max(peak_kib, tree_kib(found, proc.pid))
+        time.sleep(SAMPLE_EVERY)
     proc.returncode = os.waitstatus_to_exitcode(status)  # reaped here, not by Popen
-    return proc.returncode, rss_mib(usage.ru_maxrss)
+    return proc.returncode, max(peak_kib / 1024, rss_mib(usage.ru_maxrss))
+
+
+def processes() -> dict[int, tuple[int, int]] | None:
+    """Every process's parent and RSS (KiB), from `ps`; None without a working `ps`."""
+    try:
+        done = subprocess.run(PS, capture_output=True, text=True, check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_ps(done.stdout)
+
+
+def parse_ps(text: str) -> dict[int, tuple[int, int]]:
+    """`ps -o pid=,ppid=,rss=` lines as {pid: (parent, RSS)}; other lines are skipped."""
+    found = {}
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and all(f.isdigit() for f in fields):
+            pid, parent, rss = (int(f) for f in fields)
+            found[pid] = (parent, rss)
+    return found
+
+
+def tree_kib(found: Mapping[int, tuple[int, int]], root: int) -> int:
+    """The RSS of `root` and of all its descendants, in KiB."""
+    children: dict[int, list[int]] = {}
+    for pid, (parent, _) in found.items():
+        children.setdefault(parent, []).append(pid)
+    total, todo, seen = 0, [root], set()
+    while todo:
+        pid = todo.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        total += found[pid][1] if pid in found else 0
+        todo.extend(children.get(pid, ()))
+    return total
 
 
 def rss_mib(max_rss: int, platform: str = sys.platform) -> float:
