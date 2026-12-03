@@ -55,5 +55,8 @@ calibrate: ## Calibration over five seeds in throwaway lakes: make calibrate PRE
 dashboards: .env ## Set up Metabase and (re)build the WBR and Pipeline Health dashboards (needs make up)
 	uv run --env-file .env hirestream dashboards bootstrap
 
-pipeline: ## Run the local pipeline: make pipeline PRESET=dev (T2.15)
-	@echo "pipeline PRESET=$(PRESET): not implemented yet (T2.15)"
+# Replaces the lake's source data and the ats-db, then rebuilds silver, gold and the warehouse.
+pipeline: .env ## Generate PRESET, run the whole pipeline on it, check the ground truth (needs make up)
+	uv run --env-file .env hirestream generate backfill --preset $(PRESET) --overwrite $(if $(SEED),--seed $(SEED))
+	uv run --env-file .env hirestream run pipeline --mode bulk
+	uv run --env-file .env hirestream metrics check-ground-truth

@@ -22,6 +22,7 @@ from hirestream.generator.world import WorldBuildError
 if TYPE_CHECKING:  # Spark modules are imported inside the commands that use them
     from hirestream.dq.runner import DqRun
     from hirestream.dq.spec import Layer
+    from hirestream.pipeline import Step, StepResult
     from hirestream.transforms.common.lake import Lake, LakePaths
     from hirestream.transforms.common.lineage import RunContext
     from hirestream.transforms.common.manifest import Mode
@@ -507,6 +508,90 @@ def run_gold(
             f"bot rules: {rules or 'none'}; unresolved requisition keys {requisitions:,}, "
             f"employee keys {employees:,}"
         )
+
+
+@run_app.command("pipeline")
+def run_pipeline(
+    day: Annotated[
+        str | None,
+        typer.Option(
+            "--date",
+            help="The day to run for, YYYY-MM-DD: the gates' logical date. Default: the last "
+            "day of the lake's generator run.",
+        ),
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option(
+            help="incremental: what is new since the last run; bulk: rebuild everything, for a "
+            "freshly backfilled lake's first run."
+        ),
+    ] = "incremental",
+    run_id: Annotated[
+        str | None, typer.Option(help="Every step's run id. Default: <UTC time>-pipeline-<4 hex>.")
+    ] = None,
+) -> None:
+    """Run the daily chain (SPEC §5.3, §15; ADR-0037), each step in a process of its own: the
+    ATS extract, silver for every source, the silver gate, gold, the gold gate, the load, the
+    warehouse gate and the metrics views. Stops at the first step that fails, so a blocking DQ
+    failure stops what comes after its gate. Needs the stack's databases and the PII salt (`uv
+    run --env-file .env`)."""
+    from hirestream import pipeline
+    from hirestream.config import PipelineConfigError, load_pipeline_config
+
+    if mode not in pipeline.MODES:
+        raise typer.BadParameter(f"choose from {', '.join(pipeline.MODES)}", param_hint="--mode")
+    if day is not None:
+        try:
+            when = date.fromisoformat(day)
+        except ValueError as exc:
+            raise typer.BadParameter(
+                f"not a YYYY-MM-DD date: {day!r}", param_hint="--date"
+            ) from exc
+    else:
+        try:
+            root = load_pipeline_config().lake_paths().root
+        except PipelineConfigError as exc:
+            raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
+        if not root.startswith("file:"):
+            raise typer.BadParameter(
+                f"the lake {root} isn't local: pass a date", param_hint="--date"
+            )
+        try:
+            when = pipeline.window_end(Path(root.removeprefix("file:")))
+        except pipeline.PipelineError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--date") from exc
+    started = datetime.now(UTC)
+    rid = run_id or f"{started:%Y%m%dT%H%M%SZ}-pipeline-{secrets.token_hex(2)}"
+    chain = pipeline.steps(when, cast("pipeline.Mode", mode), rid)
+    typer.echo(f"run_id={rid} date={when} as_of={_iso(pipeline.as_of(when))} mode={mode}")
+    results = pipeline.run(
+        chain, os.environ, execute=_execute, on_start=_step_started, on_end=_step_ended
+    )
+    typer.echo("")
+    for line in pipeline.table(results):
+        typer.echo(line)
+    if failed := [r for r in results if not r.ok]:
+        skipped = [s.name for s in chain[len(results) :]]
+        after = f"; not run: {', '.join(skipped)}" if skipped else ""
+        typer.echo(f"run pipeline: {failed[0].step.name} failed{after}", err=True)
+        raise typer.Exit(code=1)
+
+
+def _execute(step: Step, env: Mapping[str, str]) -> tuple[int, float | None]:
+    """The pipeline's step runner, looked up when called, so tests can replace it."""
+    from hirestream import pipeline
+
+    return pipeline.execute(step, env)
+
+
+def _step_started(step: Step) -> None:
+    typer.echo(f"== {step.name}: {step.shown()}")
+
+
+def _step_ended(result: StepResult) -> None:
+    outcome = "ok" if result.ok else f"failed (exit {result.exit_code})"
+    typer.echo(f"== {result.step.name}: {outcome} in {result.seconds:.1f} s")
 
 
 @app.command("load")
