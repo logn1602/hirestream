@@ -13,11 +13,11 @@ import io
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import psycopg
 
+from hirestream import resources
 from hirestream.generator.ats import Application, Offer, StageChange
 from hirestream.generator.ats_db import AtsDbError, describe
 from hirestream.generator.candidates import Candidate
@@ -26,7 +26,7 @@ from hirestream.generator.events import iso_utc_ms
 from hirestream.generator.manifest import TableEntry
 from hirestream.generator.requisitions import Requisition
 
-DDL = Path(__file__).resolve().parents[3] / "sql" / "ats_source" / "001_schema.sql"
+DDL = resources.home() / "sql" / "ats_source" / "001_schema.sql"
 CHUNK_ROWS = 20_000
 
 Row = Sequence[str | None]

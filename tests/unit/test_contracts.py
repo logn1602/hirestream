@@ -16,6 +16,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 import hirestream.contracts as contracts_module
+from hirestream import resources
 from hirestream.contracts import CONTRACTS_DIR, SOURCE_DIRS, contract_path, list_contracts
 from hirestream.generator import chaos, sinks
 from tests.contract_checks import Contracts, Signature
@@ -166,17 +167,24 @@ def test_source_names_match_the_rest_of_the_generator() -> None:
 
 
 def test_the_loader_needs_only_the_standard_library() -> None:
-    """Silver's Spark jobs will import it; they may not import jsonschema (CLAUDE.md)."""
-    tree = ast.parse(Path(contracts_module.__file__).read_text())
-    imported = {
-        alias.name.split(".")[0]
-        for node in ast.walk(tree)
-        if isinstance(node, (ast.Import, ast.ImportFrom))
-        for alias in (
-            node.names if isinstance(node, ast.Import) else [ast.alias(node.module or "")]
-        )
-    }
-    assert imported <= set(sys.stdlib_module_names) | {"__future__"}
+    """Silver's Spark jobs will import it; they may not import jsonschema (CLAUDE.md). It finds
+    the folder through `hirestream.resources`, which is standard library only too."""
+    for module in (contracts_module, resources):
+        tree = ast.parse(Path(module.__file__ or "").read_text())
+        imported = {
+            name
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for name in (
+                [alias.name for alias in node.names]
+                if isinstance(node, ast.Import)
+                else [f"{node.module}.{alias.name}" for alias in node.names]
+            )
+        }
+        first_party = {name for name in imported if name.startswith("hirestream.")}
+        assert first_party <= {"hirestream.resources"}, module.__name__
+        others = {name.split(".")[0] for name in imported - first_party}
+        assert others <= set(sys.stdlib_module_names) | {"__future__"}, module.__name__
 
 
 def test_a_stray_file_is_an_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

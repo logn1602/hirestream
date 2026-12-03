@@ -1155,3 +1155,27 @@ def _counts_line(counts: Mapping[str, Any]) -> str:
         f"{counts['written']:,} · duplicates: {counts['duplicates']:,} · quarantined: "
         f"{sum(quarantined.values()):,}{f' ({reasons})' if reasons else ''}"
     )
+
+
+@app.command("doctor")
+def doctor(
+    databases: Annotated[
+        bool,
+        typer.Option(
+            "--databases", help="Also connect to the ATS and the warehouse (the .env keys)."
+        ),
+    ] = False,
+) -> None:
+    """Check that this machine can run the pipeline (ADR-0044): Java 17, the pinned pyspark, the
+    files beside the package, the lake root, and a Spark job with a Python worker. Exits 1 if any
+    check fails. Writes nothing but a temporary file in the lake root, removed at once."""
+    from hirestream import doctor as checks
+
+    findings = checks.run(databases=databases)
+    for finding in findings:
+        typer.echo(finding.line())
+    failed = [f.check for f in findings if not f.ok]
+    if failed:
+        typer.echo(f"doctor: {len(failed)} of {len(findings)} checks failed", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"doctor: {len(findings)} of {len(findings)} checks passed")
