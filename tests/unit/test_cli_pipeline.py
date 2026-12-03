@@ -1,20 +1,22 @@
-"""`hirestream run pipeline` (ADR-0037), with the steps faked: what it runs, in what order,
-and how it stops. The e2e test runs it for real (tests/e2e)."""
+"""`hirestream run pipeline` and `run smoke` (ADR-0037), with the steps faked: what each runs,
+in what order, and how it stops. The e2e test runs them for real (tests/e2e)."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 from hirestream.cli import app
-from hirestream.config import PipelineConfig
+from hirestream.config import PipelineConfig, SparkConfig
 from hirestream.pipeline import Step
 from tests.cli import cli_runner, plain
 
 runner = cli_runner()
+CONFIG = Path(__file__).parents[2] / "config" / "generator" / "base.yaml"
 
 
 class Steps:
@@ -107,3 +109,85 @@ def test_run_pipeline_needs_a_local_lake_for_its_default_date(
 def test_run_pipeline_rejects_bad_arguments(args: list[str], message: str) -> None:
     result = runner.invoke(app, ["run", "pipeline", *args])
     assert result.exit_code == 2 and message in plain(result.output)
+
+
+class Databases:
+    def __init__(self) -> None:
+        self.dropped: list[str] = []
+
+    @contextmanager
+    def __call__(self, server: str, name: str) -> Iterator[str]:
+        try:
+            yield f"dbname={name}"
+        finally:
+            self.dropped.append(name)
+
+
+@pytest.fixture
+def servers(monkeypatch: pytest.MonkeyPatch) -> Databases:
+    monkeypatch.setenv("HIRESTREAM_ATS_DSN", "dbname=ats")
+    monkeypatch.setenv("HIRESTREAM_WAREHOUSE_DSN", "dbname=warehouse")
+    dbs = Databases()
+    monkeypatch.setattr("hirestream.smoke.throwaway_database", dbs)
+    return dbs
+
+
+def test_run_smoke_measures_every_step(
+    tmp_path: Path, servers: Databases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = Steps()
+    monkeypatch.setattr("hirestream.pipeline.execute", steps)
+    args = [
+        "run",
+        "smoke",
+        "--preset",
+        "tiny",
+        "--work-dir",
+        str(tmp_path),
+        "--config",
+        str(CONFIG),
+    ]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    out = plain(result.output)
+    assert "smoke: preset=tiny date=2025-03-31, gold split by table, measured" in out
+    assert steps.ran[0].name == "generate" and steps.ran[-1].name == "ground-truth"
+    assert "gold-dim_employee" in [s.name for s in steps.ran]
+    assert "peak RSS heap max after GC after old GC full GCs" in out and "report=" in out
+    assert len(servers.dropped) == 2
+
+
+def test_run_smoke_reports_a_failed_step(
+    tmp_path: Path, servers: Databases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("hirestream.pipeline.execute", Steps(fail="silver-hris"))
+    args = ["run", "smoke", "--preset", "tiny", "--work-dir", str(tmp_path), "--keep-lake"]
+    result = runner.invoke(app, [*args, "--config", str(CONFIG)])
+    assert result.exit_code == 1
+    out = plain(result.output)
+    assert "run smoke: silver-hris failed" in out and "lake=" in out
+
+
+def test_run_smoke_measures_only_the_default_heap(
+    servers: Databases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sized = PipelineConfig(
+        env="local", lake_root="/tmp/x", dq_checks=Path("x"), spark=SparkConfig(driver_memory="2g")
+    )
+    monkeypatch.setattr("hirestream.config.load_pipeline_config", lambda: sized)
+    result = runner.invoke(app, ["run", "smoke", "--preset", "tiny", "--config", str(CONFIG)])
+    assert result.exit_code == 2
+    assert "measures Spark's default 1 GB heap, but config/pipeline sets" in plain(result.output)
+
+
+def test_run_smoke_needs_both_servers(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("HIRESTREAM_ATS_DSN", "ATS_DB_NAME", "HIRESTREAM_WAREHOUSE_DSN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("WAREHOUSE_DB_NAME", raising=False)
+    result = runner.invoke(app, ["run", "smoke", "--preset", "tiny", "--config", str(CONFIG)])
+    assert result.exit_code == 1 and "needs the ATS and warehouse servers" in plain(result.output)
+
+
+def test_run_smoke_rejects_an_unknown_preset() -> None:
+    result = runner.invoke(app, ["run", "smoke", "--preset", "huge", "--config", str(CONFIG)])
+    assert result.exit_code == 2 and "choose from" in plain(result.output)

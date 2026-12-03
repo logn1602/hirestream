@@ -1,6 +1,6 @@
 # HireStream's task runner. Targets are filled in by the tasks noted below (docs/PROGRESS.md).
 .DEFAULT_GOAL := help
-.PHONY: help setup fmt lint test e2e up down ps generate calibrate pipeline dashboards
+.PHONY: help setup fmt lint test e2e smoke up down ps generate calibrate pipeline dashboards
 
 PRESET ?= tiny
 # Test processes (pytest-xdist): each starts its own Spark session. 0 runs in one process.
@@ -60,3 +60,6 @@ pipeline: .env ## Generate PRESET, run the whole pipeline on it, check the groun
 	uv run --env-file .env hirestream generate backfill --preset $(PRESET) --overwrite $(if $(SEED),--seed $(SEED))
 	uv run --env-file .env hirestream run pipeline --mode bulk
 	uv run --env-file .env hirestream metrics check-ground-truth
+
+smoke: .env ## Every job on PRESET in a lake and databases of its own, measured (needs make up)
+	uv run --env-file .env hirestream run smoke --preset $(PRESET) $(if $(SEED),--seed $(SEED))

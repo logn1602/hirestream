@@ -578,6 +578,77 @@ def run_pipeline(
         raise typer.Exit(code=1)
 
 
+@run_app.command("smoke")
+def run_smoke(
+    preset: Annotated[str, typer.Option(help="Preset from the config: tiny, dev, or full.")],
+    seed: Annotated[int | None, typer.Option(min=0, help="Overrides meta.seed.")] = None,
+    work_dir: Annotated[
+        Path, typer.Option(help="Each smoke run's folder goes here: its lake, GC logs, report.")
+    ] = Path("data/smoke"),
+    keep_lake: Annotated[
+        bool, typer.Option("--keep-lake", help="Keep the lake afterwards (full: several GB).")
+    ] = False,
+    config: Annotated[
+        Path, typer.Option(exists=True, dir_okay=False, help="Generator config.")
+    ] = DEFAULT_CONFIG,
+) -> None:
+    """Run the whole pipeline on a preset in a lake and databases of its own, every Spark job on
+    the default 1 GB heap, and report each step's time, peak RSS and heap (ADR-0037). Creates
+    two throwaway databases, on the ATS's server and the warehouse's (`uv run --env-file .env`),
+    and drops them afterwards; the stack's own databases aren't touched."""
+    from hirestream import pipeline, smoke
+    from hirestream.config import PipelineConfigError, load_pipeline_config
+    from hirestream.transforms import gold
+    from hirestream.warehouse import connect
+
+    if preset not in (names := preset_names(config)):
+        raise typer.BadParameter(f"choose from {names}", param_hint="--preset")
+    try:
+        memory = load_pipeline_config().spark.driver_memory
+    except PipelineConfigError as exc:
+        raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
+    if memory is not None:
+        raise typer.BadParameter(
+            f"the smoke measures Spark's default 1 GB heap, but config/pipeline sets "
+            f"spark.driver_memory: {memory}; unset it",
+            param_hint="config/pipeline",
+        )
+    ats_server, warehouse_server = resolve_ats_dsn(), connect.resolve_dsn()
+    if ats_server is None or warehouse_server is None:
+        typer.echo(
+            "run smoke: needs the ATS and warehouse servers: set the ATS_DB_* and WAREHOUSE_DB_* "
+            "keys in .env and run with `uv run --env-file .env`",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    day = load_config(config, preset).window.sim_end
+    typer.echo(f"smoke: preset={preset} date={day}, gold split by table, measured")
+    done = smoke.run_smoke(
+        preset,
+        day,
+        list(gold.TABLES),
+        config=config,
+        seed=seed,
+        work_dir=work_dir,
+        keep=keep_lake,
+        ats_server=ats_server,
+        warehouse_server=warehouse_server,
+        environ=os.environ,
+        on_start=_step_started,
+        on_end=_step_ended,
+        execute=_execute,
+    )
+    typer.echo("")
+    for line in pipeline.table(done.results, measured=True):
+        typer.echo(line)
+    typer.echo(f"report={done.folder / 'report.md'}")
+    if done.lake is not None:
+        typer.echo(f"lake={done.lake}")
+    if not done.ok:
+        typer.echo(f"run smoke: {done.results[-1].step.name} failed", err=True)
+        raise typer.Exit(code=1)
+
+
 def _execute(step: Step, env: Mapping[str, str]) -> tuple[int, float | None]:
     """The pipeline's step runner, looked up when called, so tests can replace it."""
     from hirestream import pipeline
