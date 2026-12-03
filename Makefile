@@ -1,14 +1,19 @@
 # HireStream's task runner. Targets are filled in by the tasks noted below (docs/PROGRESS.md).
 .DEFAULT_GOAL := help
-.PHONY: help setup fmt lint test e2e smoke up down ps generate calibrate pipeline dashboards
+.PHONY: help setup fmt lint test e2e smoke up down ps generate calibrate pipeline dashboards \
+	airflow-build airflow-test airflow-up airflow-check airflow-down
 
 PRESET ?= tiny
 # Test processes (pytest-xdist): each starts its own Spark session. 0 runs in one process.
 WORKERS ?= 4
 COMPOSE := docker compose -f docker/docker-compose.yml --env-file .env
+# Airflow joins the stack's project from a file of its own (ADR-0044).
+AIRFLOW := $(COMPOSE) -f docker/docker-compose.airflow.yml
+AIRFLOW_IMAGE := hirestream-airflow:local
+AIRFLOW_SERVICES := airflow-apiserver airflow-scheduler airflow-dag-processor airflow-init airflow-db
 
 help: ## List targets
-	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
+	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
 
 setup: ## Install the environment and git hooks
 	uv sync
@@ -39,8 +44,9 @@ e2e: ## The whole pipeline through the CLI at PRESET in throwaway databases (HIR
 up: .env ## Start the local stack and wait until every service is healthy
 	$(COMPOSE) up -d --wait --wait-timeout 600
 
-down: ## Stop the local stack (data volumes are kept)
-	$(COMPOSE) down
+# --remove-orphans takes Airflow's containers down too: its scheduler needs the databases.
+down: ## Stop the local stack and Airflow (data volumes are kept)
+	$(COMPOSE) down --remove-orphans
 
 ps: ## Show local stack status
 	$(COMPOSE) ps
@@ -66,3 +72,18 @@ pipeline: .env ## Generate PRESET, run the whole pipeline on it, check the groun
 
 smoke: .env ## Every job on PRESET in a lake and databases of its own, measured (needs make up)
 	uv run --env-file .env hirestream run smoke --preset $(PRESET) $(if $(SEED),--seed $(SEED))
+
+airflow-build: ## Build the Airflow image (airflow/Dockerfile: Airflow, Java 17, hirestream's venv)
+	docker build -f airflow/Dockerfile -t $(AIRFLOW_IMAGE) .
+
+airflow-test: airflow-build ## The DAG and image tests, run inside the image
+	docker run --rm $(AIRFLOW_IMAGE) python /opt/hirestream/airflow-tests/test_dags.py
+
+airflow-up: .env ## Start the stack and Airflow (localhost:8080) and wait until every service is healthy
+	$(AIRFLOW) up -d --build --wait --wait-timeout 600
+
+airflow-check: ## Run hirestream_check through the scheduler and wait for it (needs make airflow-up)
+	$(AIRFLOW) exec -T airflow-scheduler bash -s hirestream_check < airflow/run-dag.sh
+
+airflow-down: ## Stop Airflow, leaving the stack up (its volumes are kept)
+	$(AIRFLOW) rm --stop --force $(AIRFLOW_SERVICES)

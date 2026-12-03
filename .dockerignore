@@ -1,0 +1,14 @@
+# The Airflow image builds from the repository root (airflow/Dockerfile, ADR-0044). Only what it
+# copies goes into the build context: never .env, data/, .venv or the git history.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!src/
+!config/
+!sql/
+!contracts/
+!airflow/
+**/__pycache__
+**/*.py[cod]
