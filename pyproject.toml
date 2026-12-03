@@ -83,6 +83,6 @@ source = ["hirestream"]
 branch = true
 
 [tool.coverage.report]
-# Report only for now; the 85% gate (fail_under) is enforced from T2.15.
+fail_under = 85  # SPEC §20: on src/hirestream, enforced from T2.15
 show_missing = true
 skip_empty = true

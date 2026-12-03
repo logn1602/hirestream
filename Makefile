@@ -24,8 +24,8 @@ lint: ## Lint, check formatting, and type-check
 	uv run mypy
 
 # --dist loadfile keeps each test file on one worker, so a module-scoped fixture (often a
-# whole Spark job) still builds once.
-test: ## Run fast tests on WORKERS processes with a coverage report (gate arrives in T2.15)
+# whole Spark job) still builds once. The coverage gate (85%) is in pyproject.toml.
+test: ## Run fast tests on WORKERS processes, with coverage (fails under 85%)
 	uv run pytest -m "not slow and not e2e" -n $(WORKERS) --dist loadfile \
 		--cov --cov-report=term-missing --cov-report=xml
 
