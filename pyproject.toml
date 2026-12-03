@@ -75,6 +75,7 @@ markers = [
     "slow: long-running tests, excluded from the default run",
     "integration: needs a Postgres at HIRESTREAM_TEST_ATS_DSN; skipped when it is unset",
     "full: reads a full-preset lake at HIRESTREAM_FULL_LAKE; skipped when it is unset",
+    "e2e: the whole pipeline through the CLI (make e2e); needs HIRESTREAM_TEST_ATS_DSN",
 ]
 
 [tool.coverage.run]

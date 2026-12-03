@@ -26,11 +26,14 @@ lint: ## Lint, check formatting, and type-check
 # --dist loadfile keeps each test file on one worker, so a module-scoped fixture (often a
 # whole Spark job) still builds once.
 test: ## Run fast tests on WORKERS processes with a coverage report (gate arrives in T2.15)
-	uv run pytest -m "not slow" -n $(WORKERS) --dist loadfile \
+	uv run pytest -m "not slow and not e2e" -n $(WORKERS) --dist loadfile \
 		--cov --cov-report=term-missing --cov-report=xml
 
-e2e: ## End-to-end pipeline at tiny (T2.15)
-	@echo "e2e: not implemented yet (T2.15)"
+# The e2e test creates its databases on the test server, as the integration tests do (CI's
+# e2e-tiny job sets it). PRESET=dev runs the slow dev variant.
+e2e: ## The whole pipeline through the CLI at PRESET in throwaway databases (HIRESTREAM_TEST_ATS_DSN)
+	@test -n "$$HIRESTREAM_TEST_ATS_DSN" || { echo "make e2e needs HIRESTREAM_TEST_ATS_DSN, a Postgres it can create throwaway databases on (RUNBOOK: End to end)" >&2; exit 1; }
+	uv run pytest tests/e2e -m e2e -k $(PRESET) -p no:cacheprovider
 
 # Metabase is the slow starter: ~1 min on a CI runner, ~4 min on a 4 GB WSL VM.
 up: .env ## Start the local stack and wait until every service is healthy
