@@ -118,6 +118,69 @@ jobs:
       - run: make down
         if: always()
 
+  # The Airflow image (ADR-0044): builds it, runs the DAG and image tests inside it, then starts
+  # the stack with Airflow and runs hirestream_check through the scheduler. The job always runs,
+  # so it can be a required check that never leaves a PR waiting, and stops after its first step
+  # when nothing it covers has changed.
+  airflow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the first step compares with the PR's base, or the push's last commit
+      - name: Anything to check?
+        id: changed
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          paths=(airflow/ docker/ .dockerignore pyproject.toml uv.lock .github/workflows/ci.yml)
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "No commit to compare with: checking the image."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif changed=$(git diff --name-only "$BASE" HEAD -- "${paths[@]}") && [[ -n "$changed" ]]; then
+            printf 'Changed since %s:\n%s\n' "${BASE:0:7}" "$changed"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Nothing in ${paths[*]} changed since ${BASE:0:7}: no image to check."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build the image and run the DAG and image tests inside it
+        if: steps.changed.outputs.run == 'true'
+        run: make airflow-test
+      # .env.example's change-me values, except Airflow's secrets (refused as change-me), the
+      # runner's user id, and a lake of its own the scheduler can write.
+      - name: Configure the stack
+        if: steps.changed.outputs.run == 'true'
+        run: |
+          cp .env.example .env
+          mkdir -p "$RUNNER_TEMP/lake"
+          echo "AIRFLOW_UID=$(id -u)" >> "$GITHUB_ENV"
+          echo "AIRFLOW_LAKE_DIR=$RUNNER_TEMP/lake" >> "$GITHUB_ENV"
+          for key in AIRFLOW_ADMIN_PASSWORD AIRFLOW_DB_PASSWORD AIRFLOW_JWT_SECRET; do
+            value=$(openssl rand -hex 32)
+            echo "::add-mask::$value"
+            echo "$key=$value" >> "$GITHUB_ENV"
+          done
+      - name: Start the stack and Airflow
+        if: steps.changed.outputs.run == 'true'
+        run: make airflow-up
+      - name: Run hirestream_check through the scheduler
+        if: steps.changed.outputs.run == 'true'
+        run: make airflow-check
+      - name: Memory in use
+        if: steps.changed.outputs.run == 'true'
+        run: docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}'
+      - name: Show status and logs on failure
+        if: failure() && steps.changed.outputs.run == 'true'
+        run: |
+          compose="docker compose -f docker/docker-compose.yml -f docker/docker-compose.airflow.yml --env-file .env"
+          $compose ps -a
+          $compose logs --no-color --tail 200
+      - name: Stop the stack
+        if: always() && steps.changed.outputs.run == 'true'
+        run: make down
+
   secrets:
     runs-on: ubuntu-latest
     timeout-minutes: 10

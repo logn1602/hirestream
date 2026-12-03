@@ -34,6 +34,53 @@ the services, and `make down` stops them, keeping their data volumes.
   database: `docker compose -f docker/docker-compose.yml --env-file .env up -d --wait ats-db`.
   Metabase isn't needed.
 
+## Airflow
+`make airflow-up` starts the stack and Airflow 3.4 together: `docker/docker-compose.airflow.yml`
+joins the stack's compose project, so its scheduler reaches the databases by service name. The UI
+is at `http://localhost:8080` (`AIRFLOW_PORT`); sign in as `AIRFLOW_ADMIN_USER`. `make
+airflow-check` runs the `hirestream_check` DAG through the scheduler and waits for it. `make
+airflow-down` stops Airflow and leaves the stack up; `make down` stops both (ADR-0044).
+
+| Service | Port | Does |
+|---|---|---|
+| airflow-apiserver | `localhost:8080` | the UI, the REST API, and the execution API the tasks report to |
+| airflow-scheduler | none | schedules runs and runs their tasks (LocalExecutor, two at a time); the only one with the lake and the hirestream keys |
+| airflow-dag-processor | none | parses `airflow/dags/`, mounted, so an edit shows without a rebuild |
+| airflow-db | none | Airflow's metadata, Postgres 16 |
+| airflow-init | none | once per `up`: migrates the metadata and creates the admin if missing |
+
+- **First start:** copy the `AIRFLOW_*` keys from `.env.example` into `.env` and replace each
+  `change-me` with `python -c "import secrets; print(secrets.token_hex(32))"`. Hex matters for
+  `AIRFLOW_DB_PASSWORD`, which sits inside a connection URL.
+- **The image** (`airflow/Dockerfile`): the official `apache/airflow:3.4.0-python3.11`, Temurin's
+  17.0.21.1 JRE, and hirestream with pyspark 4.1.1 in `/opt/hirestream/venv`, apart from
+  Airflow's packages. `make airflow-build` builds it and `make airflow-test` runs the DAG and image
+  tests inside it. A change to `src/`, `config/`, `sql/` or `contracts/` reaches Airflow only in a
+  new image: `make airflow-up` rebuilds first, which takes seconds when only the code changed.
+- **A task** runs `hirestream ...` from `/opt/hirestream` (`HIRESTREAM_HOME`), the folder that
+  holds `contracts/`, `sql/` and `config/` in the image. To run the same command by hand:
+  `docker compose -f docker/docker-compose.yml -f docker/docker-compose.airflow.yml --env-file
+  .env exec airflow-scheduler hirestream doctor --databases`.
+- **Memory:** idle, the stack takes 1.6 GiB (Metabase 1.3) and Airflow 1.0 GiB. With two Spark
+  tasks at once at dev, the whole stack peaked at 6.4 GiB of Docker's 7.75 (ADR-0044). Raise
+  Docker's memory before `AIRFLOW_PARALLELISM`.
+- **Symptom:** `airflow-init` exits 1: "replace the change-me values of the AIRFLOW_* keys in
+  .env". **Fix:** set them as above, then `make airflow-up` again.
+- **Symptom:** `make airflow-up` fails at once with `required variable AIRFLOW_... is missing a
+  value`. **Cause:** `.env` predates T3.1. **Fix:** add the keys as above. `make up` doesn't need
+  them.
+- **Symptom:** the admin's password from `.env` is refused. **Cause:** `airflow-init` creates the
+  admin only when it is missing, so a later change to `AIRFLOW_ADMIN_PASSWORD` doesn't reach it.
+  **Fix:** `docker compose -f docker/docker-compose.yml -f docker/docker-compose.airflow.yml
+  --env-file .env exec airflow-apiserver airflow users reset-password --username admin`
+  (it prompts for the new one).
+- **Symptom:** `hirestream_check` fails on `lake ... is not writable`. **Cause:** on Linux the
+  bind-mounted `data/lake` belongs to your user, and the container runs as user 50000. **Fix:**
+  set `AIRFLOW_UID=$(id -u)` in `.env`, as CI does. On macOS, Docker Desktop maps the owner.
+- **Starting over:** `make airflow-down`, then `docker volume rm hirestream_airflow-db-data
+  hirestream_airflow-logs` deletes Airflow's metadata (runs, the admin) and its task logs. The
+  next `make airflow-up` creates them again from `.env`.
+
 ## Generating source data
 `make generate PRESET=tiny|dev|full [SEED=N]` runs `hirestream generate backfill --overwrite`. It
 **replaces** the generated source data under `data/lake/` and writes a manifest to

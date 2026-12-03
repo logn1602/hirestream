@@ -10,9 +10,10 @@ from typing import Any, Final
 
 import psycopg
 
+from hirestream import resources
 from hirestream.warehouse import load
 
-METRICS: Final = Path(__file__).resolve().parents[3] / "sql" / "metrics"
+METRICS: Final = resources.home() / "sql" / "metrics"
 _VIEW: Final = re.compile(r"CREATE VIEW (metrics\.\w+) AS", re.IGNORECASE)
 
 

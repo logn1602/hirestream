@@ -1,0 +1,162 @@
+# Airflow beside the local stack (SPEC §15, ADR-0044). Loaded together with docker-compose.yml
+# by `make airflow-up`, so it joins the same project and network and reaches ats-db and
+# warehouse-db by name. It is a file of its own because compose resolves every `${VAR:?}` in the
+# files it loads: a profile in docker-compose.yml would make `make up` need the Airflow keys too.
+# LocalExecutor: tasks run in the scheduler's container, which holds the lake and the hirestream
+# keys. The other services never see them.
+
+x-airflow: &airflow
+  image: hirestream-airflow:local
+  build:
+    context: ..
+    dockerfile: airflow/Dockerfile
+  restart: unless-stopped
+  # Any user id works with group 0 (the Airflow image's convention); CI passes its runner's, so
+  # the bind-mounted lake is writable on Linux.
+  user: "${AIRFLOW_UID:-50000}:0"
+  environment: &airflow-env
+    TZ: UTC
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg://airflow:${AIRFLOW_DB_PASSWORD:?set in .env}@airflow-db:5432/airflow
+    # The scheduler's tasks report to the API server, which checks the tokens it signed: both
+    # need the same secret.
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?set in .env}
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: utc
+    # A task can be a Spark job with a 1 GB heap: two at a time fit beside the stack (ADR-0044).
+    AIRFLOW__CORE__PARALLELISM: ${AIRFLOW_PARALLELISM:-2}
+    AIRFLOW__API__WORKERS: "1"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+  volumes:
+    - airflow-logs:/opt/airflow/logs
+  depends_on: &airflow-depends
+    airflow-db:
+      condition: service_healthy
+
+# What `hirestream` reads in a task: the .env keys, with the databases at their service names.
+x-hirestream-env: &hirestream-env
+  HIRESTREAM_ENV: ${HIRESTREAM_ENV:-local}
+  HIRESTREAM_PII_SALT: ${HIRESTREAM_PII_SALT:?set in .env}
+  HIRESTREAM_SLACK_WEBHOOK: ${HIRESTREAM_SLACK_WEBHOOK:-}
+  ATS_DB_HOST: ats-db
+  ATS_DB_PORT: "5432"
+  ATS_DB_NAME: ${ATS_DB_NAME:?set in .env}
+  ATS_DB_USER: ${ATS_DB_USER:?set in .env}
+  ATS_DB_PASSWORD: ${ATS_DB_PASSWORD:?set in .env}
+  WAREHOUSE_DB_HOST: warehouse-db
+  WAREHOUSE_DB_PORT: "5432"
+  WAREHOUSE_DB_NAME: ${WAREHOUSE_DB_NAME:?set in .env}
+  WAREHOUSE_DB_USER: ${WAREHOUSE_DB_USER:?set in .env}
+  WAREHOUSE_DB_PASSWORD: ${WAREHOUSE_DB_PASSWORD:?set in .env}
+
+services:
+  # Airflow's metadata database. Not published to the host.
+  airflow-db:
+    image: postgres:16.15
+    restart: unless-stopped
+    environment:
+      TZ: UTC
+      PGTZ: UTC
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?set in .env}
+    volumes:
+      - airflow-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # Once per `up`: migrates the metadata database and creates the admin if it is missing (a
+  # changed password in .env doesn't reach an admin that exists: RUNBOOK "Airflow").
+  airflow-init:
+    <<: *airflow
+    restart: "no"
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        for value in "$${_AIRFLOW_WWW_USER_PASSWORD}" "$${AIRFLOW__API_AUTH__JWT_SECRET}"; do
+          if [[ "$${value}" == change-me ]]; then
+            echo "airflow-init: replace the change-me values of the AIRFLOW_* keys in .env" >&2
+            exit 1
+          fi
+        done
+        if [[ "$${AIRFLOW__DATABASE__SQL_ALCHEMY_CONN}" == *:change-me@* ]]; then
+          echo "airflow-init: replace the change-me values of the AIRFLOW_* keys in .env" >&2
+          exit 1
+        fi
+        exec /entrypoint airflow version
+    environment:
+      <<: *airflow-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER:-admin}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?set in .env}
+
+  airflow-apiserver:
+    <<: *airflow
+    command: api-server
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8080}:8080"
+    depends_on:
+      <<: *airflow-depends
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+
+  airflow-scheduler:
+    <<: *airflow
+    command: scheduler
+    environment:
+      <<: [*airflow-env, *hirestream-env]
+    volumes:
+      - airflow-logs:/opt/airflow/logs
+      - ../airflow/dags:/opt/airflow/dags:ro
+      # The lake the CLI uses; AIRFLOW_LAKE_DIR mounts another, as CI does.
+      - ${AIRFLOW_LAKE_DIR:-../data/lake}:/opt/hirestream/data/lake
+    depends_on:
+      <<: *airflow-depends
+      airflow-init:
+        condition: service_completed_successfully
+      ats-db:
+        condition: service_healthy
+      warehouse-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8974/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+
+  airflow-dag-processor:
+    <<: *airflow
+    command: dag-processor
+    volumes:
+      - airflow-logs:/opt/airflow/logs
+      - ../airflow/dags:/opt/airflow/dags:ro
+    depends_on:
+      <<: *airflow-depends
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type DagProcessorJob --hostname \"$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 30s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  airflow-db-data:
+  airflow-logs:

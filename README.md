@@ -8,7 +8,8 @@ warehouse, data-quality gates, WBR-style metrics, query tuning, and an AWS deplo
 > silver and gold in Spark, a Postgres warehouse behind three data-quality gates, the metrics
 > views and two Metabase dashboards, checked against the generator's ground truth on every pull
 > request. At full scale every Spark job fits the default 1 GB driver heap and the warehouse
-> passes every ground-truth check. Airflow comes next. See [`docs/PROGRESS.md`](docs/PROGRESS.md).
+> passes every ground-truth check. Phase 3 has begun: Airflow runs beside the stack, and its daily
+> DAG comes next. See [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
 - Design and requirements: [`docs/SPEC.md`](docs/SPEC.md)
 - Simulation parameters: [`config/generator/base.yaml`](config/generator/base.yaml)
@@ -26,6 +27,9 @@ make pipeline PRESET=dev   # a year of Halcyon through every layer, checked agai
 Then `make dashboards` builds the WBR and Pipeline Health dashboards at `http://localhost:3000`.
 `PRESET=tiny` takes a couple of minutes; `full` simulates 18 months. The RUNBOOK's
 [Pipeline runs](docs/RUNBOOK.md#pipeline-runs) explains each step and what to do when one fails.
+`make airflow-up` starts Airflow beside the stack at `http://localhost:8080` (it needs the
+`AIRFLOW_*` keys in `.env`), and `make airflow-check` runs its check DAG
+([RUNBOOK: Airflow](docs/RUNBOOK.md#airflow)).
 
 ## The generator at full scale
 `hirestream generate backfill --preset full` simulates 18 months of a 25,000-person company. These

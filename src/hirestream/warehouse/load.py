@@ -26,11 +26,12 @@ from typing import Any, Final, Literal
 import psycopg
 from psycopg import sql
 
+from hirestream import resources
 from hirestream.transforms import fct_application_pipeline, gold
 from hirestream.warehouse import gold_files
 from hirestream.warehouse.gold_files import WHOLE, Checksum, GoldTable, LocalLake
 
-DDL: Final = Path(__file__).resolve().parents[3] / "sql" / "ddl" / "postgres"
+DDL: Final = resources.home() / "sql" / "ddl" / "postgres"
 Strategy = Literal["merge", "partitions", "replace"]
 Status = Literal["loaded", "unchanged"]
 GRAIN: Final[Mapping[str, tuple[str, ...]]] = {  # the merge key of each merged table

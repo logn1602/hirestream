@@ -1,8 +1,9 @@
 """Event contracts: a JSON Schema per stream event type and version (SPEC §7, ADR-0014).
 
-The files live at the repository root, `contracts/<folder>/<event_type>.v<N>.json`. This module
-only finds and reads them, with the standard library alone, so silver's Spark jobs can use it too
-(they can't import jsonschema). Validation lives in the tests.
+The files live at the repository root, `contracts/<folder>/<event_type>.v<N>.json`, or under
+`HIRESTREAM_HOME` in an installed image (ADR-0044). This module only finds and reads them, with
+the standard library alone, so silver's Spark jobs can use it too (they can't import jsonschema).
+Validation lives in the tests.
 """
 
 from __future__ import annotations
@@ -12,7 +13,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-CONTRACTS_DIR = Path(__file__).resolve().parents[2] / "contracts"
+from hirestream import resources
+
+CONTRACTS_DIR = resources.home() / "contracts"
 SOURCE_DIRS = {"scheduling-service": "scheduling", "jobboard-web": "jobboard"}  # = bronze folders
 _FILE = re.compile(r"^(?P<event_type>[a-z][a-z_]*)[.]v(?P<version>[1-9][0-9]*)[.]json$")
 

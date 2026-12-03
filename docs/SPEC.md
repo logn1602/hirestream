@@ -179,6 +179,7 @@ hirestream dq run --layer {silver,gold,warehouse} --run-id ...
 hirestream load --target postgres [--tables ...]
 hirestream metrics check-ground-truth --run-id ...
 hirestream bench --target postgres --suite sql/tuning/suite.yaml --runs 5
+hirestream doctor [--databases]   # ADR-0044: Java, pins, shipped files, lake, Spark, databases
 hirestream cloud {deploy,destroy,status,upload-artifacts,submit,load,bench}   # every billable action
 ```
 Every command logs a `run_id` and writes `ops` records. `hirestream cloud …` refuses to run unless `AWS_PROFILE` is set, and prints what it is about to do before doing it.
