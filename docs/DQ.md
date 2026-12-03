@@ -100,7 +100,7 @@ The checks in `config/dq/checks.yaml`: all of SPEC §12.2. S-JB-03 is reserved u
 | G-APP-01 | gold | `gold.fct_application_pipeline` | one row per application_id | error | yes | [G-APP-01](RUNBOOK.md#g-app-01) |
 | G-APP-02 | gold | `gold.fct_application_pipeline` | milestones never go back in time (applied <= screen <= ... <= decision <= start) | error | yes | [G-APP-02](RUNBOOK.md#g-app-02) |
 | G-APP-03 | gold | `gold.fct_application_pipeline` | the outcome and current stage agree with the milestones | error | yes | [G-APP-03](RUNBOOK.md#g-app-03) |
-| X-03 | gold | `gold.fct_application_pipeline` | an internal hire who started a week or more before the logical date has its internal_transfer movement | warn | no | [X-03](RUNBOOK.md#x-03) |
+| X-03 | gold | `gold.fct_application_pipeline` | an internal hire who started two weeks or more before the logical date has its internal_transfer movement | warn | no | [X-03](RUNBOOK.md#x-03) |
 | G-INT-01 | gold | `gold.fct_interview` | one row per (interview_id, interviewer) | error | yes | [G-INT-01](RUNBOOK.md#g-int-01) |
 | G-INT-02 | gold | `gold.fct_interview` | feedback_latency_hours >= 0 | error | yes | [G-INT-02](RUNBOOK.md#g-int-02) |
 | G-INT-03 | gold | `gold.fct_interview` | at most 0.1% of interviewer keys are unresolved (-1) | error | no | [G-INT-03](RUNBOOK.md#g-int-03) |

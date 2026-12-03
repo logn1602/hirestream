@@ -482,7 +482,7 @@ Checks are declared in `config/dq/checks.yaml`:
 | G-JB-02 | Bot event share ≤ 15% | warn / no |
 | X-01 | Bronze rows read = silver written + quarantined + duplicates dropped, per source per run | error / yes |
 | X-02 | External hires with start ≤ snapshot − 14 d appear in HRIS (excluding `no_start`; 14 d outlasts a no-start's correction, ADR-0042) | warn / no |
-| X-03 | Internal hires have an `internal_transfer` movement within ± 7 d | warn / no |
+| X-03 | Internal hires with start ≤ snapshot − 14 d have an `internal_transfer` movement within ± 7 d (14 d outlasts a no-start's correction and a late export, ADR-0043) | warn / no |
 | X-04 | Warehouse row counts = gold Parquet row counts | error / yes |
 
 **Deliberately absent until COE-001** (§19): a null-rate check on `req_id` for req-bearing job-board events (ID `S-JB-03` is reserved for it) and an unknown-field drift check against the contracts.

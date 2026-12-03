@@ -1,6 +1,6 @@
 # ADR-0042: X-02 waits two weeks for a hire to reach the HRIS
 
-- **Status:** Accepted
+- **Status:** Accepted; decision 4 (X-03 keeps its week) replaced by ADR-0043
 - **Date:** 2026-12-03
 - **Task:** T3.0
 - **Amends:** SPEC §12.2 (X-02's 7 days) and ADR-0031 decision 7 (a week, for X-02)
