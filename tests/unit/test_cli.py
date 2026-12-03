@@ -706,6 +706,24 @@ def test_dq_run_needs_a_warehouse_to_check_it(
     assert "dq run: no warehouse configured: set HIRESTREAM_WAREHOUSE_DSN" in plain(result.output)
 
 
+@pytest.mark.parametrize(
+    ("root", "dsn"),
+    [
+        ("s3a://bucket/lake", "dbname=unused"),  # not a local lake
+        (None, "host=127.0.0.1 port=1 dbname=x connect_timeout=2"),  # nothing listens there
+    ],
+)
+def test_dq_results_the_warehouse_cant_take_stay_in_the_lake(
+    root: str | None, dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The warehouse gate copies its results after sending its alerts; when the copy fails,
+    the gate exits 1 and the next load brings them in (ADR-0037)."""
+    paths = LakePaths.from_root(root or tmp_path)
+    assert cli._copy_dq_results(dsn, paths) is False
+    err = capsys.readouterr().err
+    assert "dq run: the results stay in the lake, not copied to the warehouse" in err
+
+
 def test_check_ground_truth_needs_one_run_and_a_warehouse(
     silver_lake: Lake, monkeypatch: pytest.MonkeyPatch
 ) -> None:
