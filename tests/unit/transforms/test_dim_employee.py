@@ -385,6 +385,20 @@ def test_nothing_new_keeps_every_version(
     assert comparable(real(again.table)) == comparable(r for r in full[1] if r["employee_id"])
 
 
+def test_tasks_spread_the_comparison_and_change_nothing(
+    spark: SparkSession, full: tuple[dim_employee.Built, list[Row]]
+) -> None:
+    # At full, the comparison's sort in the session's few partitions ran out of memory (ADR-0039).
+    built = dim_employee.build(frame(spark, snapshots()), tasks=5)
+    plan = built.table._jdf.queryExecution().executedPlan().toString().splitlines()
+    compared = next(n for n, line in enumerate(plan) if "lag(record_hash" in line)
+    below = next(line for line in plan[compared:] if "Exchange" in line)
+    assert "hashpartitioning(employee_id#" in below
+    assert ", 5), REPARTITION_BY_NUM" in below
+    expected = (r for r in full[1] if r["employee_id"] is not None)
+    assert comparable(real(built.table)) == comparable(expected)
+
+
 def test_an_incremental_build_needs_both_halves(spark: SparkSession) -> None:
     with pytest.raises(ValueError, match="both"):
         dim_employee.build(frame(spark, snapshots()), since=D)

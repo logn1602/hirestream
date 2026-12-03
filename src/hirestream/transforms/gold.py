@@ -237,7 +237,8 @@ def _employees(i: _Inputs) -> DataFrame:
     root = i.lake.paths.silver(silver_hris.TABLE)
     snapshots = i.lake.read_parquet(i.hris.version.key(root), silver_hris.SCHEMA)
     previous, since = _employee_baseline(i)
-    built = dim_employee.build(snapshots, previous=previous, since=since)
+    tasks = max(1, len(snapshots.inputFiles()))  # about one per snapshot date (ADR-0039)
+    built = dim_employee.build(snapshots, previous=previous, since=since, tasks=tasks)
     i.after_write[dim_employee.TABLE] = lambda _written: {
         "since": None if since is None else since.isoformat(),
         "clamped_effective_dates": int(built.clamped.get["clamped"]),

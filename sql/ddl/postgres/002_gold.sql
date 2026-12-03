@@ -86,6 +86,34 @@ CREATE TABLE IF NOT EXISTS gold.dim_employee (
 ALTER TABLE gold.dim_employee ADD COLUMN IF NOT EXISTS role_start_date date;
 CREATE INDEX IF NOT EXISTS dim_employee_employee_id ON gold.dim_employee (employee_id);
 
+-- dim_interviewer (SPEC §10.2): dim_employee in the interviewer's role, which
+-- fct_interview.interviewer_employee_sk joins. A view, so nothing loads or counts it. A column
+-- dim_employee gains goes last here too: CREATE OR REPLACE VIEW can only add columns at the end.
+CREATE OR REPLACE VIEW gold.dim_interviewer AS
+SELECT
+    employee_sk,
+    employee_id,
+    org,
+    team,
+    role_family,
+    job_level,
+    manager_id,
+    location_city,
+    employment_status,
+    termination_date,
+    hire_date,
+    email_hash,
+    ats_candidate_id,
+    effective_from,
+    effective_to,
+    is_current,
+    version_number,
+    record_hash,
+    is_inferred,
+    _first_seen_date,
+    role_start_date
+FROM gold.dim_employee;
+
 CREATE TABLE IF NOT EXISTS gold.fct_employee_movement (
     employee_id text NOT NULL,
     movement_date_key integer NOT NULL,

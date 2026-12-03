@@ -136,11 +136,18 @@ class Built:
 
 
 def build(
-    snapshots: DataFrame, *, previous: DataFrame | None = None, since: date | None = None
+    snapshots: DataFrame,
+    *,
+    previous: DataFrame | None = None,
+    since: date | None = None,
+    tasks: int | None = None,
 ) -> Built:
     """Every version `snapshots` (silver.hris_snapshots) give, and the unknown member. With
     `previous` (the live dim_employee) and `since`, an incremental build: the previous versions
-    first seen before `since`, plus the versions the rows from `since` on give."""
+    first seen before `since`, plus the versions the rows from `since` on give. `tasks` spreads
+    the comparison of each employee's rows over that many tasks, about one per snapshot date:
+    in the session's few shuffle partitions, each sort held 1.8 M rows at full and ran the 1 GB
+    heap out of memory merging its spills (ADR-0039)."""
     if (previous is None) != (since is None):
         raise ValueError("an incremental build needs both `previous` and `since`")
     rows = snapshots.select(
@@ -153,7 +160,7 @@ def build(
         fresh = rows.where(F.col("snapshot_date") >= F.lit(since))
     clamped = Observation(f"dim_employee_clamped-{uuid.uuid4().hex}")
     new = (
-        _changes(fresh, None if kept is None else _seeds(kept))
+        _changes(fresh, None if kept is None else _seeds(kept), tasks)
         .select(NATURAL, F.explode(_fold(F.col("changes"))).alias("v"))
         .select(
             NATURAL,
@@ -223,9 +230,10 @@ def _seeds(kept: DataFrame) -> DataFrame:
     )
 
 
-def _changes(fresh: DataFrame, seeds: DataFrame | None) -> DataFrame:
+def _changes(fresh: DataFrame, seeds: DataFrame | None, tasks: int | None = None) -> DataFrame:
     """Per employee, the rows whose hash differs from the row before (with the seed first, when
-    there is one), as one array sorted by snapshot date."""
+    there is one), as one array sorted by snapshot date. With `tasks`, the rows are shuffled by
+    employee into that many tasks first; the window and the grouping reuse that shuffle."""
     rows = fresh.select(
         NATURAL,
         "snapshot_date",
@@ -239,6 +247,8 @@ def _changes(fresh: DataFrame, seeds: DataFrame | None) -> DataFrame:
     )
     if seeds is not None:
         rows = rows.unionByName(seeds)
+    if tasks is not None:
+        rows = rows.repartition(tasks, NATURAL)
     before = F.lag("record_hash").over(Window.partitionBy(NATURAL).orderBy("snapshot_date"))
     marked = rows.withColumn("_before", before)
     changed = marked.where(

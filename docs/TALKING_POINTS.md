@@ -694,6 +694,214 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
     - Keep "as of" explicit in the column's definition. The two differ whenever the data is
       stale, and that difference is itself a freshness signal.
 
+### SCD2 from daily snapshots, as a fold (T2.7, ADR-0026)
+- **Concept:** HRIS sends a full snapshot every day, late changes included, with their true
+  `job_effective_date`. A change is a row whose `record_hash` differs from the employee's
+  previous row, so a missing day or an absent employee changes nothing.
+  - A version starts on its effective date if that is on or before the snapshot and after the
+    current version's start, else on the snapshot date. Each start depends on the one before,
+    so the starts are a fold over each employee's sorted changes (`F.aggregate`), not a window.
+  - The hash is over the Type 2 attributes as JSON. Spark's `xxhash64` over columns skips
+    nulls, so (manager null, city X) hashed like (manager X, city null).
+  - An employee first seen already terminated gets an inferred active version first
+    (`is_inferred`); otherwise they look terminated since the day they were hired.
+  - Incremental builds keep the versions first seen before `since`, seed the fold with the
+    newest, and fold from there. Tests hold them equal to full builds, a corrected file
+    included.
+- **Rejected alternative:** a pandas UDF per employee. It would read naturally, but it needs
+  pandas and pyarrow on the executors, and `requirements-spark.txt` keeps Spark code to pure
+  Python. Also rejected: closing a version when an employee disappears from a file. A missing
+  row is a source fault (S-HR-04 reports it), not a termination.
+- **Interview question:** "How do you build an SCD2 dimension from full daily snapshots when
+  some changes arrive days late?"
+  - **Strong answer:** compare each employee's rows by a hash of the tracked attributes, in
+    snapshot order, and date each change by its business effective date, not the day you saw
+    it. Clamp an impossible date to the snapshot and count the clamps. Never let absence close
+    a version. Prove the incremental path by building both ways and comparing fingerprints.
+
+### Grading an SCD2 against a truth that knows more (T2.7, ADR-0026)
+- **Concept:** the generator knows every change. HRIS exports 10% of them late, and a change
+  still held back on the last day is never exported. So gold can't equal the raw truth.
+  Ground truth version 3 lists the changes still held back, and the check is exact against the
+  truth less those. At dev: 201 promotions against the truth's 202, the missing one held back
+  past `sim_end`.
+- **Rejected alternative:** a tolerance ("within 1%"). It would have hidden real bugs of the
+  same size, and it can't say which change is missing.
+- **Interview question:** "Your dimension is off from the source by one record. Bug or not?"
+  - **Strong answer:** find the record. If the source never sent it, the check should know that
+    and subtract it, so the comparison stays exact. Tolerances hide bugs of exactly the size
+    you most need to catch.
+
+### An accumulating snapshot that merges only what changed (T2.8, ADR-0027)
+- **Concept:** one row per application with a date key per milestone, each the first entry
+  into its stage. An incremental run recomputes the applications that silver touched from their
+  full history, then merges them into a new version. A recomputed row keeps its old
+  `_updated_run_id` unless its `row_hash` changed.
+  - The late correction: a hire turned into a no-start. The next run recomputed 158
+    applications, updated exactly 1, and gave the same fingerprint as a full build, run stamps
+    included.
+- **Rejected alternative:** updating milestone columns in place from each day's stage changes.
+  It breaks when events arrive out of order or a later correction undoes a milestone (the
+  no-start drops the start date).
+- **Interview question:** "How do you keep an accumulating snapshot correct when events arrive
+  late or get corrected?"
+  - **Strong answer:** recompute a touched row from its whole history, never patch it from
+    today's events, so order doesn't matter. Find touched rows from what changed upstream, plus
+    a trailing safety window. Merge on the grain key, and change a row only when its hash
+    changed, so downstream loads see real changes only.
+
+### Choosing the interview fact's grain for a schema change (T2.9, ADR-0028)
+- **Concept:** the scheduling service moved from one interviewer to a panel array (v2). One row
+  per interview and interviewer means a panel explodes into rows, each with its own feedback,
+  latency and weekly load, and v1 rows fit the same shape.
+  - Weekly load depends on every interview in the interviewer's week, so the fact rebuilds in
+    full. A partial recompute would have to widen to whole weeks anyway.
+  - Feedback counts as missing 7 days after the end by the newest event in the data, not by
+    the wall clock.
+- **Rejected alternative:** one row per interview with an interviewer array. Every metric
+  (load, feedback SLA) would have to explode it again, in the warehouse.
+- **Interview question:** "A source changes a scalar field to an array. What do you do with
+  your fact table?"
+  - **Strong answer:** pick the grain the measures belong to. Feedback and load are per
+    interviewer, so the grain is interview x interviewer, and the old scalar becomes a
+    one-element case. Write that down as the grain, and enforce it with a uniqueness check.
+
+### Bot rules checked against a truth that names the bots (T2.10, ADR-0029)
+- **Concept:** three rules per visitor-day, first match wins: more than 60 job views in 10
+  minutes, a known bot agent, a view-only session over 100 views. Ground truth version 4 names
+  the bot visitors, so a test counts people flagged and bots missed, event by event.
+  - The first version missed python-requests and Scrapy. The truth found them.
+  - At dev, recall is 97.6%, no person is flagged, and every bot missed is a spoofed one at
+    most 60 views in 10 minutes, the rule's own boundary.
+- **Rejected alternative:** judging the rules by the share of traffic they flag. A rule can
+  flag the right share and the wrong visitors.
+- **Interview question:** "How would you validate bot-filtering rules?"
+  - **Strong answer:** against labels, not totals: count false positives (people flagged) and
+    false negatives (bots missed) separately, and explain every miss. With real data, label a
+    sample by hand. Then watch the flagged share as a DQ warning, so a change in traffic shows
+    up.
+
+### DQ gates as a circuit breaker (T2.11a, ADR-0030)
+- **Concept:** checks are declared in YAML and validated when they load, run in Spark SQL per
+  layer, and a gate exits 1 when a blocking check fails, so nothing after it runs. Consumers
+  keep the last good data. Results are append-only per attempt.
+  - The volume check compares a day with the same weekday in the trailing 28 days, by a robust
+    z-score. With four points the MAD can be near zero by chance, so it is floored at 10% of
+    the median, a floor chosen from dev's numbers.
+- **Rejected alternative:** Great Expectations, Soda or dbt tests. Each is a new dependency,
+  and none runs inside EMR Serverless unless its packages ship with every job, while
+  `requirements-spark.txt` is empty on purpose. Eleven check types over Spark SQL fit in a few
+  hundred lines. DESIGN.md compares the options in T6.2.
+- **Interview question:** "A data quality check fails at 3 a.m. What should happen?"
+  - **Strong answer:** depends on whether it blocks. A blocking failure stops the pipeline at
+    that layer, so dashboards keep yesterday's correct numbers instead of today's wrong ones,
+    and the alert links to a runbook entry: what it means, usual causes, what to do. A
+    non-blocking one alerts and lets data through. Decide which is which per check, in
+    advance, and record every attempt so a retry doesn't erase the failure.
+
+### A reconciliation that can fail (T2.11b, ADR-0031)
+- **Concept:** X-01 checks that silver accounted for every line it read. The first version
+  summed silver's own counts (written + quarantined + duplicates = read), which can't fail:
+  duplicates are defined as what is left. Now it compares the run's record with the rows
+  actually found in the tables by `_run_id`.
+- **Rejected alternative:** trusting the job's own counters. They come from the same code
+  that would have the bug.
+- **Interview question:** "How do you know a reconciliation check is meaningful?"
+  - **Strong answer:** make it fail on purpose. If you can't construct data that breaks it,
+    it's an identity, not a check. Compare two independent sources: what the job says it wrote,
+    and what is actually in the table.
+
+### Verifying a warehouse load before it commits (T2.12, ADR-0032, ADR-0033)
+- **Concept:** each table loads in one transaction: copy into staging, merge or replace, then
+  compare row counts and per-column checksums with the Parquet, still inside the transaction. A
+  mismatch rolls back, is recorded in `ops.load_audit`, and the warehouse keeps its last good
+  data. Unchanged files are skipped by fingerprint.
+  - A load skips a table whose files didn't change, so it can't see a row deleted there by
+    hand. The warehouse gate (X-04) counts every table on every run, and caught exactly that
+    in the drill.
+- **Rejected alternative:** verifying after commit. A mismatch would already be visible to
+  dashboards, and fixing it needs another load.
+- **Interview question:** "How do you make sure the warehouse matches the lake?"
+  - **Strong answer:** verify inside the load's transaction, so a bad load never becomes
+    visible, and check something stronger than row counts (checksums per column). Then check
+    again independently of the load, every run, since data can change outside it.
+
+### Metrics as views: rows for percentiles, counts for ratios (T2.13a, ADR-0034)
+- **Concept:** one plain view per metric, in portable SQL (a test bans Postgres-only
+  spellings, for Redshift). A percentile can't be summed across cuts, so its view keeps a row
+  per unit and the dashboard takes p50 over whatever cut it shows. A ratio keeps numerator and
+  denominator per fine cut, so any grouping sums them and divides last.
+- **Rejected alternative:** pre-aggregated metric tables. They are faster, but each cut is a
+  new table, and a pre-computed median per org can't give the company median.
+- **Interview question:** "Why not just store the median time to hire per org per week?"
+  - **Strong answer:** medians don't add up. The company median isn't the average of org
+    medians. Store the rows (or a sketch at scale) and compute percentiles at the grain asked
+    for. Ratios are fine pre-aggregated, as long as you store numerator and denominator, not
+    the ratio.
+
+### Checking the warehouse against the generator's truth (T2.13b, ADR-0035)
+- **Concept:** `metrics check-ground-truth` compares the warehouse with what the simulation
+  actually did: hires and offers by month, channel and internal exactly; the job board fact
+  exactly; interviews within the injected loss; and each hidden effect (HT1 to HT4) graded
+  against its band. If the truth's own effect missed its band (a preset too small to show it),
+  the check warns instead of failing.
+- **Rejected alternative:** checking only internal consistency (facts against silver). That
+  proves the pipeline agrees with itself, not that it measures the business correctly.
+- **Interview question:** "How do you test a pipeline end to end when you don't know the right
+  answer?"
+  - **Strong answer:** build data where you do know it. Here the generator records what it
+    simulated, and the injected faults, so every count is either exact or explained by a named
+    fault. In production, the equivalents are a source-of-record total, a known test cohort,
+    or a hand-audited sample.
+
+### Dashboards as code (T2.14, ADR-0036)
+- **Concept:** a bootstrap builds both Metabase dashboards over its REST API, matching objects
+  by name and updating them in place. It owns its collection, so a question it no longer
+  defines is archived. Periods end at the data's newest event, never the wall clock.
+- **Rejected alternative:** building dashboards by hand and exporting screenshots. They drift
+  from the SQL, and nobody can rebuild them.
+- **Interview question:** "How do you keep dashboards in sync with metric definitions?"
+  - **Strong answer:** the dashboard reads the metric views, never its own SQL copies, and
+    it's built by an idempotent script in the repo, so a review covers both. Windows anchor to
+    the data's as-of, so a stale pipeline shows a stale date instead of an empty week.
+
+### A process per step, and a smoke run that measures memory (T2.15, ADR-0037)
+- **Concept:** `run pipeline` runs each step as its own `hirestream` process under one run id,
+  stopping at the first failure: what Airflow will run, with each step's memory its own. The
+  smoke runs the whole chain on one preset in a throwaway lake and databases, every Spark job
+  on the default 1 GB heap, and reports time, RSS and the G1 heap per step.
+  - `wait4` reported 94 MiB for every Spark step: PySpark's JVM is a child the Python process
+    never waits for. The smoke samples the whole process tree and reads the JVM's GC log.
+  - Heap levels come from young, mixed and full collections only. A remark pause copies
+    nothing, and one read 919 MiB where survivors were 586.
+- **Rejected alternative:** one process sharing a Spark session. It is faster, but one job's
+  memory would include the jobs before it, and it isn't what production runs.
+- **Interview question:** "Your tests pass but the job runs out of memory in production. How do
+  you catch that earlier?"
+  - **Strong answer:** test memory on real sizes, not just correctness on small inputs. Run
+    the real chain at scale on a fixed heap, and report what survives garbage collection per
+    job, plus any full collection. Treat a job near its limit as a plan problem, not a memory
+    setting.
+
+### When each role began, inside the SCD2 (T2.16, ADR-0038)
+- **Concept:** HT3 says employees long in their role apply internally more. That needs tenure
+  in role, which no HRIS field holds. A role is a team, a role family and a level; a version
+  that changes any of them starts a role, and a new manager, city or reorg doesn't. The SCD2
+  fold carries the role start, so incremental builds still equal full ones.
+  - The check reads it through the job board fact's point-in-time keys: each internal
+    application meets the version in effect that day. At dev HT3 is 2.868 against the truth's
+    2.883, and every day of difference traces to a named cause (first-day manager changes,
+    transfers dated a day apart).
+- **Rejected alternative:** the role start in SQL, a reset wherever the role key changes over
+  the versions. Easy to write, but a first sighting needs `job_effective_date`, which gold
+  doesn't keep, and every query would repeat the rule. Also rejected: any new version starting
+  a role, which would count someone with a new manager as new in their role.
+- **Interview question:** "How do you add a derived attribute to an SCD2 dimension that
+  depends on history?"
+  - **Strong answer:** carry it through the same fold that builds the versions, so it is
+    consistent with them by construction and the incremental path keeps working. Define it
+    once (what counts as a new role), and rebuild in full once when old versions lack it.
+
 ## Phase 3: Orchestration and incremental processing
 
 ## Phase 4: AWS

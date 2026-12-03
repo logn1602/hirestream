@@ -4,7 +4,19 @@ Alert → diagnosis → fix. Every DQ alert links to an anchor here. Anchors use
 (e.g. `#s-jb-01`).
 
 ## Local stack
-<!-- make up / down / ps, ports, resetting volumes, common failures (T0.3). -->
+`make up` starts the stack from `docker/docker-compose.yml` and waits until every service is
+healthy (Metabase is the slow one); it needs `.env` (`cp .env.example .env`). `make ps` shows
+the services, and `make down` stops them, keeping their data volumes.
+
+| Service | Port | Holds |
+|---|---|---|
+| ats-db | `localhost:15432` | the ATS source database `ats` (the generator loads it) |
+| warehouse-db | `localhost:15433` | the warehouse: `gold`, `staging`, `ops`, `metrics` |
+| metabase | `localhost:3000` | the dashboards (`make dashboards`) |
+
+- **Starting over:** `docker compose -f docker/docker-compose.yml --env-file .env down -v`
+  deletes the volumes too: the ATS database, the warehouse and Metabase's setup. `make
+  pipeline` and `make dashboards` build them again.
 - **Symptom:** in WSL, `docker` says it "could not be found in this WSL 2 distro", or `Cannot
   connect to the Docker daemon at unix:///var/run/docker.sock`, while Docker Desktop is running.
   - **Cause:** Docker Desktop's integration agent for the distro isn't running. Either it hasn't
@@ -434,9 +446,10 @@ Needs HRIS bronze (`make generate`) and the PII salt (below).
   163 s at full (14.3 M rows). A run with nothing new takes 3 to 5 s. Silver at full is 1.1 GB,
   most of it email hashes, which don't compress.
 
-### Gold dimensions (T2.6; ADR-0025)
-`dim_date` needs the generator's run manifest (`make generate`). `dim_requisition` and
-`dim_candidate` need ATS silver (above). Gold reads silver only, so it needs no salt.
+### Gold (T2.6 to T2.10, T2.16; ADR-0025 to ADR-0029, ADR-0038)
+Gold reads silver only, so it needs no salt. `dim_date` needs the generator's run manifest
+(`make generate`); `dim_requisition` and `dim_candidate` need ATS silver, `dim_employee` HRIS
+silver, and the facts scheduling and job board silver too. DATA_MODEL.md describes every table.
 
 - **Build every gold table:**
 
@@ -444,48 +457,67 @@ Needs HRIS bronze (`make generate`) and the PII salt (below).
   uv run hirestream run gold
   ```
 
-  Each table is built into `gold/<table>/_v_<run_id>/`, its keys are checked, and it is published
-  by replacing `state/current/gold/<table>.json`, one table at a time. `--tables
-  dim_date,dim_candidate` builds only those. The four dimensions rebuild in full every run.
-  `--mode`, `--reprocess-days` and `--as-of` are recorded for the facts (T2.8 on) and change
-  nothing here.
+  Each table is built into `gold/<table>/_v_<run_id>/`, checked (keys, grain), and published by
+  replacing `state/current/gold/<table>.json`, one table at a time, dimensions before facts.
+  `--tables dim_date,dim_candidate` builds only those.
+- **Incremental, the default** (DATA_MODEL, "Reprocessing window"): each table reprocesses what
+  silver touched since its last build, plus the trailing `--reprocess-days` (7, from
+  `config/pipeline/`):
+  - `dim_employee` folds from the earliest snapshot date HRIS silver rebuilt, and
+    `fct_employee_movement` is rebuilt from it;
+  - `fct_application_pipeline` recomputes the touched applications and merges them into a new
+    version;
+  - `fct_jobboard_event` rewrites the touched dates inside its live version, which stays live
+    (nothing is published), and `agg_jobboard_req_daily` is rebuilt from it;
+  - the four T2.6 dimensions and `fct_interview` rebuild in full every run.
+- **`--mode full`** rebuilds everything from silver. Use it after changing a gold rule; a
+  first build, a new ATS baseline (for the pipeline) or a new job board silver version (for its
+  fact) does it on its own.
 - **What a run prints:**
   - per table, its rows and version, with `(published)` when this run published it;
-  - the simulation window `dim_date` used;
-  - the ATS silver version the SCD1 dimensions read, its latest extract, and the newest change
-    that extract saw (`data as of`), which an open requisition's `days_open` counts to.
+  - the inputs: the simulation window, the ATS silver version with the newest change its
+    extract saw (`data as of`, which an open requisition's `days_open` counts to), the HRIS and
+    scheduling silver versions;
+  - per fact, what it found: where `dim_employee` folded from and its clamped effective dates;
+    movements by type; applications recomputed and updated, by outcome; interviews by final
+    status with the feedback medians (HT1's ratio); suspected bot events by rule and unresolved
+    keys.
 - **Read a gold table** from its live version, as for silver: `cat
   state/current/gold/dim_candidate.json` gives the version, and `gold/dim_candidate/_v_<version>/`
   is the table.
-- **When to rerun:** after a new ATS silver version (`run silver --source ats` reported
-  "rebuilt"), and after `make generate` (a new window for `dim_date`). Extracting unchanged data
-  again (`ingest ats --full` on the same ats-db) gives the same gold: `days_open` counts to the
-  data's newest change, not to when the extract ran.
+- **When to rerun:** after any silver run that rebuilt something, and after `make generate` (a
+  new window for `dim_date`). Extracting unchanged data again (`ingest ats --full` on the same
+  ats-db) gives the same gold: `days_open` counts to the data's newest change, not to when the
+  extract ran.
 - **A lake from before T2.16** (ADR-0038): its live `dim_employee` has no `role_start_date`, so
   the next build of it runs in full, once, and its run record says `"since": null`. The
   warehouse adds the column at its next load.
-- **"no ATS silver yet":** run `ingest ats`, then `run silver --source ats`.
+- **"no ATS silver yet":** run `ingest ats`, then `run silver --source ats`. Likewise for the
+  other sources: build silver first.
 - **"needs the simulation window from exactly one generator run":** `_runs/` holds no run
   manifest, or several. `make generate` leaves exactly one.
 - **A `GoldKeyError`** (for example "1 row(s) with a req_id have requisition_sk -1, the unknown
-  member's key", or "share a candidate_sk"):
+  member's key", "share a candidate_sk", or a fact with two rows for one grain key, G-APP-01
+  and G-INT-01):
   - the table was not published, and the old version stays live;
   - a real natural key hashed to -1, or two hashed to the same key (xxhash64; about 6 in a
     billion at full);
   - or silver let a null or duplicate natural key through. Look at the silver rows first.
   - A collision needs a code change (ADR-0025); don't edit the pointer by hand.
+- **A `GoldCheckError`** (feedback submitted before its interview ended, G-INT-02): a fact broke
+  a rule its ADR fixes. Nothing was published. Look at the silver rows it names; a fix is a
+  code change.
 - **`VersionConflictError`:** another gold run published the same table while this one built it.
   Check that no other gold job is running, then rerun.
 - **Retrying:** the same command with the same `--run-id`. A finished run says "already finished:
   nothing to do" and prints what it built. A crashed one keeps the tables it had published and
-  builds the rest.
+  builds the rest; a job board date it was rewriting is written again whole.
 - **State on disk:**
-  - `state/gold_runs/<run_id>.json`, write-once: per table, its version, rows and `published`;
-    the inputs; mode, as-of and reprocess days;
+  - `state/gold_runs/<run_id>.json`, write-once: per table, its version, rows, `published` and
+    what its build found; the inputs and the silver runs each fact has seen; mode, as-of and
+    reprocess days;
   - `state/current/gold/<table>.json`: each table's live version.
-- **Speed (a 10-core Mac, dev):** all four take 5.5 s, most of it Spark starting, with a peak heap
-  of 285 MB: 761 dates, 6 channels, 405 requisitions and 36,726 candidates, each count including
-  the unknown member.
+- **Speed and memory:** `make smoke` measures each table alone (Smoke run, above).
 
 ### Warehouse load (T2.12a; ADR-0032)
 Gold into the local Postgres warehouse (`warehouse-db`, `make up`). It reads gold's live versions
