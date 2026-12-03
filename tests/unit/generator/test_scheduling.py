@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from hirestream.generator.ats import ATS, StageChange
+from hirestream.generator.ats import ATS, OTHER_OFFER, StageChange
 from hirestream.generator.calendar import build_calendar
 from hirestream.generator.candidates import CandidateRegistry
 from hirestream.generator.chaos import STARTS_EVENTS
@@ -423,7 +423,7 @@ def test_closed_applications_cancel_pending_interviews(run: Run) -> None:
     closed = {
         c.application_id: c for c in run.ats.changes
         if c.from_stage in ("phone_screen", "onsite")
-        and c.reason in ("candidate_withdrew", "left_company", "position_filled")
+        and c.reason in ("candidate_withdrew", "left_company", "position_filled", OTHER_OFFER)
     }  # fmt: skip
     reasons: Counter[str] = Counter()
     for event in run.events:

@@ -21,6 +21,8 @@ spellings).
   `gold.dim_date`. A metric's date is named in its row (`decision_week`, `cohort_week`, ...).
 - **As of:** the data's newest event, `max(last_event_ts)` of `fct_application_pipeline`,
   decides what has happened yet (M03's maturity, M08's starts).
+- **"At dev" figures** are seed 1602's dev run when each view was written (T2.13). ADR-0040 has
+  since changed the generator's ATS, so the same seed now gives slightly different values.
 
 ## M01 Time to hire
 - **Definition:** p50 and p90 of the days from applying to accepting the offer, for applications
@@ -102,6 +104,8 @@ spellings).
   doesn't count days before it.
 - **View:** `metrics.m09_internal_mobility`. At dev: 91 transfers and 201 promotions in 12
   months, each month equal to the ground truth less the one promotion HRIS still held back.
+  Exact is not the rule, though: a snapshot can merge a change into another one, so the
+  ground-truth check bounds each month by the changes the truth lists (ADR-0041).
 
 ## M10 Job board funnel
 - **Definition:** views, apply starts and apply submits with suspected bots left out; the top
@@ -174,7 +178,7 @@ the warehouse against the run's ground truth (ADR-0035). It exits 1 if any check
 | `ht2` | first-gate decisions and advances per channel; referral / career_site pass rate | counts exact, ratio in band |
 | `ht3` | internal applications by their employee's days in role that day, over active employee-days, long / short in role (`dim_employee.role_start_date`, ADR-0038) | in band |
 | `ht4` | M07's acceptance across the days-to-offer buckets | falls |
-| `workforce` | M09's transfers and promotions by month | exact, less the changes HRIS held back |
+| `workforce` | M09's transfers and promotions by month | less the changes HRIS held back: at least the truth's unlisted ones, at most those plus the listed ones dated that month; names each listed change gold missed (ADR-0041) |
 
 A hidden-truth check whose effect the generator itself didn't realize, as on a preset too small to
 show it, is a warning, not a failure: at tiny, acceptance doesn't fall across its 55 offers, and

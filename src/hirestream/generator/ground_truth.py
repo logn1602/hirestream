@@ -28,8 +28,9 @@ if TYPE_CHECKING:
 GROUND_TRUTH = "ground_truth.json"
 # 2: each stream source's expected_duplicates (ADR-0015 §8); 3: HRIS changes never exported
 # because they were still held back at sim_end (ADR-0026); 4: the job board's bot visitors
-# (ADR-0029)
-VERSION = 4
+# (ADR-0029); 5: the transfers and promotions a snapshot may not show as their own movement
+# (ADR-0041)
+VERSION = 5
 # SPEC §9.1's quarantine reasons and HRIS silver's three (ADR-0023); stream chaos injects four
 # of them (ADR-0014 §5 maps kinds to reasons), and HRIS chaos none.
 REASONS = (
@@ -325,6 +326,18 @@ def _hris(result: SimulationResult) -> dict[str, Any]:
         "unexported_changes": [
             {"day": day.isoformat(), "employee_id": emp_id, "kind": kind}
             for day, emp_id, kind in truth.unexported
+        ],
+        # Exported, but sharing a transition with another change, or with none: gold may miss
+        # them, and dates a shared one on `shown_on` (ADR-0041).
+        "may_not_show": [
+            {
+                "day": day.isoformat(),
+                "employee_id": emp_id,
+                "kind": kind,
+                "reason": reason,
+                "shown_on": None if shown_on is None else shown_on.isoformat(),
+            }
+            for day, emp_id, kind, reason, shown_on in truth.may_not_show
         ],
     }
 

@@ -902,6 +902,45 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
     consistent with them by construction and the incremental path keeps working. Define it
     once (what counts as a new role), and rebuild in full once when old versions lack it.
 
+### Fitting a job to the heap by changing its plan (T2.17, ADR-0039)
+- **Concept:** at full the silver gate ran out of memory in a uniqueness check, a plain
+  `groupBy(keys).count()`. A hash aggregate's partial step runs in the scan's tasks, before any
+  shuffle: 28 scan tasks each held about 790,000 nearly unique event ids, and merging their
+  spills opened read buffers Spark doesn't count. Shuffling by the keys first, into one task
+  per file of the table, moves the partial step after the shuffle. `dim_employee` had the same
+  shape in its `lag` window (14.3 M rows in 8 tasks) and got the same fix: 974 MiB after old
+  collections became 641 MiB, with the same rows.
+- **Rejected alternative:** more driver memory. It would pass at this size and fail at the next,
+  with the cause still there. Also rejected: more shuffle partitions, which don't touch an
+  aggregate that runs before the shuffle.
+- **Interview question:** "A job passed once at 974 MiB on a 1 GB heap. Ship it?"
+  - **Strong answer:** no. A level that close to the limit is a failure that hasn't happened
+    yet; the next run failed. Read the plan, find the operator holding too many rows per task,
+    size its tasks from something the writer already chose (here a file per task), and pin
+    that plan in a test.
+
+### What a snapshot can't show, and a generator bug it hid (T2.18, ADR-0040, ADR-0041)
+- **Concept:** gold builds movements by comparing an employee's rows in consecutive daily files.
+  Changes that first show in the same file make one transition with one type, and a change in
+  the first file makes none. At full, 6 of 3,576 transfers and promotions had no movement:
+  first-day changes, two changes on one day, a held-back promotion exported with a
+  termination, and one candidate who accepted two offers. Ground truth v5 now lists each change
+  a snapshot may not show, with the reason and the day gold would date it; the check bounds
+  each month by them and names every listed change gold missed. The double acceptance was a
+  generator defect, so it was fixed (accepting an offer ends the candidate's other
+  applications), not listed. On the fixed generator the full run passes 10 of 10, with 9 of
+  3,595 changes listed and 4 named. One of the four is also the single row DQ check X-03 warns
+  on, so two checks built separately point at the same transfer.
+- **Rejected alternative:** making the truth mirror gold's classification order so the check
+  stays exact. The generator would copy gold's rules, and a bug in them would pass. Also
+  rejected: a tolerance, which names nothing.
+- **Interview question:** "Your exact reconciliation passes at dev and fails by six records at
+  full. What do you do?"
+  - **Strong answer:** match the six one by one before touching the check. Sort them into what
+    the data can't show (make the truth say so, by name and reason) and what is a real bug
+    (fix it, with a test that forces the case, since the small preset never produced it). Keep
+    the check strict everywhere else: two transfers of one person in one day still fail.
+
 ## Phase 3: Orchestration and incremental processing
 
 ## Phase 4: AWS

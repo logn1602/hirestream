@@ -113,7 +113,8 @@ Every run also writes `ground_truth.json` and `generation_report.md` beside its 
   - stream events per source, and the events and duplicates silver should report
     (`expected_silver_events`, `expected_duplicates`)
   - the lines silver should quarantine, per reason
-  - the HRIS faults
+  - the HRIS faults, and the transfers and promotions a snapshot may not show as their own
+    movement (`hris.may_not_show`, ADR-0041)
 
   **Look at it:** `uv run python -m json.tool data/lake/_runs/<run_id>/ground_truth.json | less`.
 - **Check determinism:** its sha256 is the manifest's `ground_truth_sha256`, so the same seed
@@ -593,10 +594,17 @@ The metrics are views in the warehouse's `metrics` schema, one per metric, defin
 
   - It reads `_runs/<run_id>/ground_truth.json` (the lake's only run; `--run-id` names another)
     and grades each check `pass`, `warn`, `fail` or `not checked`, then exits 1 on a failure.
-  - **A failed exact check** (ATS counts, `streams.jobboard`, `workforce`): something lost or
+  - **A failed exact check** (ATS counts, `streams.jobboard`): something lost or
     added rows between the source and the warehouse. Each line names the cells that differ.
     Look at the matching silver and gold rows; a lake changed by hand, as the T2.10 dev lake was,
     fails `streams.jobboard` by exactly what was added.
+  - **`workforce`** passes a month when M09 is within its bounds (ADR-0041), and names each
+    listed change gold has no movement for, with the reason: `first_snapshot` and
+    `no_snapshot` ones always, a shared transition when another type won it. **Failing:** a
+    month outside its bounds lost or invented a movement that isn't on the list; match the
+    month's transfers or promotions in `gold.fct_employee_movement` against the generator's
+    events by employee and day. Two transfers of one employee on one day are never listed: a
+    generator defect (ADR-0040).
   - **A warning** is a hidden truth the generator itself didn't realize at this size (tiny's
     HT3 and HT4): nothing for the warehouse to recover.
   - **HT3's line** shows the warehouse's applications and employee-days, long and short in role,

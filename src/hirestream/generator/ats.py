@@ -4,7 +4,8 @@ Each day the ATS takes the job board's submissions and draws referral, sourced, 
 applications, then advances applications whose decision is due. The decision for a stage is
 drawn when the application enters it (advance, withdraw, reject), together with how long it takes.
 Accepted offers take a requisition seat; on the start date the candidate joins the workforce
-(external) or changes job (internal), unless the offer turns into a no-start.
+(external) or changes job (internal), unless the offer turns into a no-start. Accepting an offer
+ends the candidate's other open applications (ADR-0040).
 """
 
 from __future__ import annotations
@@ -29,6 +30,8 @@ STAGES = ("applied", "recruiter_screen", "phone_screen", "onsite", "offer")
 BEFORE_ONSITE = frozenset(STAGES[:3])
 DIRECT_CHANNELS: tuple[Channel, ...] = ("referral", "sourced", "agency")
 HT4_BUCKETS = ((30, "<=30"), (45, "31-45"), (60, "46-60"))  # anything later is ">60"
+# Why an application ends when its candidate accepts another offer (ADR-0040).
+OTHER_OFFER = "accepted_other_offer"
 
 Status = Literal["active", "rejected", "withdrawn", "hired", "offer_declined", "no_start"]
 Outcome = Literal["advance", "withdraw", "reject"]
@@ -100,6 +103,7 @@ class InterviewScheduler(Protocol):
 _CANCEL_REASON = {
     "candidate_withdrew": "candidate_withdrew",
     "left_company": "candidate_withdrew",
+    OTHER_OFFER: "candidate_withdrew",
     "position_filled": "position_filled",
 }
 
@@ -215,6 +219,8 @@ class ATS:
         self._flips: dict[int, list[str]] = {}  # day -> accepted offers becoming no-starts
         self._by_req: dict[str, set[str]] = {}  # active applications per req
         self._by_employee: dict[str, set[str]] = {}  # active internal applications per employee
+        self._by_candidate: dict[str, set[str]] = {}  # active applications per candidate
+        self._open_offers: dict[str, str] = {}  # application -> its extended, undecided offer
         self._pending_offers: Counter[str] = Counter()  # extended, undecided offers per req
         self._next_offer = 1
 
@@ -276,6 +282,7 @@ class ATS:
         app = Application(app_id, candidate_id, req_id, channel, applied_ms, day, employee_id)
         self.applications[app_id] = app
         self._by_req.setdefault(req_id, set()).add(app_id)
+        self._by_candidate.setdefault(candidate_id, set()).add(app_id)
         if employee_id is not None:
             self._by_employee.setdefault(employee_id, set()).add(app_id)
         self.truth.applications[channel] += 1
@@ -416,6 +423,7 @@ class ATS:
         self._record(app, app.stage, app.stage, app.status, status, reason, ms, by)
         app.status, app.status_reason, app.due = status, reason, None
         self._by_req.get(app.req_id, set()).discard(app.application_id)
+        self._by_candidate.get(app.candidate_id, set()).discard(app.application_id)
         if app.employee_id is not None:
             self._by_employee.get(app.employee_id, set()).discard(app.application_id)
 
@@ -470,14 +478,18 @@ class ATS:
         )
         self._next_offer += 1
         self.offers[offer.offer_id] = offer
+        self._open_offers[app.application_id] = offer.offer_id
         self._pending_offers[req.req_id] += 1
         self._offer_days.setdefault(offer.decide_on.toordinal(), []).append(offer.offer_id)
         self.truth.offers[(f"{day:%Y-%m}", app.channel, internal)] += 1
 
     def _decide_offer(self, day: date, offer: Offer) -> None:
+        if offer.status != "extended":  # declined early: its candidate took another offer
+            return
         app = self.applications[offer.application_id]
         req = self._rq.reqs[app.req_id]
         self._pending_offers[req.req_id] -= 1
+        del self._open_offers[app.application_id]
         ms = self._at(day, app)
         offer.decided_ms = offer.updated_ms = ms
         key = (f"{day:%Y-%m}", app.channel, app.employee_id is not None)
@@ -510,6 +522,27 @@ class ATS:
         self._starts.setdefault(offer.start_date.toordinal(), []).append(offer.offer_id)
         self.truth.accepted[key] += 1
         self.truth.ht4[(ht4_bucket(offer.days_to_offer), True)] += 1
+        self._end_other_applications(day, app, ms)
+
+    def _end_other_applications(self, day: date, accepted: Application, ms: int) -> None:
+        """The candidate took `accepted`'s offer, so their other open applications end with it
+        (ADR-0040): one holding an extended offer declines it, the rest are withdrawn. Each ends
+        at the acceptance, or at its own last change if that came later in the day. Nothing is
+        drawn, so the random stream moves only where a candidate had another application open.
+        """
+        for app_id in sorted(self._by_candidate.get(accepted.candidate_id, set())):
+            app = self.applications[app_id]
+            at = max(ms, app.updated_ms)
+            offer_id = self._open_offers.pop(app_id, None)
+            if offer_id is None:
+                self._close(app, "withdrawn", OTHER_OFFER, at, "candidate")
+                continue
+            offer = self.offers[offer_id]
+            offer.status, offer.decided_ms, offer.updated_ms = "declined", at, at
+            self._pending_offers[app.req_id] -= 1
+            self._close(app, "offer_declined", OTHER_OFFER, at, "candidate")
+            self.truth.declined[(f"{day:%Y-%m}", app.channel, app.employee_id is not None)] += 1
+            self.truth.ht4[(ht4_bucket(offer.days_to_offer), False)] += 1
 
     def _start(self, day: date, offer: Offer) -> None:
         app = self.applications[offer.application_id]

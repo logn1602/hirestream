@@ -54,6 +54,9 @@ endpoints. The settings results depend on are verified at startup: [ADR-0018](de
 | Metabase dashboards | A stdlib bootstrap over the pinned REST API that owns its collection (matches by name, archives what it no longer defines); periods end at the data's as-of, never the wall clock | [ADR-0036](decisions/0036-metabase-dashboards.md) |
 | The pipeline, end to end, and the smoke run | `run pipeline`: a process per step under one run id, stopping at the first failure, with a bulk mode for a fresh backfill; `e2e-tiny` required on main; a smoke run that measures every job's time, RSS and G1 heap on the default 1 GB | [ADR-0037](decisions/0037-pipeline-e2e-and-smoke.md) |
 | Role starts and HT3 | `dim_employee.role_start_date` (a role is team, role family and level) carried by the SCD2 fold; HT3 graded from the job board fact's point-in-time keys | [ADR-0038](decisions/0038-role-start-and-ht3.md) |
+| The pipeline at full | A `unique` check shuffles by its keys before it groups, and `dim_employee` compares each employee's rows in one task per snapshot file, so every job fits the default 1 GB heap at full | [ADR-0039](decisions/0039-pipeline-at-full.md) |
+| One acceptance per candidate | Accepting an offer ends the candidate's other open applications: an offer they hold is declined, the rest are withdrawn, with no random draw | [ADR-0040](decisions/0040-one-acceptance-per-candidate.md) |
+| Movements a snapshot may not show | Ground truth v5 lists each transfer or promotion without a transition of its own, with the reason and the day gold dates it; `workforce` is bounded by them and names each one gold missed | [ADR-0041](decisions/0041-movements-a-snapshot-may-not-show.md) |
 
 ## Alternatives considered (T6.2)
 - Kinesis vs MSK vs self-managed Kafka

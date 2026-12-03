@@ -1,3 +1,4 @@
+import itertools
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ import yaml
 from hirestream.generator.ats import (
     ATS,
     BEFORE_ONSITE,
+    OTHER_OFFER,
     STAGES,
     LeadTimeInterviews,
     StageChange,
@@ -165,9 +167,12 @@ def test_closed_reqs_reject_early_applications(run: Run) -> None:
             )
             gap = (date.fromtimestamp(rejected / 1000) - closed).days
             assert -1 <= gap <= 6  # 0-5 days, give or take a timezone
+    ends = ("filled", "cancelled", "expired", "reopened")  # a no-start reopens a filled req
+    final = {e.req_id: e.kind for e in run.rq.events if e.kind in ends}
     active_on_closed = [
         a for a in run.ats.applications.values()
         if a.status == "active" and a.stage in BEFORE_ONSITE and a.req_id in run.closed
+        and final[a.req_id] != "reopened"
         and run.closed[a.req_id] + timedelta(days=5) < run.cfg.window.sim_end
     ]  # fmt: skip
     assert not active_on_closed
@@ -319,3 +324,46 @@ def test_no_starts_give_their_seat_back(base_config_path: Path, tmp_path: Path) 
     assert not [e for e in run.wf.events if e.kind == "hire"]  # nobody actually starts
     reopened = {e.req_id for e in run.rq.events if e.kind == "reopened"}
     assert {a.req_id for a in flipped} <= reopened
+
+
+def test_accepting_an_offer_ends_the_candidates_other_applications(
+    base_config_path: Path, tmp_path: Path
+) -> None:
+    """ADR-0040. At full one internal candidate accepted two offers a day apart, both starting
+    the same day, and the truth counted two transfers for one move. Dev never does that, so
+    here employees apply often, pass every gate and accept every offer after a long wait: many
+    hold a second application, some with an offer of its own, when they accept one."""
+    raw = yaml.safe_load(base_config_path.read_text())
+    raw["jobboard"]["external"]["base_daily_views_per_open_req"] = 6.0
+    raw["jobboard"]["internal"]["p_employee_browses_per_day"] = 0.3
+    raw["ats"]["internal"]["p_advance"] = dict.fromkeys(STAGES[:-1], 0.95)
+    raw["ats"]["internal"]["p_withdraw"] = dict.fromkeys(STAGES[:-1], 0.0)
+    raw["ats"]["offer"].update(
+        decision_delay_days={"median": 20, "sigma": 0.3},
+        base_accept_probability={"external": 1.0, "internal": 1.0},
+        accept_probability_floor=1.0,
+        no_start_probability=0.0,
+    )
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    run = _run(load_config(path, "tiny"))
+    apps = run.ats.applications
+    accepted: dict[str, list[tuple[date, str]]] = defaultdict(list)
+    for offer in run.ats.offers.values():
+        if offer.status == "accepted":
+            app = apps[offer.application_id]
+            accepted[app.candidate_id].append((offer.decide_on, app.application_id))
+    # A candidate accepts again only with an application made after the last acceptance.
+    for candidate, taken in accepted.items():
+        for (day, first), (_, then) in itertools.pairwise(sorted(taken)):
+            assert apps[then].applied_on > day, (candidate, first, then)
+    moves = Counter((e.day, e.employee_id) for e in run.wf.events if e.kind == "transfer")
+    assert max(moves.values()) == 1  # nobody moves twice in one day
+    ended = Counter(
+        (a.status, a.stage == "offer") for a in apps.values() if a.status_reason == OTHER_OFFER
+    )
+    assert ended[("withdrawn", False)] > 0  # still interviewing: withdrawn
+    assert ended[("offer_declined", True)] > 0  # holding an offer too: declined
+    for offer in run.ats.offers.values():
+        if apps[offer.application_id].status_reason == OTHER_OFFER:
+            assert offer.status == "declined"
