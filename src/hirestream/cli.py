@@ -41,6 +41,8 @@ dq_app = typer.Typer(no_args_is_help=True, help="Check data quality.")
 app.add_typer(dq_app, name="dq")
 metrics_app = typer.Typer(no_args_is_help=True, help="The warehouse's metrics (SPEC §13).")
 app.add_typer(metrics_app, name="metrics")
+dashboards_app = typer.Typer(no_args_is_help=True, help="The Metabase dashboards (SPEC §14).")
+app.add_typer(dashboards_app, name="dashboards")
 SILVER_SOURCES = ("scheduling", "jobboard", "ats", "hris")  # SPEC §9.2
 HASHED_SOURCES = ("ats", "hris")  # silver hashes their emails: they need the PII salt
 SILVER_MODES = ("incremental", "bulk")
@@ -681,6 +683,40 @@ def metrics_check_ground_truth(
     if failed:
         typer.echo(f"metrics check-ground-truth: failed: {', '.join(failed)}", err=True)
         raise typer.Exit(code=1)
+
+
+@dashboards_app.command("bootstrap")
+def dashboards_bootstrap(
+    public_links: Annotated[
+        bool,
+        typer.Option(
+            "--public-links",
+            help="Turn on public sharing and print a no-login link per dashboard, for "
+            "screenshots of the local instance (RUNBOOK). Off unless asked for.",
+        ),
+    ] = False,
+) -> None:
+    """Set up Metabase and build the WBR and Pipeline Health dashboards over the metrics views
+    (SPEC §14, ADR-0036). Idempotent: objects are matched by name and updated in place. Needs
+    METABASE_ADMIN_EMAIL, METABASE_ADMIN_PASSWORD and the WAREHOUSE_DB_* keys
+    (`uv run --env-file .env`)."""
+    from hirestream.dashboards import metabase
+
+    try:
+        settings = metabase.Settings.from_env()
+        result = metabase.bootstrap(settings, public_links=public_links)
+    except metabase.MetabaseError as exc:
+        typer.echo(f"dashboards bootstrap: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(
+        f"metabase={settings.url} created {len(result.created)} · updated "
+        f"{len(result.updated)} · archived {len(result.archived)}"
+    )
+    for what, names in (("created", result.created), ("archived", result.archived)):
+        for name in names:
+            typer.echo(f"{what}: {name}")
+    for name, link in result.public_links.items():
+        typer.echo(f"public link: {name}: {link}")
 
 
 @dq_app.command("run")

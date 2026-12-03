@@ -469,6 +469,56 @@ The metrics are views in the warehouse's `metrics` schema, one per metric, defin
   - **A warning** is a hidden truth the generator itself didn't realize at this size (tiny's
     HT4): nothing for the warehouse to recover.
 
+### Dashboards (T2.14; ADR-0036)
+Metabase's HireStream WBR and Pipeline Health dashboards, built over the `metrics` views.
+
+- **First time:** set `METABASE_ADMIN_EMAIL` and `METABASE_ADMIN_PASSWORD` in `.env` (Metabase
+  asks for at least 6 characters with a digit), then, with the stack up and the warehouse
+  loaded and refreshed:
+
+  ```bash
+  make dashboards   # = uv run --env-file .env hirestream dashboards bootstrap
+  ```
+
+  It completes Metabase's setup with that admin, registers the warehouse, and builds both
+  dashboards in the HireStream collection. Open `http://localhost:3000` and sign in as the admin.
+- **After changing a question or the layout** (`src/hirestream/dashboards/questions.py`), run
+  it again. It updates everything in place by name and prints what it created and archived. New
+  data needs no re-run: the questions read plain views.
+- **It overwrites hand edits** to its own questions. The HireStream collection belongs to it,
+  and a question or dashboard there that the repository no longer defines goes to the trash.
+  Keep your own work in another collection.
+- **"can't sign in as <email>"**: Metabase keeps the admin of its first setup, so `.env` no
+  longer matches it. Put the old credentials back, or reset Metabase (its state is disposable):
+
+  ```bash
+  docker compose -f docker/docker-compose.yml --env-file .env rm -sf metabase
+  docker volume rm hirestream_metabase-data
+  make up && make dashboards
+  ```
+
+- **"2 objects named ..."**: two collections, questions or dashboards share a name the bootstrap
+  matches by. Archive the extra one in Metabase and run it again.
+- **Empty charts:** the windows end at the data's newest event, not today, so they are empty
+  only when the warehouse is. Load it (`hirestream load`) and refresh the views.
+- **Screenshots** (`docs/img/`):
+  1. `uv run --env-file .env hirestream dashboards bootstrap --public-links` turns public
+     sharing on and prints a no-login link per dashboard (local only: the stack listens on
+     127.0.0.1).
+  2. Capture each link with headless Chromium from a fresh profile. Without the compositor and
+     reduced-motion flags, a capture can catch the grid mid-layout, its cards overlapping:
+
+     ```bash
+     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" --headless=new \
+       --disable-gpu --hide-scrollbars --no-first-run --force-prefers-reduced-motion \
+       --run-all-compositor-stages-before-draw --user-data-dir="$(mktemp -d)" \
+       --window-size=1600,3350 --virtual-time-budget=90000 \
+       --screenshot=docs/img/metabase_wbr.png "<WBR public link>"
+     ```
+
+     Pipeline Health fits in `--window-size=1600,1400`. Google Chrome takes the same flags.
+  3. Look at each image before committing it.
+
 ### PII salt (ADR-0022)
 `HIRESTREAM_PII_SALT` keys every `email_hash`. Set it once per lake and never change it.
 

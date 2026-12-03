@@ -124,7 +124,40 @@ spellings).
 - **Views:** `metrics.m11_dq_results` and `metrics.m11_load_durations`.
 
 ## WBR layout
-<!-- 6-12 charts, KPI tiles, week-over-week and year-over-year (SPEC §13.1). -->
+The **HireStream WBR** dashboard in Metabase (SPEC §13.1, §14; ADR-0036), built by
+`make dashboards` from `src/hirestream/dashboards/questions.py`. Screenshot:
+`docs/img/metabase_wbr.png`.
+
+- **Periods end at the data's as-of,** the views' own (the newest `last_event_ts`), never the
+  wall clock. The last complete ISO week is the last whose Sunday is on or before that day,
+  and the last complete month the last whose final day is.
+- **Each metric's row:**
+  - a KPI tile: the last complete period, its change on the one before, and its change on the
+    same period a year before. The changes are relative, as Metabase's trend card computes
+    them. The year-ago value shows "N/A" until the data reaches back a year (dev holds one
+    year, full 18 months);
+  - the trailing 6 ISO weeks beside the trailing 12 months, ending at the tile's period.
+- **What each tile shows:**
+
+  | Metric | Tile | Charts |
+  |---|---|---|
+  | M01 | p50 days to hire (lower is better) | p50 and p90 |
+  | M03 | applied → hired of the newest mature cohort week | each step, reached S / reached S-1 |
+  | M05 | share of expected feedback within 48 h | within 48 h and within 24 h |
+  | M07 | acceptance | acceptance |
+  | M08 | internal fill rate, month on month | 12 months only: monthly by definition |
+  | M09 | annualized transfer rate, month on month | transfers and promotions, 12 months only |
+
+- **M03** is judged on mature cohorts only (60+ days old), so its periods end at the newest
+  mature week, and its months group cohort weeks by their Thursday (the ISO rule).
+- **Extra cuts:** M05's median feedback hours, overloaded interviewer-weeks against the rest
+  (HT1), and M07's acceptance by days-to-offer bucket (HT4), each over the trailing 12 months.
+- **M10:** the funnel (job views, apply starts, submits, bots excluded) by week and by month,
+  the bot share with views-to-submits by internal or not, and the top 15 requisitions by views
+  over the trailing 6 weeks.
+- **Pipeline Health** (`docs/img/metabase_pipeline_health.png`) shows M11: each check's latest
+  result per gate, the newest failures and warnings, freshness and the quarantine and duplicate
+  rates as their checks last measured them, and the warehouse loads.
 
 ## Ground-truth verification
 `uv run --env-file .env hirestream metrics check-ground-truth [--run-id <generator run>]` checks

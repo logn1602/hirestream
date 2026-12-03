@@ -1,6 +1,6 @@
 # HireStream's task runner. Targets are filled in by the tasks noted below (docs/PROGRESS.md).
 .DEFAULT_GOAL := help
-.PHONY: help setup fmt lint test e2e up down ps generate calibrate pipeline
+.PHONY: help setup fmt lint test e2e up down ps generate calibrate pipeline dashboards
 
 PRESET ?= tiny
 # Test processes (pytest-xdist): each starts its own Spark session. 0 runs in one process.
@@ -51,6 +51,9 @@ generate: .env ## Regenerate source data (replaces it; needs make up): make gene
 
 calibrate: ## Calibration over five seeds in throwaway lakes: make calibrate PRESET=dev [SEEDS="1 2"]
 	uv run hirestream generate calibrate --preset $(PRESET) $(foreach s,$(SEEDS),--seed $(s))
+
+dashboards: .env ## Set up Metabase and (re)build the WBR and Pipeline Health dashboards (needs make up)
+	uv run --env-file .env hirestream dashboards bootstrap
 
 pipeline: ## Run the local pipeline: make pipeline PRESET=dev (T2.15)
 	@echo "pipeline PRESET=$(PRESET): not implemented yet (T2.15)"
