@@ -918,9 +918,11 @@ Every line the run read is written, quarantined or a dropped copy, as its record
   that run's rows, so judge a run right after it ran.
 
 ### X-02
-An external hire who started a week or more before the logical date is in the HRIS (a warning).
+An external hire who started two weeks or more before the logical date is in the HRIS (a warning).
 - **Means:** the sample lists the application, the candidate and the start date. No snapshot has
-  an employee with that `ats_candidate_id`. A no-start isn't a hire, so it is left out.
+  an employee with that `ats_candidate_id`. A no-start isn't a hire, so it is left out. The ATS
+  records a no-start up to 10 days after the start, and until then it reads `hired`, so X-02
+  waits two weeks (ADR-0042).
 - **Usual causes:** the HRIS export lags, or the hire's `ats_candidate_id` was never set.
 - **Do:** look the candidate up in `silver.hris_snapshots`.
 

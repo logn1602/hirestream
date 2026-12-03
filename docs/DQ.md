@@ -94,7 +94,7 @@ The checks in `config/dq/checks.yaml`: all of SPEC §12.2. S-JB-03 is reserved u
 | S-HR-04 | silver | `silver.hris_snapshots` | at most 0.5% of the previous snapshot's active employees are missing from it | error | yes | [S-HR-04](RUNBOOK.md#s-hr-04) |
 | S-HR-05 | silver | `state.hris_headers` | every file the run read has the expected columns after the alias map, and no others | warn | no | [S-HR-05](RUNBOOK.md#s-hr-05) |
 | X-01 | silver | `state.silver_runs` | every line the run read is written, quarantined or a dropped copy, as its record says | error | yes | [X-01](RUNBOOK.md#x-01) |
-| X-02 | silver | `silver.ats_applications` | an external hire who started a week or more before the logical date is in the HRIS | warn | no | [X-02](RUNBOOK.md#x-02) |
+| X-02 | silver | `silver.ats_applications` | an external hire who started two weeks or more before the logical date is in the HRIS | warn | no | [X-02](RUNBOOK.md#x-02) |
 | G-EMP-01 | gold | `gold.dim_employee` | exactly one current version per employee | error | yes | [G-EMP-01](RUNBOOK.md#g-emp-01) |
 | G-EMP-02 | gold | `gold.dim_employee` | an employee's versions neither overlap nor leave gaps, and each ends after it starts | error | yes | [G-EMP-02](RUNBOOK.md#g-emp-02) |
 | G-APP-01 | gold | `gold.fct_application_pipeline` | one row per application_id | error | yes | [G-APP-01](RUNBOOK.md#g-app-01) |

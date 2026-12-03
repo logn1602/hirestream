@@ -481,7 +481,7 @@ Checks are declared in `config/dq/checks.yaml`:
 | G-JB-01 | Unresolved requisition keys (`-1`) ≤ 0.1% | error / no |
 | G-JB-02 | Bot event share ≤ 15% | warn / no |
 | X-01 | Bronze rows read = silver written + quarantined + duplicates dropped, per source per run | error / yes |
-| X-02 | External hires with start ≤ snapshot − 7 d appear in HRIS (excluding `no_start`) | warn / no |
+| X-02 | External hires with start ≤ snapshot − 14 d appear in HRIS (excluding `no_start`; 14 d outlasts a no-start's correction, ADR-0042) | warn / no |
 | X-03 | Internal hires have an `internal_transfer` movement within ± 7 d | warn / no |
 | X-04 | Warehouse row counts = gold Parquet row counts | error / yes |
 

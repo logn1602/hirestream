@@ -72,7 +72,8 @@ lake and two databases of its own, every Spark job on Spark's default 1 GB drive
 - **Gates:** silver passes 28 of 29 checks, gold 10 of 11, the warehouse 1 of 1. Each warning is
   one row:
   - a no-start whose start fell nine days before the window's end, still `hired` in the ATS
-    because its correction comes 1 to 10 days after the start (X-02);
+    because its correction comes 1 to 10 days after the start (X-02, which now waits two weeks:
+    [ADR-0042](docs/decisions/0042-x02-waits-two-weeks.md));
   - an internal transfer exported together with a leave start, which gold types `leave_start`
     (X-03, and one of the four changes the `workforce` check names).
 - **Ground truth: 10 of 10 checks pass.**
