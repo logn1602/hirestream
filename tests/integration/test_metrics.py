@@ -11,6 +11,7 @@ from typing import Any
 import psycopg
 import pytest
 
+from hirestream.dashboards import questions
 from hirestream.transforms import gold
 from hirestream.transforms.common.lake import LakePaths
 from hirestream.warehouse import load, metrics
@@ -450,3 +451,83 @@ def test_m11_shows_every_load_and_its_duration(wh: psycopg.Connection[Any]) -> N
     found = rows(wh, "SELECT count(*), min(seconds) >= 0 FROM metrics.m11_load_durations")
     assert found == [(len(gold.TABLES), True)]
     assert rows(wh, "SELECT count(*) FROM metrics.m11_dq_results") == [(0,)]  # no gate ran
+
+
+# The dashboards' questions (SPEC §14, ADR-0036) run against the same warehouse. As of
+# 2025-03-31, a Monday and a month's last day: the week of Mar 31 isn't complete, March is.
+
+
+def test_every_dashboard_question_runs_and_returns_its_axes(wh: psycopg.Connection[Any]) -> None:
+    for board in questions.dashboards():
+        for card in board.cards():
+            cur = wh.execute(card.sql.encode())
+            assert cur.description is not None, card.name
+            cols = {d.name for d in cur.description}
+            wanted = {c for c in (card.x, *card.y, card.year_ago) if c is not None}
+            assert wanted <= cols, (card.name, wanted - cols)
+
+
+def series(metric: str) -> questions.Series:
+    return next(s for s in questions.WBR_SERIES if s.metric == metric)
+
+
+def test_the_wbr_windows_end_at_the_last_complete_period(wh: psycopg.Connection[Any]) -> None:
+    m01 = series("M01")
+    # Weeks after Feb 10 up to Mar 24: a5's decision week (Mar 10) is in, a1's (Feb 3) out.
+    assert rows(wh, m01.sql("week")) == [(date(2025, 3, 10), 9.0, 9.0, None)]
+    assert rows(wh, m01.sql("month")) == [
+        (date(2025, 2, 1), 28.5, 28.5, None),
+        (date(2025, 3, 1), 9.0, 9.0, None),
+    ]
+
+
+def test_m03s_windows_end_at_the_newest_mature_week(wh: psycopg.Connection[Any]) -> None:
+    # Mature means week + 66 days <= Mar 31: the newest mature week is Jan 20, so the window
+    # holds the Jan 6 cohort (4 applied, 1 screened, 3 offers, 1 hired) but not Mar 3's.
+    m03 = series("M03")
+    found = rows(wh, m03.sql("week"))
+    assert [r[0] for r in found] == [date(2025, 1, 6)]
+    ratios = [None if v is None else round(float(v), 4) for v in found[0][1:]]
+    assert ratios == [0.25, 0.25, 0.0, None, None, 0.3333, None]
+    # January's weeks (by their Thursdays) run to Jan 27, not mature yet: no complete month.
+    assert rows(wh, m03.sql("month")) == []
+
+
+def test_the_tile_reads_the_same_period_a_year_before(wh: psycopg.Connection[Any]) -> None:
+    wh.execute(
+        "CREATE VIEW metrics.t_series AS SELECT * FROM (VALUES"
+        " (DATE '2024-03-25', DATE '2024-03-01', 4),"
+        " (DATE '2025-03-17', DATE '2025-03-01', 2),"
+        " (DATE '2025-03-24', DATE '2025-03-01', 3)) AS t(week, month, n)"
+    )
+    s = questions.Series("T", "Test", "t_series", (("n", "sum(v.n)"),), "v.week", "v.month", "")
+    assert rows(wh, s.sql("week")) == [(date(2025, 3, 17), 2, None), (date(2025, 3, 24), 3, 4)]
+    assert rows(wh, s.sql("month")) == [(date(2025, 3, 1), 5, 4)]
+
+
+def test_pipeline_health_takes_each_checks_latest_result(wh: psycopg.Connection[Any]) -> None:
+    wh.execute(
+        "INSERT INTO ops.dq_results (run_id, layer, attempt, check_id, table_name, status,"
+        " observed_value, threshold, executed_at) VALUES"
+        " ('r1', 'silver', 'a1', 'S-JB-02', 'silver.jobboard_events', 'fail', 0.02, 0.01,"
+        "  '2025-04-01 01:00+00'),"
+        " ('r1', 'silver', 'a1', 'S-SCH-05', 'silver.scheduling_events', 'pass', 3, 26,"
+        "  '2025-04-01 01:00+00'),"
+        " ('r2', 'silver', 'a1', 'S-JB-02', 'silver.jobboard_events', 'pass', 0.004, 0.01,"
+        "  '2025-04-01 02:00+00'),"
+        " ('r2', 'silver', 'a1', 'S-ATS-04', 'silver.ats_applications', 'warn', 2, 0,"
+        "  '2025-04-01 02:00+00')"
+    )
+    cards = questions.HEALTH_CARDS
+    two = datetime(2025, 4, 1, 2, tzinfo=UTC)
+    assert rows(wh, cards["status"].sql) == [("silver", 2, 1, 0, two)]
+    failures = rows(wh, cards["failures"].sql)
+    assert [(r[2], r[3], r[4]) for r in failures] == [
+        ("r2", "S-ATS-04", "warn"),
+        ("r1", "S-JB-02", "fail"),
+    ]
+    rates = rows(wh, cards["freshness"].sql)
+    assert [(r[0], r[1], r[3], r[5]) for r in rates] == [
+        ("jobboard", "quarantine_rate", "r2", 0.004),
+        ("scheduling", "freshness_hours", "r1", 3.0),
+    ]
