@@ -121,10 +121,12 @@ class Heap:
     """The Spark driver's heap over a step, from its G1 GC log."""
 
     max_mib: int | None  # its maximum size (-Xmx): Spark's default is 1 GiB
-    peak_after_gc_mib: int  # the most it held after any collection
-    peak_after_old_gc_mib: int | None  # after a mixed, remark or full one: live data, roughly
+    # The most it held after a collection that copies (young, mixed or full): what survived,
+    # with the old generation's garbage still in it until a mixed or full one.
+    peak_after_gc_mib: int
+    peak_after_old_gc_mib: int | None  # after a mixed or full one: close to the live data
     full_gcs: int
-    pauses: int
+    pauses: int  # every pause, the remarks and cleanups of concurrent cycles included
 
 
 @dataclass(frozen=True)
@@ -259,23 +261,28 @@ def read_heap(folder: Path) -> Heap | None:
 
 
 def parse_gc_log(text: str) -> Heap | None:
-    """A G1 log from `-Xlog:gc,gc+init`: its maximum heap and, over every pause, the most the
-    heap held afterwards; None if it logged no pause (a JVM that barely ran)."""
+    """A G1 log from `-Xlog:gc,gc+init`: its maximum heap and the most the heap held after the
+    collections that copy; None if it logged none (a JVM that barely ran). A concurrent cycle's
+    remark and cleanup pauses copy nothing, so the heap they report is merely what was in use
+    then, new objects and old garbage alike: they are counted as pauses, not as a level."""
     max_mib = None
     if found := _MAX.search(text):
         size = int(found["size"])
         max_mib = size * 1024 if found["unit"] == "G" else size
-    after_any, after_old, fulls, pauses = 0, None, 0, 0
+    after_any: int | None = None
+    after_old: int | None = None
+    fulls, pauses = 0, 0
     for match in _PAUSE.finditer(text):
         pauses += 1
-        after = int(match["after"])
-        after_any = max(after_any, after)
-        kind = match["kind"]
+        kind, after = match["kind"], int(match["after"])
+        if kind not in ("Young", "Full"):
+            continue
+        after_any = after if after_any is None else max(after_any, after)
         if kind == "Full":
             fulls += 1
-        if kind in ("Full", "Remark") or "(Mixed)" in match["detail"]:
+        if kind == "Full" or "(Mixed)" in match["detail"]:
             after_old = after if after_old is None else max(after_old, after)
-    if not pauses:
+    if after_any is None:
         return None
     return Heap(max_mib, after_any, after_old, fulls, pauses)
 

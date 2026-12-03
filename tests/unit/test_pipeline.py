@@ -30,6 +30,8 @@ GC_LOG = """\
 [5.250s][info][gc     ] GC(9) Pause Young (Normal) (G1 Evacuation Pause) 905M->610M(1024M) 12.212ms
 [6.100s][info][gc     ] GC(11) Pause Young (Mixed) (G1 Evacuation Pause) 700M->480M(1024M) 9.5ms
 [9.000s][info][gc     ] GC(15) Pause Full (G1 Compaction Pause) 1010M->530M(1024M) 812.4ms
+[9.900s][info][gc     ] GC(16) Pause Remark 990M->990M(1024M) 2.1ms
+[9.901s][info][gc     ] GC(16) Pause Cleanup 992M->992M(1024M) 0.4ms
 """
 LAUNCHER_LOG = """\
 [0.003s][info][gc,init] Heap Max Capacity: 128M
@@ -172,8 +174,9 @@ def test_run_measures_each_spark_step_from_its_gc_log(tmp_path: Path) -> None:
     fake = Fake(logs={"7": GC_LOG, "8": LAUNCHER_LOG})
     results = pipeline.run(chain, {"JAVA_TOOL_OPTIONS": "-Dkeep=1"}, gc_logs=tmp_path, execute=fake)
     silver, load = results
+    # 610 after the young pause, 530 after the full one; never the remark's 990: it copies nothing
     assert silver.heap == Heap(max_mib=1024, peak_after_gc_mib=610, peak_after_old_gc_mib=530,
-                               full_gcs=1, pauses=7)  # fmt: skip
+                               full_gcs=1, pauses=9)  # fmt: skip
     assert load.heap is None and silver.max_rss_mib == 42.0
     options = dict(fake.seen)["silver-hris"]["JAVA_TOOL_OPTIONS"]
     assert options == f"-Dkeep=1 -Xlog:gc,gc+init:file={tmp_path / 'silver-hris' / 'gc-%p.log'}"
@@ -182,6 +185,8 @@ def test_run_measures_each_spark_step_from_its_gc_log(tmp_path: Path) -> None:
 
 def test_a_gc_log_without_pauses_says_nothing() -> None:
     assert pipeline.parse_gc_log("[0.003s][info][gc,init] Heap Max Capacity: 1G\n") is None
+    remark_only = "[0.580s][info][gc     ] GC(4) Pause Remark 30M->30M(110M) 0.655ms\n"
+    assert pipeline.parse_gc_log(remark_only) is None  # it copied nothing
     assert pipeline.read_heap(Path("/nonexistent")) is None
     young = pipeline.parse_gc_log(LAUNCHER_LOG)
     assert young == Heap(max_mib=128, peak_after_gc_mib=3, peak_after_old_gc_mib=None,
