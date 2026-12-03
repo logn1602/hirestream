@@ -59,6 +59,7 @@ endpoints. The settings results depend on are verified at startup: [ADR-0018](de
 | Movements a snapshot may not show | Ground truth v5 lists each transfer or promotion without a transition of its own, with the reason and the day gold dates it; `workforce` is bounded by them and names each one gold missed | [ADR-0041](decisions/0041-movements-a-snapshot-may-not-show.md) |
 | X-02's grace period | X-02 judges external hires two weeks after the start, past the ATS's longest no-start correction (10 days); SPEC §12.2 amended | [ADR-0042](decisions/0042-x02-waits-two-weeks.md) |
 | X-03's grace period | X-03 waits the same two weeks, which also covers a move exported up to 14 days late | [ADR-0043](decisions/0043-x03-waits-two-weeks.md) |
+| S-SCH-02 on a quiet day | A reconciliation's `min_left_to_fail`: S-SCH-02 fails past 1% only from 3 quarantined lines up and warns below, so one stray line on a quiet day doesn't stop a daily run; SPEC §12.2 amended | [ADR-0045](decisions/0045-s-sch-02-quiet-day.md) |
 | Airflow beside the stack | The official 3.4.0 image with a pinned Temurin 17 JRE and hirestream in a virtualenv of its own; a second compose file joins the stack's project; LocalExecutor, two tasks at a time; DAGs are BashOperators over the CLI; `hirestream doctor` and a check DAG prove the image | [ADR-0044](decisions/0044-airflow-beside-the-stack.md) |
 
 ## Alternatives considered (T6.2)

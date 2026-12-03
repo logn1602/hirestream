@@ -1,7 +1,7 @@
 # ADR-0031: The checks of a run: record tables, reconciliation and the gate's run id
 
-- **Status:** Accepted (one question left open for T3.2, below); decision 7's week replaced
-  by two weeks, for X-02 (ADR-0042) and X-03 (ADR-0043)
+- **Status:** Accepted; decision 7's week replaced by two weeks, for X-02 (ADR-0042) and X-03
+  (ADR-0043); the open question on S-SCH-02 answered by ADR-0045 (at least 3 lines)
 - **Date:** 2026-12-02
 - **Task:** T2.11 (T2.11b)
 
@@ -89,6 +89,8 @@
    about 0.08% and the bug still fails.
 
 ## The open question: S-SCH-02 on a quiet day
+Answered by ADR-0045: Shubh chose the recommended minimum of 3 lines (2026-12-03).
+
 SPEC's lines are kept as written. They first matter when T3.2 runs the gates daily, and Phase 3's
 exit wants 14 days with no manual step. The options, on dev's daily data:
 

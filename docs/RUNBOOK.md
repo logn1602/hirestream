@@ -797,15 +797,16 @@ its check's section below.
   --source scheduling --mode bulk`, which dedupes across all of bronze, and rerun the gate.
 
 ### S-SCH-02
-The run quarantined at most 1% of the scheduling lines it read (blocking; a warning above 0.3%).
+The run quarantined at most 1% of the scheduling lines it read, or fewer than 3 lines (blocking;
+a warning above 0.3%, and for 1 or 2 lines past 1%).
 - **Means:** the run's quarantined lines over the lines it read, from its record; the sample
   holds both counts.
 - **Usual causes:** a producer sending what the contracts don't allow (a release, or the
-  timezone bug's `UNRESOLVABLE_TIMEZONE`). On a quiet day one malformed line is over 1%: at
-  dev's volume, 9 days a year would fail for one to three such lines (ADR-0031).
+  timezone bug's `UNRESOLVABLE_TIMEZONE`). On a quiet day (17 to 205 lines at dev) one or two
+  malformed lines pass 1%, so those only warn (ADR-0045).
 - **Do:** count the run's quarantine by reason (`quarantine/scheduling/`, rows with the run's
-  `_run_id`). A producer problem: fix it at the source. A stray line on a quiet day: see
-  ADR-0031, which leaves that decision to T3.2.
+  `_run_id`). A producer problem: fix it at the source. A warning for one or two stray lines on a
+  quiet day needs nothing; the same reason on several days running is a producer problem.
 
 ### S-SCH-03
 Every scheduling enum (event_type, interview_type, interview_format, reason, initiated_by,
