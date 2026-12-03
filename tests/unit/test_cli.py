@@ -182,6 +182,21 @@ def test_overwrite_replaces_generated_data(tmp_path: Path, quiet_config: Path) -
     assert len([f for f in files if f.path.startswith("bronze/hris/")]) == 89
 
 
+def test_overwrite_replaces_earlier_runs_too(tmp_path: Path, quiet_config: Path) -> None:
+    """A run folder describes the data it came with, and gold reads the window from the lake's
+    one run (ADR-0025), so replacing the data replaces the run before it (ADR-0037)."""
+    old = tmp_path / "_runs" / "old" / "manifest.json"
+    old.parent.mkdir(parents=True)
+    old.write_text("{}")
+    refused, out = _backfill(tmp_path, "--preset", "tiny", "--run-id", "new", config=quiet_config)
+    assert refused == 2 and "_runs already holds generated data" in plain(out) and old.exists()
+    code, out = _backfill(
+        tmp_path, "--preset", "tiny", "--overwrite", "--run-id", "new", config=quiet_config
+    )
+    assert code == 0, out
+    assert sorted(p.name for p in (tmp_path / "_runs").iterdir()) == ["new"]
+
+
 def test_lake_root_defaults_to_env_var(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quiet_config: Path
 ) -> None:
