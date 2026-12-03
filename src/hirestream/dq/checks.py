@@ -23,7 +23,7 @@ import functools
 import json
 import operator
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from statistics import median
@@ -91,7 +91,7 @@ def measure(spec: CheckSpec, df: DataFrame, ctx: Context) -> Outcome:
         return _counted(bad.select(*p.get("sample", p["columns"])), df.count, p)
     if spec.type == "unique":
         keys = list(p["columns"])
-        dups = df.groupBy(*keys).count().where(F.col("count") > 1)
+        dups = spread(df, keys).groupBy(*keys).count().where(F.col("count") > 1)
         extra = dups.agg(F.sum(F.col("count") - 1)).first()
         return Outcome(float((extra[0] if extra else None) or 0), _sample(dups))
     if spec.type == "accepted_values":
@@ -125,6 +125,19 @@ def measure(spec: CheckSpec, df: DataFrame, ctx: Context) -> Outcome:
     if spec.type == "reconciliation":
         return _reconcile(spec, ctx)
     raise ValueError(f"{spec.id}: no measurement for type {spec.type!r}")  # pragma: no cover
+
+
+def spread(df: DataFrame, keys: Sequence[str]) -> DataFrame:
+    """`df` shuffled by `keys` over one task per file of its table, and at least the session's
+    shuffle partitions, before a group-by on them.
+
+    Grouping a nearly unique key in place aggregates in the scan's tasks first, and each of them
+    holds every key of up to 128 MiB of Parquet. At full, S-JB-01's 15 or so scan tasks held
+    1.5 M event ids each and ran the 1 GB heap out of memory merging their spills. The writers
+    sized each file for one task (a date per file), so after this shuffle a group-by task holds
+    about one file's keys, and the aggregate runs once, after the shuffle (ADR-0039)."""
+    floor = int(df.sparkSession.conf.get("spark.sql.shuffle.partitions") or 1)
+    return df.repartition(max(floor, len(df.inputFiles())), *keys)
 
 
 def status(spec: CheckSpec, outcome: Outcome) -> tuple[Status, float | None]:

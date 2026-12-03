@@ -2,6 +2,7 @@
 
 import json
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -65,6 +66,22 @@ def test_unique_counts_the_extra_copies(lake: Lake) -> None:
     assert [json.loads(s) for s in outcome.sample] == [{"event_id": "a", "count": 3}]
     publish(lake, {BOARD: rows[2:]}, version="t2")
     assert judge(lake, spec("unique", {"columns": ["event_id"]}))[0] == "pass"
+
+
+def test_unique_aggregates_only_after_one_shuffle_per_file(lake: Lake, tmp_path: Path) -> None:
+    # At full, aggregating in the scan's tasks ran the 1 GB heap out of memory (ADR-0039).
+    folder = str(tmp_path / "events")
+    ids = lake.spark.range(100).selectExpr("cast(id % 50 as string) AS event_id")
+    ids.repartition(5).write.parquet(folder)
+    df = lake.spark.read.parquet(folder)
+    grouped = checks.spread(df, ["event_id"]).groupBy("event_id").count()
+    plan = grouped._jdf.queryExecution().executedPlan().toString().splitlines()
+    exchanges = [n for n, line in enumerate(plan) if "Exchange" in line]
+    assert len(exchanges) == 1
+    assert "hashpartitioning(event_id#" in plan[exchanges[0]]
+    assert ", 5), REPARTITION_BY_NUM" in plan[exchanges[0]]  # a task per file
+    assert not any("HashAggregate" in line for line in plan[exchanges[0] :])
+    assert grouped.where("count > 1").count() == 50
 
 
 def test_accepted_values_allow_nulls_unless_told_not_to(lake: Lake) -> None:
