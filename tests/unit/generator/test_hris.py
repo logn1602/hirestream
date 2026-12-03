@@ -18,11 +18,12 @@ from hirestream.generator.config import GeneratorConfig, load_config
 from hirestream.generator.hris import COLUMNS, HrisExport, _csv_line, _write_gzip, snapshot_path
 from hirestream.generator.seeds import SeedPlan
 from hirestream.generator.simulation import SimulationResult, simulate
-from hirestream.generator.workforce import Workforce
+from hirestream.generator.workforce import Workforce, WorkforceEvent
 from hirestream.generator.world import Employee, build_world
 
 WriteConfig = Callable[[dict[str, Any]], Path]
 Rows = dict[str, list[str]]  # employee_id -> row
+ONE = timedelta(days=1)
 
 
 def _simulate(cfg: GeneratorConfig, lake: Path, incidents: Sequence[str] = ()) -> SimulationResult:
@@ -313,3 +314,135 @@ def test_hires_are_never_exported_late(
     assert rows[emp.employee_id][5] == day.isoformat()  # hire_date
     assert rows[emp.employee_id][15] == "C00000001"  # ats_candidate_id
     assert list(rows)[-1] == emp.employee_id  # rows stay in id order
+
+
+# ------------------------------------------------------------------ what a snapshot may not show
+
+
+def _export(
+    raw: dict[str, Any], write_config: WriteConfig, lake: Path, share: float
+) -> tuple[GeneratorConfig, dict[str, Any], HrisExport]:
+    raw["chaos"]["hris"].update(retro_effective_share=share, retro_effective_days=[3, 3])
+    cfg = load_config(write_config(quiet(raw)), "tiny")
+    plan = SeedPlan(1602)
+    cal = build_calendar(cfg, ["hris_partial_file"])
+    wf = Workforce(build_world(cfg, plan), cfg, plan.rng("workforce"), cal["workforce.reorg"].start)
+    return cfg, cal, HrisExport(cfg, cal, lake, plan.rng("hris_chaos"), wf)
+
+
+def _replay(export: HrisExport, start: date, end: date, plan: dict[date, list[Any]]) -> None:
+    """Publish each day from `start` to `end`: `plan` holds (employee, kind) changes by day."""
+    day = start
+    while day <= end:
+        events = [WorkforceEvent(day, emp, kind, "hazard") for emp, kind in plan.get(day, [])]
+        export.publish(day, events)
+        day += timedelta(days=1)
+    export.finish()
+
+
+def test_changes_without_a_transition_of_their_own_are_listed(
+    raw_config: dict[str, Any], write_config: WriteConfig, tmp_path: Path
+) -> None:
+    """ADR-0041: each transfer or promotion that reaches a file with another change of its
+    employee, or in the employee's first file, is listed with why and the day gold dates it."""
+    cfg, cal, export = _export(raw_config, write_config, tmp_path, share=0.0)
+    ids = [e.employee_id for e in export._workforce.world.employees]
+    start = cfg.window.sim_start
+    missing = cal["chaos.hris.missing_snapshot.0"].start
+    partial = cal["incidents.hris_partial_file"].start  # an incident, here enabled
+    one, two, three = (start + timedelta(days=n) for n in (1, 2, 3))
+    assert len({start, one, two, three, missing, missing + ONE, partial, partial + ONE}) == 8
+    _replay(
+        export,
+        start,
+        partial + ONE,
+        {
+            start: [(ids[0], "promotion")],  # the first file already shows it
+            one: [(ids[1], "promotion"), (ids[1], "leave_end")],  # one transition, two changes
+            two: [(ids[2], "promotion"), (ids[5], "transfer"), (ids[5], "transfer")],
+            three: [(ids[4], "transfer"), (ids[4], "promotion")],  # both listed
+            missing: [(ids[3], "promotion")],  # no file that day: the next one has both
+            missing + ONE: [(ids[3], "manager_change")],
+            partial: [(ids[-1], "promotion")],  # the partial file cuts the last rows
+            partial + ONE: [(ids[-1], "manager_change")],
+        },
+    )
+    # ids[2]'s promotion is alone, so gold shows it. ids[5]'s two transfers in a day are a defect
+    # (ADR-0040), never listed, so the check fails on them.
+    assert export.truth.may_not_show == [
+        (start, ids[0], "promotion", "first_snapshot", None),
+        (one, ids[1], "promotion", "same_day", one),
+        (three, ids[4], "promotion", "same_day", three),
+        (three, ids[4], "transfer", "same_day", three),
+        (missing, ids[3], "promotion", "missing_snapshot", missing + ONE),
+        (partial, ids[-1], "promotion", "missing_snapshot", partial + ONE),
+    ]
+
+
+def test_a_late_export_merged_with_a_newer_change_is_listed(
+    raw_config: dict[str, Any], write_config: WriteConfig, tmp_path: Path
+) -> None:
+    cfg, _, export = _export(raw_config, write_config, tmp_path, share=1.0)  # all late, 3 days
+    ids = [e.employee_id for e in export._workforce.world.employees]
+    day = cfg.window.sim_start + timedelta(days=5)
+    _replay(
+        export,
+        cfg.window.sim_start,
+        day + timedelta(days=10),
+        {
+            day: [(ids[0], "promotion"), (ids[1], "promotion")],
+            day + ONE: [(ids[0], "manager_change")],  # exports the held promotion with it
+        },  # ids[1]'s goes out alone three days late, with its true date: gold shows it
+    )
+    assert export.truth.may_not_show == [(day, ids[0], "promotion", "late_export", day + ONE)]
+
+
+def test_a_change_no_later_file_shows_is_listed(
+    raw_config: dict[str, Any], write_config: WriteConfig, tmp_path: Path
+) -> None:
+    cfg, cal, export = _export(raw_config, write_config, tmp_path, share=0.0)
+    emp = export._workforce.world.employees[0].employee_id
+    missing = cal["chaos.hris.missing_snapshot.0"].start  # the run ends on a day without a file
+    _replay(export, cfg.window.sim_start, missing, {missing: [(emp, "promotion")]})
+    assert export.truth.may_not_show == [(missing, emp, "promotion", "no_snapshot", None)]
+
+
+def test_the_listed_changes_are_the_ones_the_files_merge(
+    raw_config: dict[str, Any], write_config: WriteConfig, tmp_path: Path
+) -> None:
+    """The files alone, read the way gold reads them, give the same list: each change first
+    shows in the first file whose row is effective on or after its day."""
+    raw_config["chaos"]["hris"].update(retro_effective_share=0.6, retro_effective_days=[5, 15])
+    raw_config["workforce"].update(promotion_annual=1.0, manager_change_annual=1.0)
+    cfg = load_config(write_config(quiet(raw_config)), "tiny")
+    result = _simulate(cfg, tmp_path)
+    rows: dict[str, list[tuple[date, str]]] = {}  # employee -> (file day, job_effective_date)
+    for entry in sorted(result.files, key=lambda f: f.path):
+        day = date.fromisoformat(entry.path.split("=")[1][:10])
+        for row in _read(tmp_path, day)[1]:
+            rows.setdefault(row[1], []).append((day, row[14]))
+    shown: dict[tuple[str, date], list[Any]] = {}  # (employee, file) -> the changes it first shows
+    unshown = []
+    for e in result.events:
+        after = [(f, j) for f, j in rows.get(e.employee_id, []) if j >= e.day.isoformat()]
+        first = after[0] if after else None
+        if first is None:
+            unshown.append(e)
+        else:
+            shown.setdefault((e.employee_id, first[0]), []).append((e, first[1]))
+    expected = []
+    for (emp, file_day), changes in shown.items():
+        first_file = rows[emp][0][0] == file_day
+        for e, effective in changes:
+            if e.kind in ("transfer", "promotion") and (first_file or len(changes) > 1):
+                on = None if first_file else date.fromisoformat(effective)
+                expected.append((e.day, emp, e.kind, on))
+    held = set(result.hris_truth.unexported)
+    expected += [
+        (e.day, e.employee_id, e.kind, None)
+        for e in unshown
+        if e.kind in ("transfer", "promotion") and (e.day, e.employee_id, e.kind) not in held
+    ]
+    listed = result.hris_truth.may_not_show
+    assert sorted(expected) == [(d, emp, kind, on) for d, emp, kind, _, on in listed]
+    assert Counter(reason for *_, reason, _ in listed)["late_export"] > 0
