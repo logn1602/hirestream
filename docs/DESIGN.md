@@ -57,6 +57,7 @@ endpoints. The settings results depend on are verified at startup: [ADR-0018](de
 | The pipeline at full | A `unique` check shuffles by its keys before it groups, and `dim_employee` compares each employee's rows in one task per snapshot file, so every job fits the default 1 GB heap at full | [ADR-0039](decisions/0039-pipeline-at-full.md) |
 | One acceptance per candidate | Accepting an offer ends the candidate's other open applications: an offer they hold is declined, the rest are withdrawn, with no random draw | [ADR-0040](decisions/0040-one-acceptance-per-candidate.md) |
 | Movements a snapshot may not show | Ground truth v5 lists each transfer or promotion without a transition of its own, with the reason and the day gold dates it; `workforce` is bounded by them and names each one gold missed | [ADR-0041](decisions/0041-movements-a-snapshot-may-not-show.md) |
+| X-02's grace period | X-02 judges external hires two weeks after the start, past the ATS's longest no-start correction (10 days); SPEC §12.2 amended | [ADR-0042](decisions/0042-x02-waits-two-weeks.md) |
 
 ## Alternatives considered (T6.2)
 - Kinesis vs MSK vs self-managed Kafka

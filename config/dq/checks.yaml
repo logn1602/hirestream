@@ -436,7 +436,8 @@
   type: cross_source
   params:
     tables: [silver.ats_candidates, silver.ats_offers, silver.hris_snapshots]
-    # A no-start's application isn't hired, so it is left out.
+    # A no-start's application isn't hired, so it is left out. Until the ATS records the no-start,
+    # 1 to 10 days after the start, it reads hired, so X-02 waits 14 days (ADR-0042).
     sql: >-
       SELECT a.application_id, a.candidate_id, o.start_date
       FROM silver_ats_applications a
@@ -447,10 +448,10 @@
         WHERE ats_candidate_id IS NOT NULL
       ) h ON h.ats_candidate_id = a.candidate_id
       WHERE a.status = 'hired' AND o.status = 'accepted' AND NOT c.is_internal
-        AND o.start_date <= date_sub(:logical_date, 7)
+        AND o.start_date <= date_sub(:logical_date, 14)
   severity: warn
   blocking: false
-  description: an external hire who started a week or more before the logical date is in the HRIS
+  description: an external hire who started two weeks or more before the logical date is in the HRIS
 
 # --- gold: employees ----------------------------------------------------------------------------
 - id: G-EMP-01

@@ -13,6 +13,7 @@ import pytest
 from hirestream.config import load_dq_checks
 from hirestream.dq import checks, records, runner, tables
 from hirestream.dq.spec import ID, CheckSpec
+from hirestream.generator.config import load_config
 from hirestream.generator.run import BackfillResult
 from hirestream.transforms import silver_scheduling
 from hirestream.transforms.common.event_rules import SourceRules
@@ -644,34 +645,49 @@ ATS_HIRES: dict[str, Rows] = {
             ("a2", "c2", "hired"),
             ("a3", "c3", "hired"),  # internal
             ("a4", "c4", "no_start"),
-            ("a5", "c5", "hired"),  # started three days ago
+            ("a5", "c5", "hired"),  # started 13 days ago
+            ("a6", "c6", "hired"),  # a no-start 8 days in, which the ATS hasn't corrected yet
         )
     ],
     "silver.ats_candidates": [
-        {"candidate_id": f"c{n}", "is_internal": n == 3} for n in range(1, 6)
+        {"candidate_id": f"c{n}", "is_internal": n == 3} for n in range(1, 7)
     ],
     "silver.ats_offers": [
         {"offer_id": f"o{n}", "application_id": f"a{n}", "status": "accepted", "start_date": d}
         for n, d in (
-            (1, date(2025, 3, 3)),
-            (2, date(2025, 3, 3)),
-            (3, date(2025, 3, 1)),
-            (4, date(2025, 3, 1)),
-            (5, date(2025, 3, 7)),
+            (1, date(2025, 2, 24)),
+            (2, date(2025, 2, 24)),
+            (3, date(2025, 2, 20)),
+            (4, date(2025, 2, 20)),
+            (5, date(2025, 2, 25)),
+            (6, date(2025, 3, 2)),
         )
     ],
 }
 
 
 def test_x_02_warns_about_an_external_hire_the_hris_never_shows(lake: Lake) -> None:
+    """X-02 judges a start 14 or more days back (ADR-0042): a2's, exactly 14, and not a5's or
+    a6's, which a no-start's correction can still overturn."""
     hris: list[dict[str, Any]] = [
         {"snapshot_date": date(2025, 3, 10), "employee_id": "E1", "ats_candidate_id": "c1"}
     ]
     publish(lake, {**ATS_HIRES, "silver.hris_snapshots": hris})
-    assert judge(lake, catalog("X-02")) == ("warn", 1.0)  # a2 started on 2025-03-03 and isn't there
-    hris.append({"snapshot_date": date(2025, 3, 4), "employee_id": "E2", "ats_candidate_id": "c2"})
+    assert judge(lake, catalog("X-02")) == ("warn", 1.0)  # a2 started on 2025-02-24 and isn't there
+    hris.append({"snapshot_date": date(2025, 2, 25), "employee_id": "E2", "ats_candidate_id": "c2"})
     publish(lake, {**ATS_HIRES, "silver.hris_snapshots": hris}, "t2")
     assert judge(lake, catalog("X-02")) == ("pass", 0.0)  # in any snapshot will do
+
+
+def test_x_02_waits_out_the_slowest_no_start_correction() -> None:
+    """Until the ATS records a no-start, up to the generator's longest delay after the start, the
+    application reads `hired` and the HRIS rightly lacks the person. X-02 must wait longer than
+    that, at every preset (ADR-0042)."""
+    found = re.search(r"date_sub\(:logical_date, (\d+)\)", catalog("X-02").params["sql"])
+    assert found is not None
+    for preset in ("tiny", "dev", "full"):
+        config = load_config(REPO / "config" / "generator" / "base.yaml", preset)
+        assert int(found.group(1)) > max(config.ats.offer.no_start_correction_delay_days), preset
 
 
 def test_x_03_warns_about_an_internal_hire_without_its_transfer(lake: Lake) -> None:
