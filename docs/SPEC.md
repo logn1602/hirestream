@@ -456,7 +456,7 @@ Checks are declared in `config/dq/checks.yaml`:
 | ID | Check | Severity / blocking |
 |---|---|---|
 | S-SCH-01, S-JB-01 | `event_id` unique after dedupe | error / yes |
-| S-SCH-02, S-JB-02 | Quarantine rate per run: warn > 0.3%, fail > 1% | error / yes |
+| S-SCH-02, S-JB-02 | Quarantine rate per run: warn > 0.3%, fail > 1% (S-SCH-02 fails only from 3 quarantined lines up, and warns below; ADR-0045) | error / yes |
 | S-SCH-03 | Accepted values (event_type, interview_type, recommendation, reasons) | error / yes |
 | S-SCH-04, S-JB-04 | `event_ts` within [sim_start − 1 d, max arrival + 1 d] | error / yes |
 | S-SCH-05, S-JB-05 | Freshness: newest arrival within 26 h of the logical date | warn / no |

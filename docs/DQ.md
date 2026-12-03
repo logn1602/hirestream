@@ -17,7 +17,8 @@ Decided in ADR-0030; how to run a gate and what each alert means is in RUNBOOK, 
     date's end), `volume_anomaly` (robust z against the same weekday in the trailing 28 days,
     MAD floored at 10% of the median);
   - `reconciliation`: a query's rows of `left` and `right`, judged by the widest gap
-    (`difference`, `relative` or `share`).
+    (`difference`, `relative` or `share`). With `min_left_to_fail`, a gap past `fail` fails only
+    on a row whose `left` reaches that floor, and warns otherwise (ADR-0045).
 - **Thresholds:** `fail` and `warn` are the largest observed value that still passes (the
   smallest for `row_count_min`). A counting check without them fails on its first violation.
 - **Severity vs blocking:** severity `warn` turns a failure into a warning. A blocking check's
@@ -67,7 +68,7 @@ The checks in `config/dq/checks.yaml`: all of SPEC §12.2. S-JB-03 is reserved u
 | ID | Layer | Table | Check | Severity | Blocking | RUNBOOK |
 |---|---|---|---|---|---|---|
 | S-SCH-01 | silver | `silver.scheduling_events` | event_id is unique after dedupe | error | yes | [S-SCH-01](RUNBOOK.md#s-sch-01) |
-| S-SCH-02 | silver | `silver.scheduling_events` | the run quarantined at most 1% of the lines it read (a warning above 0.3%) | error | yes | [S-SCH-02](RUNBOOK.md#s-sch-02) |
+| S-SCH-02 | silver | `silver.scheduling_events` | the run quarantined at most 1% of the lines it read, or fewer than 3 (a warning above 0.3%) | error | yes | [S-SCH-02](RUNBOOK.md#s-sch-02) |
 | S-SCH-03 | silver | `silver.scheduling_events` | every enum holds a value its contracts allow | error | yes | [S-SCH-03](RUNBOOK.md#s-sch-03) |
 | S-SCH-04 | silver | `silver.scheduling_events` | event_ts lies within [sim_start - 1 d, newest arrival + 1 d] | error | yes | [S-SCH-04](RUNBOOK.md#s-sch-04) |
 | S-SCH-05 | silver | `silver.scheduling_events` | the newest arrival is within 26 h of the logical date's end | warn | no | [S-SCH-05](RUNBOOK.md#s-sch-05) |
