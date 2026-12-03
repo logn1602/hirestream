@@ -67,7 +67,15 @@
 ## Consequences
 - **Ground truth version 5.** A missed change is now explained by name, so a real loss shows up
   as a month outside its bounds or as an unlisted change.
-- **At dev** (seed 1602) the export lists 2 of 276 transfers and promotions.
+- **At dev** (seed 1602) the export lists 2 of 276 transfers and promotions, and the check names
+  one: a transfer HRIS exported late together with a newer change.
+- **At full** (seed 1602, T2.18's smoke, `smoke-full-20261203T175618Z-ac79f8`, on ADR-0040's
+  generator) it lists 9 of 3,595: 6 `late_export`, 2 `first_snapshot`, 1 `same_day`. All 18
+  months are within their bounds and the ground truth passes 10 of 10. Gold shows 5 of the 9 as
+  movements of their type, and the check names the other 4:
+  - the two `first_snapshot` promotions on 2025-01-01, as decision 2 expects;
+  - a transfer held back and exported with a leave start, which gold types `leave_start`;
+  - a promotion held back and exported with a termination, which gold types `termination`.
 - **What a bound can't see:** within a month, a listed change gold did show can mask an unlisted
   one it lost. The check passes that month, as Shubh's rule has it; matching every unlisted
   change by employee and day would catch it, and stays an option if a run ever needs it.

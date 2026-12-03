@@ -73,9 +73,49 @@
   movements short of the truth's transfers and promotions in five months, six changes in all
   (NOTES, 2026-12-03). Five are changes a snapshot can't show as a movement of their own; one is
   a generator defect, a candidate who accepted two offers. T2.18 reconciles both: ground truth v5
-  lists the changes a snapshot may not show, and the generator stops a second acceptance.
-- **The numbers of record** (each job's time and heap, the gates, the load) come from the full
-  smoke on T2.18's generator, and are added here and to the README then.
+  lists the changes a snapshot may not show (ADR-0041), and the generator stops a second
+  acceptance (ADR-0040). On T2.18's generator the full run passes all ten checks.
+- **The numbers of record** come from the full smoke on T2.18's generator
+  (`smoke-full-20261203T175618Z-ac79f8`, commit e247c00, seed 1602), on a 10-core Apple-silicon
+  Mac with Postgres in Docker. Every step passed, no Spark job had a full collection, and the
+  ground truth passed 10 of 10:
+
+  | Step | Time | Peak RSS | Heap after a collection | After an old collection |
+  |---|--:|--:|--:|--:|
+  | generate | 4 min 18 s | 1,925 MiB | | |
+  | ingest-ats | 14.6 s | 1,129 MiB | 408 MiB | 395 MiB |
+  | silver-scheduling | 1 min 06 s | 1,702 MiB | 735 MiB | 477 MiB |
+  | silver-jobboard | 5 min 22 s | 1,621 MiB | 790 MiB | 754 MiB |
+  | silver-ats | 20.0 s | 1,604 MiB | 875 MiB | 854 MiB |
+  | silver-hris | 3 min 12 s | 1,593 MiB | 805 MiB | 804 MiB |
+  | dq-silver (29 checks) | 1 min 03 s | 2,445 MiB | 717 MiB | 704 MiB |
+  | gold-dim_date | 5.2 s | 1,219 MiB | 83 MiB | |
+  | gold-dim_source_channel | 5.8 s | 1,213 MiB | 74 MiB | 74 MiB |
+  | gold-dim_requisition | 5.8 s | 1,137 MiB | 74 MiB | 73 MiB |
+  | gold-dim_candidate | 8.4 s | 1,566 MiB | 304 MiB | 302 MiB |
+  | gold-dim_employee | 28.7 s | 2,213 MiB | 690 MiB | 658 MiB |
+  | gold-fct_employee_movement | 7.9 s | 981 MiB | 152 MiB | 101 MiB |
+  | gold-fct_application_pipeline | 19.6 s | 1,764 MiB | 676 MiB | 657 MiB |
+  | gold-fct_interview | 17.5 s | 1,585 MiB | 615 MiB | 519 MiB |
+  | gold-fct_jobboard_event | 1 min 42 s | 1,649 MiB | 815 MiB | 799 MiB |
+  | gold-agg_jobboard_req_daily | 13.8 s | 1,543 MiB | 701 MiB | 694 MiB |
+  | dq-gold (11 checks) | 14.3 s | 1,122 MiB | 223 MiB | 209 MiB |
+  | load (verified) | 5 min 20 s | 2,469 MiB | | |
+  | dq-warehouse | 17.5 s | 1,562 MiB | 91 MiB | |
+  | metrics | 0.5 s | 105 MiB | | |
+  | ground-truth | 5.8 s | 130 MiB | | |
+  | **total** | **25 min 09 s** | | | |
+
+  - **The silver gate** took 63 s at full, against 17 to 26 s at dev. ADR-0030's fallback (check
+    only the touched partitions) isn't needed yet.
+  - **Peak RSS** is the step's whole process tree, Python and the JVM; the heap columns are the
+    driver's (ADR-0037).
+- **Watch: silver-ats.** Its level after collections was 825, 627 and 875 MiB in the three full
+  runs, each time just after a burst of humongous allocations (G1 allocates objects of half a
+  region or more, here 512 KiB, straight into the old generation), and 316 MiB three seconds
+  later. The job hasn't changed since T2.4, so this is run-to-run spread, not this ADR's change.
+  By decision 2's lesson a level that close to the heap is a risk, so the step is the next one to
+  read a plan for if it ever fails.
 - **A `unique` check costs a shuffle of its keys** at every size, where it used to shuffle only
   the partial counts. That is the price of holding one file's keys per task.
 - **The writers' file layout now sizes two readers:** the unique check and `dim_employee` take

@@ -57,8 +57,13 @@
 ## Consequences
 - **Data changes at every preset,** wherever a candidate held another application at an
   acceptance:
-  - **dev, seed 1602:** 9 of 663 acceptances ended another application, all withdrawn (2 at
+  - **dev, seed 1602:** the 663 acceptances ended 9 other applications, all withdrawn (2 at
     `applied`, 3 at `recruiter_screen`, 1 at `phone_screen`, 3 at `onsite`); none held an offer;
+  - **full, seed 1602** (T2.18's smoke, `smoke-full-20261203T175618Z-ac79f8`): the 8,067
+    acceptances ended 150, of which 142 were withdrawn (41 at `applied`, 31 at
+    `recruiter_screen`, 29 at `phone_screen`, 41 at `onsite`) and 8 declined an offer they
+    held. No candidate accepted again from an application open at an earlier acceptance, and the
+    ground truth passed all ten checks (ADR-0039, ADR-0041);
   - **tiny:** the report moved by 3 applications and 23 interviews.
 - **The rest of a run moves too:** after the first ended application the ATS draws differ, so a
   seed's run is, from then on, another sample of the same config. Seed 1602's dev fill rate went

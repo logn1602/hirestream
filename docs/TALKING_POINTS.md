@@ -928,7 +928,9 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
   a snapshot may not show, with the reason and the day gold would date it; the check bounds
   each month by them and names every listed change gold missed. The double acceptance was a
   generator defect, so it was fixed (accepting an offer ends the candidate's other
-  applications), not listed.
+  applications), not listed. On the fixed generator the full run passes 10 of 10, with 9 of
+  3,595 changes listed and 4 named. One of the four is also the single row DQ check X-03 warns
+  on, so two checks built separately point at the same transfer.
 - **Rejected alternative:** making the truth mirror gold's classification order so the check
   stays exact. The generator would copy gold's rules, and a bug in them would pass. Also
   rejected: a tolerance, which names nothing.
