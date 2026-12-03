@@ -9,7 +9,9 @@ keeps a sample of the rows that broke the rule; `status` turns the number into p
   `:sim_end`, `:as_of`, `:logical_date` and `:run_id`.
 - `reconciliation` is a query returning rows with `left` and `right`: its observed value is the
   largest gap over them, `difference` |left - right| (the default), `relative` |left - right| /
-  right, or `share` left / right. A right of 0 gives 0 when left is 0 too, else infinity.
+  right, or `share` left / right. A right of 0 gives 0 when left is 0 too, else infinity. With
+  `min_left_to_fail`, a gap past `fail` fails only on a row whose left reaches that floor, and
+  warns otherwise: one stray line of 17 is 6% and no reason to stop a run (ADR-0045).
 - `freshness` is the hours from the newest value of its column to the end of the logical date.
 - `volume_anomaly` is the robust z-score of the logical date's rows against the same weekday in
   the `history_weeks` weeks before (4: the trailing 28 days), (x - median) / (1.4826 x MAD). The
@@ -150,7 +152,7 @@ def status(spec: CheckSpec, outcome: Outcome) -> tuple[Status, float | None]:
     if observed is None:  # nothing to judge, except a table with nothing in it to be fresh
         found: Status = "fail" if spec.type == "freshness" else "pass"
     elif fail is not None and _breaks(spec, observed, fail):
-        found = "fail"
+        found = "fail" if outcome.may_fail else "warn"
     elif warn is not None and _breaks(spec, observed, warn):
         found = "warn"
     else:
@@ -255,10 +257,15 @@ def _reconcile(spec: CheckSpec, ctx: Context) -> Outcome:
         empty = F.when(left == 0, F.lit(0.0)).otherwise(F.lit(float("inf")))
         gap = F.when(right == 0, empty).otherwise(F.try_divide(part, right))
     scored = found.withColumn("gap", gap)
-    worst = scored.agg(F.max("gap")).first()
+    floor = spec.params.get("min_left_to_fail")
+    fails = F.lit(False)
+    if floor is not None:
+        fails = (F.col("gap") > spec.params["fail"]) & (left >= floor)
+    worst = scored.agg(F.max("gap"), F.max(fails.cast("int"))).first()
     if worst is None or worst[0] is None:  # nothing to reconcile
         return Outcome(None)
-    return Outcome(float(worst[0]), _sample(scored.orderBy(F.desc("gap"))))
+    may_fail = floor is None or worst[1] == 1
+    return Outcome(float(worst[0]), _sample(scored.orderBy(F.desc("gap"))), may_fail=may_fail)
 
 
 def _views_then_sql(spec: CheckSpec, ctx: Context) -> DataFrame:

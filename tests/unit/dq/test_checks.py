@@ -394,6 +394,28 @@ def test_a_reconciliation_without_a_threshold_fails_on_any_gap(lake: Lake) -> No
     ]
 
 
+@pytest.mark.parametrize(
+    ("rows", "status", "observed"),
+    [
+        ([(2, 100)], "warn", 0.02),  # past the fail line on too few: a warning
+        ([(3, 100)], "fail", 0.03),  # at the floor: it fails
+        ([(2, 1000)], "pass", 0.002),  # under every line
+        ([(1, 10), (5, 200)], "fail", 0.1),  # the widest gap is too small to fail, another isn't
+        ([(1, 10), (2, 200)], "warn", 0.1),
+    ],
+)
+def test_min_left_to_fail_turns_a_failure_on_too_few_into_a_warning(
+    lake: Lake, rows: list[tuple[int, int]], status: str, observed: float
+) -> None:
+    publish(lake, {BOARD: []})
+    sql = " UNION ALL ".join(f"SELECT {left} AS left, {right} AS right" for left, right in rows)
+    params = {"sql": sql, "measure": "share", "fail": 0.01, "min_left_to_fail": 3}
+    # No warning line is set: a warning here comes from the floor alone.
+    found, outcome = judge(lake, spec("reconciliation", params))
+    assert found == status
+    assert outcome.observed == pytest.approx(observed)
+
+
 def test_a_reconciliation_with_nothing_to_reconcile_passes(lake: Lake) -> None:
     publish(lake, {BOARD: []})
     sql = "SELECT left, right FROM VALUES (1, 2) AS t(left, right) WHERE :run_id = 'r9'"

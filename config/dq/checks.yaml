@@ -32,9 +32,13 @@
     measure: share
     warn: 0.003
     fail: 0.01
+    # A quiet day reads 17 to 205 lines, so one or two stray lines pass 1%: past it, fewer than 3
+    # quarantined lines warn instead of failing (ADR-0045).
+    min_left_to_fail: 3
   severity: error
   blocking: true
-  description: the run quarantined at most 1% of the lines it read (a warning above 0.3%)
+  description: >-
+    the run quarantined at most 1% of the lines it read, or fewer than 3 (a warning above 0.3%)
 
 - id: S-SCH-03
   layer: silver

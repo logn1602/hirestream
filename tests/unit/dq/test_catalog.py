@@ -483,6 +483,26 @@ def test_a_run_quarantining_over_1_percent_fails(
     assert judge(lake, spec, "p9") == ("pass", None)  # no run with the gate's id: nothing to judge
 
 
+@pytest.mark.parametrize(
+    ("lines", "quarantined", "status"),
+    [
+        (17, 1, "warn"),  # dev's quietest day: one stray line is 5.9%
+        (165, 2, "warn"),  # a median day, two stray lines
+        (165, 3, "fail"),  # three: the floor (ADR-0045)
+        (100, 3, "fail"),
+        (1000, 2, "pass"),  # a busy day: 0.2%
+    ],
+)
+def test_s_sch_02_needs_3_quarantined_lines_to_fail(
+    lake: Lake, lines: int, quarantined: int, status: str
+) -> None:
+    publish(lake, {SCHEDULING: []})
+    run_record(lake, "scheduling", "q1", _stream(lines, quarantined=quarantined))
+    found, observed = judge(lake, catalog("S-SCH-02"), "q1")
+    assert found == status
+    assert observed == pytest.approx(quarantined / lines)
+
+
 def test_s_jb_07_alerts_on_a_run_full_of_copies(lake: Lake) -> None:
     publish(lake, {BOARD: []})
     for run, duplicates in (("p1", 30), ("p2", 31), ("p3", 51)):

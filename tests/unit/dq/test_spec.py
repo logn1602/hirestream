@@ -90,6 +90,28 @@ def test_a_check_names_every_table_it_reads_once() -> None:
             {"type": "not_null", "params": {"columns": ["event_id"], "measure": "share"}},
             "measure must be one of .'count', 'rate'.",
         ),
+        (
+            {"type": "reconciliation", "params": {"sql": "SELECT 1", "min_left_to_fail": 3}},
+            "min_left_to_fail is a positive floor under a fail line",
+        ),
+        (
+            {
+                "type": "reconciliation",
+                "params": {"sql": "SELECT 1", "fail": 1, "min_left_to_fail": 0},
+            },
+            "min_left_to_fail is a positive floor under a fail line",
+        ),
+        (
+            {
+                "type": "reconciliation",
+                "params": {"sql": "SELECT 1", "fail": 1, "min_left_to_fail": True},
+            },
+            "min_left_to_fail must be a number",
+        ),
+        (
+            {"type": "unique", "params": {"columns": ["event_id"], "min_left_to_fail": 3}},
+            "unique takes no min_left_to_fail",
+        ),
     ],
 )
 def test_a_check_its_type_cant_run_is_refused(changes: dict[str, Any], message: str) -> None:

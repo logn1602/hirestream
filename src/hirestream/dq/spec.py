@@ -24,7 +24,9 @@ ID: Final = re.compile(r"^(?:[SG]-[A-Z]+|X)-[0-9]{2}$")
 
 # type -> (required params, optional params). `warn` and `fail` are thresholds. For a counting
 # type `measure: rate` divides the violations by the rows checked, or by the rows `among`
-# selects; a reconciliation compares each row's `left` with its `right` (GAP_MEASURES).
+# selects; a reconciliation compares each row's `left` with its `right` (GAP_MEASURES), and with
+# `min_left_to_fail` only a row whose `left` reaches it can fail: a gap past `fail` on fewer
+# warns instead (S-SCH-02 on a quiet day, ADR-0045).
 PARAMS: Final[Mapping[str, tuple[frozenset[str], frozenset[str]]]] = {
     "not_null": (frozenset({"columns"}), frozenset({"sample", "measure", "warn", "fail"})),
     "unique": (frozenset({"columns"}), frozenset({"warn", "fail"})),
@@ -42,7 +44,10 @@ PARAMS: Final[Mapping[str, tuple[frozenset[str], frozenset[str]]]] = {
     "referential": (frozenset({"references"}), frozenset({"sample", "measure", "warn", "fail"})),
     "expression": (frozenset({"where", "sample"}), frozenset({"among", "measure", "warn", "fail"})),
     "cross_source": (frozenset({"sql"}), frozenset({"tables", "warn", "fail"})),
-    "reconciliation": (frozenset({"sql"}), frozenset({"measure", "tables", "warn", "fail"})),
+    "reconciliation": (
+        frozenset({"sql"}),
+        frozenset({"measure", "tables", "warn", "fail", "min_left_to_fail"}),
+    ),
 }
 TYPES: Final = tuple(PARAMS)
 COUNTING: Final = frozenset(
@@ -114,9 +119,11 @@ class CheckSpec:
 
     def _check_values(self) -> None:
         p = self.params
-        for name in ("warn", "fail", "min_mad_share"):
+        for name in ("warn", "fail", "min_mad_share", "min_left_to_fail"):
             if name in p and (isinstance(p[name], bool) or not isinstance(p[name], int | float)):
                 raise ValueError(f"{self.id}: {name} must be a number")
+        if "min_left_to_fail" in p and ("fail" not in p or p["min_left_to_fail"] <= 0):
+            raise ValueError(f"{self.id}: min_left_to_fail is a positive floor under a fail line")
         if "warn" in p and "fail" in p:
             low_is_bad = self.type == "row_count_min"
             if (p["warn"] < p["fail"]) if low_is_bad else (p["warn"] > p["fail"]):
@@ -150,6 +157,7 @@ class Outcome:
     observed: float | None
     sample: tuple[str, ...] = ()
     partition: str | None = None
+    may_fail: bool = True  # False: past the fail line only where too little to fail (ADR-0045)
 
 
 @dataclass(frozen=True)
