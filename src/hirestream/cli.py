@@ -378,15 +378,17 @@ def run_gold(
     mode: Annotated[
         str,
         typer.Option(
-            help="incremental or full. Incremental reprocesses dim_employee from the earliest "
-            "snapshot date HRIS silver rebuilt since its last build; the rest rebuild in full."
+            help="incremental or full. Incremental reprocesses what silver touched since each "
+            "table's last build: dim_employee from the earliest snapshot date HRIS rebuilt, the "
+            "touched applications, the touched job board dates; the rest rebuild in full."
         ),
     ] = "incremental",
     reprocess_days: Annotated[
         int | None,
         typer.Option(
             min=0,
-            help="Trailing snapshot days dim_employee always reprocesses (SPEC §10.5). "
+            help="Trailing days an incremental run always reprocesses (SPEC §10.5): "
+            "dim_employee's snapshots, the pipeline's applications, the job board's dates. "
             "Default: config/pipeline/.",
         ),
     ] = None,
@@ -396,8 +398,8 @@ def run_gold(
     ] = None,
     run_id: Annotated[str | None, typer.Option(help="Default: <UTC time>-gold-<4 hex>.")] = None,
 ) -> None:
-    """Build gold tables from silver (SPEC §10, ADR-0025, ADR-0026). Settings come from
-    config/pipeline/."""
+    """Build gold tables from silver (SPEC §10, ADR-0025 to ADR-0029, ADR-0038). Settings come
+    from config/pipeline/."""
     moment = _as_of(as_of)
     # Spark is imported here, not at the top, so `generate` never pays for it.
     from hirestream.config import PipelineConfigError, load_pipeline_config
