@@ -25,8 +25,10 @@ from hirestream.generator.sinks import STREAM_PREFIXES
 from hirestream.generator.world import build_world
 
 RUNS_DIR = "_runs"
-# Source data a backfill owns; it is replaced as a whole, never mixed across runs (ADR-0005 §7).
-GENERATED_PREFIXES: tuple[Path, ...] = (HRIS_PREFIX, *STREAM_PREFIXES)
+# What a backfill owns: replaced as a whole, never mixed across runs (ADR-0005 §7). The run
+# folders too: a manifest and ground truth describe the data they came with, and gold reads the
+# window from the lake's one run (ADR-0025, ADR-0037).
+GENERATED_PREFIXES: tuple[Path, ...] = (HRIS_PREFIX, *STREAM_PREFIXES, Path(RUNS_DIR))
 
 
 @dataclass(frozen=True)

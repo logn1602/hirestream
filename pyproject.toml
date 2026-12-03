@@ -75,6 +75,7 @@ markers = [
     "slow: long-running tests, excluded from the default run",
     "integration: needs a Postgres at HIRESTREAM_TEST_ATS_DSN; skipped when it is unset",
     "full: reads a full-preset lake at HIRESTREAM_FULL_LAKE; skipped when it is unset",
+    "e2e: the whole pipeline through the CLI (make e2e); needs HIRESTREAM_TEST_ATS_DSN",
 ]
 
 [tool.coverage.run]
@@ -82,6 +83,6 @@ source = ["hirestream"]
 branch = true
 
 [tool.coverage.report]
-# Report only for now; the 85% gate (fail_under) is enforced from T2.15.
+fail_under = 85  # SPEC §20: on src/hirestream, enforced from T2.15
 show_missing = true
 skip_empty = true

@@ -55,6 +55,9 @@
   only once recorded, and loading by record keeps each attempt exactly once.
 
 ## Consequences
+- **Amended by ADR-0037 (2026-12-02):** the warehouse gate copies every recorded attempt the
+  warehouse lacks into `ops.dq_results` itself, its own included, once its alerts are out, so
+  its result no longer waits for the next run's load.
 - The DAG's `dq_warehouse` task (T3.2) runs `hirestream dq run --layer warehouse` with the run's
   id, as do the other gates.
 - M11 and the Pipeline Health dashboard (T2.13, T2.14) read `ops.dq_results` and

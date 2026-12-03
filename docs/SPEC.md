@@ -174,7 +174,7 @@ hirestream ingest ats
 hirestream ingest hris --date YYYY-MM-DD
 hirestream run silver --source {scheduling,jobboard,ats,hris} [--mode {incremental,bulk}]
 hirestream run gold [--tables ...] [--reprocess-days 7] [--mode {incremental,full}]
-hirestream run pipeline --date YYYY-MM-DD          # full daily chain, local
+hirestream run pipeline [--date YYYY-MM-DD] [--mode {incremental,bulk}]   # full daily chain, local; ADR-0037
 hirestream dq run --layer {silver,gold,warehouse} --run-id ...
 hirestream load --target postgres [--tables ...]
 hirestream metrics check-ground-truth --run-id ...
@@ -547,7 +547,7 @@ Every resource is tagged `project=hirestream`, `owner=logn1602`, `env=demo`. `Re
 Cost rules: every billable action goes through `hirestream cloud …`; a written estimate in COST.md precedes the first deploy; every cloud session ends with destroy, and the actual cost from Cost Explorer is logged the next day.
 
 ## 17. CI/CD
-- `ci.yml` (pull requests and pushes to main): `lint` (ruff check, ruff format --check, mypy); `test` (pytest `-m "not slow"` with coverage on Java 17); `e2e-tiny` (generator tiny → full local pipeline against a Postgres service container → DQ → ground-truth checks; budget ≤ 10 min); `secrets` (gitleaks); `infra` (`cdk synth`, from Phase 4).
+- `ci.yml` (pull requests and pushes to main): `lint` (ruff check, ruff format --check, mypy); `test` (pytest `-m "not slow and not e2e"` with coverage on Java 17; ADR-0037); `e2e-tiny` (generator tiny → full local pipeline against a Postgres service container → DQ → ground-truth checks; budget ≤ 10 min); `secrets` (gitleaks); `infra` (`cdk synth`, from Phase 4).
 - `deploy.yml` and `destroy.yml`: `workflow_dispatch` only; GitHub Environment `aws-demo` with Shubh as the required reviewer; `permissions: id-token: write, contents: read`; `aws-actions/configure-aws-credentials` with the OIDC role (ARN in a repository variable, not hard-coded).
 - `main` ruleset: require a pull request, require the status checks (lint, test, secrets, stack; add e2e-tiny in T2.15 and infra in T4.1), block force pushes and deletion, **0 required approvals** (a solo owner can't approve their own PR). Applied in T0.6 from `.github/rulesets/main.json` (see RUNBOOK → Branch protection).
 

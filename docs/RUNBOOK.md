@@ -30,14 +30,14 @@ Alert → diagnosis → fix. Every DQ alert links to an anchor here. Anchors use
 | Preset | HRIS files | Stream parts | On disk | Time (WSL2) |
 |---|---|---|---|---|
 | tiny | 89 | ≈ 3,600 | ≈ 40 MB | ≈ 10 s |
-| dev | 364 | ≈ 17,000 | ≈ 260 MB | 1–2 min |
-| full | 545 | ≈ 26,300 | ≈ 2.0 GB, plus 363 MB in ats-db | 14–35 min (the ATS load ≈ 1 min), peak ≈ 1.3 GiB (T1.11) |
+| dev | 364 | ≈ 17,000 | ≈ 260 MB | 1 to 2 min |
+| full | 545 | ≈ 26,300 | ≈ 2.0 GB, plus 363 MB in ats-db | 14 to 35 min (the ATS load ≈ 1 min), peak ≈ 1.3 GiB (T1.11) |
 
 Use tiny or dev for day-to-day work. On WSL2, creating one folder per hour per stream source is
 slow and erratic on its virtual disk (NOTES, 2026-10-07).
 
 - **Full's time varies.** The run is CPU-bound, but this WSL2 VM doesn't always get the CPU: the
-  same days took 1.7 s each in one run and 4–6 s in the next (NOTES, 2026-10-08).
+  same days took 1.7 s each in one run and 4 to 6 s in the next (NOTES, 2026-10-08).
   - **The report's runtime:** the process's monotonic clock.
   - **`/usr/bin/time` wall time:** can be longer, when the VM stalls and its clock is resynced.
   - **To compare two full runs:** use CPU time (`/usr/bin/time -v`), and expect even that to
@@ -135,8 +135,8 @@ After a full backfill, run `HIRESTREAM_FULL_LAKE=<lake root> uv run pytest -m fu
 ## Branch protection
 `main` is protected by the repository ruleset `protect-main`, versioned in
 `.github/rulesets/main.json`: pull request required (0 approvals, merge commits only), required
-checks `lint`, `test`, `secrets`, `stack` from GitHub Actions, no force pushes, no deletion, no
-bypass actors.
+checks `lint`, `test`, `secrets`, `stack` and `e2e-tiny` (from T2.15) from GitHub Actions, no
+force pushes, no deletion, no bypass actors.
 
 - **Show what applies to main:** `gh api repos/logn1602/hirestream/rules/branches/main`
 - **Find the ruleset id:** `gh api repos/logn1602/hirestream/rulesets --jq '.[] | "\(.id) \(.name)"'`
@@ -148,11 +148,104 @@ bypass actors.
 **Symptom:** every PR shows a check as "Expected", with "Waiting for status to be reported", and can't merge.
 **Cause:** a CI job was renamed or removed, so the required check name never reports.
 **Fix:** rename a job in `ci.yml` and the context in `main.json` in the same PR, then reapply the
-ruleset once it merges. Adding a required check (e.g. `e2e-tiny` in T2.15, `infra` in T4.1) follows
-the same path and needs Shubh's approval.
+ruleset once it merges. Adding a required check (`e2e-tiny` in T2.15, `infra` in T4.1) follows the
+same path and needs Shubh's approval.
 
 ## Pipeline runs
 <!-- Rerunning a day, backfill, reading ops.pipeline_runs (T3.2, T3.3). -->
+
+### The whole pipeline (T2.15; ADR-0037)
+One command runs the daily chain for a day, each step in a process of its own and all under one
+run id: the ATS extract, silver for each source, the silver gate, gold, the gold gate, the load,
+the warehouse gate and the metrics views.
+
+- **From nothing, at dev** (the stack up, `.env` filled in):
+
+  ```bash
+  make pipeline PRESET=dev   # SEED=N for another seed
+  ```
+
+  It replaces the lake's source data and the ats-db with a new backfill, runs the chain in bulk
+  mode, then checks the warehouse against the backfill's ground truth (Metrics, below). Then
+  `make dashboards` shows the result.
+- **One day:**
+
+  ```bash
+  uv run --env-file .env hirestream run pipeline --date 2025-12-31 [--mode bulk] [--run-id R]
+  ```
+
+  - The run is as of the next midnight (UTC), so the gates judge that day. Without `--date`, the
+    day is the last one the lake's generator run simulated.
+  - `--mode bulk` rebuilds everything: a new ATS baseline, each silver source from all of its
+    bronze, gold in full, every warehouse table replaced. Use it for a freshly backfilled lake's
+    first run: incremental silver takes only what arrived in the 48 hours before the run.
+- **What it prints:** each step's command (`== silver-hris: hirestream run silver ...`), the
+  step's own output, its outcome (`== silver-hris: ok in 28.8 s`), then a table of every step.
+- **"run pipeline: dq-silver failed; not run: gold, ..."** (exit 1): a step failed, and nothing
+  after it ran. A gate that fails prints its alerts above the table (and sends them to Slack).
+  Find the check under DQ alerts, fix the cause, and run the pipeline again: each step is
+  idempotent, so what already ran builds the same tables again.
+- **"pass --date: ... holds a, b"** (or "holds none"): the lake holds several generator runs, or
+  none. Name the day, or regenerate (`--overwrite` replaces earlier runs' folders too).
+
+### End to end (T2.15; ADR-0037)
+`tests/e2e/test_pipeline.py` runs `generate backfill`, `run pipeline --mode bulk` and
+`metrics check-ground-truth` through the CLI, in a temporary lake and two throwaway databases. It
+requires every step and gate to pass, no gold table to be empty, and the ATS and job board counts
+to match the ground truth exactly.
+
+- **CI:** the `e2e-tiny` job runs it at tiny on every pull request against a Postgres service,
+  within 10 minutes. It is a required check on main.
+- **Locally:** it needs a Postgres server it may create and drop databases on, like the
+  integration tests (`HIRESTREAM_TEST_ATS_DSN`, ADR-0009). The stack's ats-db server will do: the
+  test makes databases of its own beside `ats` and drops them afterwards.
+
+  ```bash
+  HIRESTREAM_TEST_ATS_DSN=postgresql://<ATS_DB_USER>:<ATS_DB_PASSWORD>@localhost:15432/postgres make e2e
+  ```
+
+  `PRESET=dev` runs the slow dev variant. Without the variable, `make e2e` stops and says so.
+- **A failure** names the command that failed, with its exit code and its whole output. To look
+  at the lake it left, run `make smoke PRESET=tiny` with `--keep-lake` (Smoke run, below).
+
+### Smoke run (T2.15; ADR-0037)
+The whole pipeline on one preset, every Spark job on Spark's default 1 GB driver heap, each step
+measured. Small test inputs can't show a job running out of memory (HRIS silver did at dev and
+full, ADR-0023), so this runs at dev as work goes on and at full once per phase.
+
+```bash
+make smoke PRESET=dev   # = uv run --env-file .env hirestream run smoke --preset dev
+```
+
+- **What it touches:** a lake of its own under `data/smoke/<run id>/` with a random PII salt, and
+  two throwaway databases (`hs_smoke_<token>_ats`, `hs_smoke_<token>_wh`) on the stack's ATS and
+  warehouse servers, dropped at the end whatever happens. The stack's `ats` and `warehouse`
+  databases and `data/lake` are never touched, and no alert goes to Slack.
+- **What it runs:** the generator, the chain in bulk mode with gold split into a step per table,
+  then the ground-truth check.
+- **The report** (`data/smoke/<run id>/report.md`, and `report.json`), per step:
+  - `time`, and `peak RSS`: the step's processes together, Python and the JVM, sampled every half
+    second;
+  - `heap max`: the driver's maximum heap, 1,024 MiB by default;
+  - `after GC`: the most the heap held after a young, mixed or full collection. It includes the
+    old generation's garbage until a mixed collection takes it;
+  - `after old GC`: the most after a mixed or full collection, close to the live data;
+  - `full GCs`: a full collection means G1 ran out of room to copy, so the job is at its limit.
+  - The GC logs are under `gc/<step>/`. The driver's is the one with the 1 GB maximum; the other
+    is spark-submit's launcher.
+- **When a job comes close** (a full GC, `after old GC` above about 700 MiB, or an
+  `OutOfMemoryError`): change the job's plan, as ADR-0023 did for HRIS silver. Never raise the
+  driver's memory to fix it. The smoke refuses to run while `config/pipeline` sets
+  `spark.driver_memory`, since it would no longer measure the default.
+- **A failed step** stops it: the report says "stopped: a step failed", and the step's output is
+  above the table. `--keep-lake` keeps the lake to inspect (several GB at full).
+- **Killed hard** (`kill -9`, a crash), it can leave its databases behind. List and drop them:
+
+  ```bash
+  docker compose -f docker/docker-compose.yml --env-file .env exec ats-db \
+    psql -U <ATS_DB_USER> -d postgres -c '\l hs_smoke_*'
+  # then, for each: DROP DATABASE <name> WITH (FORCE);  (warehouse-db likewise)
+  ```
 
 ### Versioned silver tables (ADR-0024)
 Each source's silver tables, quarantine and manifest records live in version folders, and a
@@ -429,8 +522,10 @@ with pyarrow, so it needs no Spark and no salt, only the lake and the warehouse'
 - **"no warehouse configured":** set the keys in `.env` (`.env.example` lists them) and run with
   `--env-file .env`, or set `HIRESTREAM_WAREHOUSE_DSN`.
 - **DQ results:** each load also copies every DQ attempt the lake recorded and the warehouse
-  lacks into `ops.dq_results` ("dq results: N attempts loaded"). A gate's result arrives at the
-  next load.
+  lacks into `ops.dq_results` ("dq results: N attempts loaded"), so the silver and gold gates'
+  results arrive with the load that follows them. The warehouse gate, which runs after the load,
+  copies them itself once its alerts are out ("dq results: N attempts copied to the warehouse",
+  ADR-0037). If it can't, it exits 1 and the next load brings them in.
 - **State in the warehouse:**
   - `ops.load_state`: per table and partition, the gold version and the fingerprint of the
     files loaded;
@@ -518,6 +613,8 @@ Metabase's HireStream WBR and Pipeline Health dashboards, built over the `metric
 
      Pipeline Health fits in `--window-size=1600,1400`. Google Chrome takes the same flags.
   3. Look at each image before committing it.
+  4. Turn public sharing off again, in Metabase's admin settings (Public sharing): the bootstrap
+     turns it on and never off. The links then answer HTTP 400.
 
 ### PII salt (ADR-0022)
 `HIRESTREAM_PII_SALT` keys every `email_hash`. Set it once per lake and never change it.

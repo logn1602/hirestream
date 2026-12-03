@@ -220,8 +220,9 @@ def test_the_load_command_says_what_it_did(
 def test_the_warehouse_gate_and_its_results_reach_the_warehouse(
     tmp_path: Path, fresh_db: str, monkeypatch: pytest.MonkeyPatch, spark: Any
 ) -> None:
-    """X-04 counts the warehouse against gold's Parquet, and the next load brings its result
-    into ops.dq_results (ADR-0033)."""
+    """X-04 counts the warehouse against gold's Parquet (ADR-0033), and the gate copies its own
+    result into ops.dq_results, a failure included, so the next load has none to bring
+    (ADR-0037)."""
     from hirestream.cli import app
     from hirestream.config import PipelineConfig, SparkConfig
     from hirestream.transforms import gold
@@ -248,8 +249,9 @@ def test_the_warehouse_gate_and_its_results_reach_the_warehouse(
     passed = runner.invoke(app, [*gate, "w1"])
     assert passed.exit_code == 0, passed.output
     assert "X-04 warehouse.counts: pass 0 (threshold 0)" in plain(passed.output)
+    assert "dq results: 1 attempt copied to the warehouse" in plain(passed.output)
     second = runner.invoke(app, ["load", "--run-id", "l2"])
-    assert "dq results: 1 attempt loaded" in plain(second.output)
+    assert "dq results: 0 attempts loaded" in plain(second.output)
     with psycopg.connect(fresh_db, autocommit=True) as conn:
         found = select(
             conn, "SELECT run_id, layer, check_id, status, observed_value FROM ops.dq_results"
@@ -259,5 +261,7 @@ def test_the_warehouse_gate_and_its_results_reach_the_warehouse(
     failed = runner.invoke(app, [*gate, "w2"])
     assert failed.exit_code == 1
     assert "X-04 warehouse.counts: fail 1 (threshold 0)" in plain(failed.output)
-    third = runner.invoke(app, ["load", "--run-id", "l3"])
-    assert "dq results: 1 attempt loaded" in plain(third.output)  # w2's, failure included
+    assert "dq results: 1 attempt copied to the warehouse" in plain(failed.output)
+    with psycopg.connect(fresh_db, autocommit=True) as conn:
+        statuses = select(conn, "SELECT run_id, status FROM ops.dq_results ORDER BY run_id")
+    assert statuses == [("w1", "pass"), ("w2", "fail")]

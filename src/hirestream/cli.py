@@ -22,7 +22,8 @@ from hirestream.generator.world import WorldBuildError
 if TYPE_CHECKING:  # Spark modules are imported inside the commands that use them
     from hirestream.dq.runner import DqRun
     from hirestream.dq.spec import Layer
-    from hirestream.transforms.common.lake import Lake
+    from hirestream.pipeline import Step, StepResult
+    from hirestream.transforms.common.lake import Lake, LakePaths
     from hirestream.transforms.common.lineage import RunContext
     from hirestream.transforms.common.manifest import Mode
     from hirestream.transforms.common.pii import PiiKey
@@ -509,6 +510,161 @@ def run_gold(
         )
 
 
+@run_app.command("pipeline")
+def run_pipeline(
+    day: Annotated[
+        str | None,
+        typer.Option(
+            "--date",
+            help="The day to run for, YYYY-MM-DD: the gates' logical date. Default: the last "
+            "day of the lake's generator run.",
+        ),
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option(
+            help="incremental: what is new since the last run; bulk: rebuild everything, for a "
+            "freshly backfilled lake's first run."
+        ),
+    ] = "incremental",
+    run_id: Annotated[
+        str | None, typer.Option(help="Every step's run id. Default: <UTC time>-pipeline-<4 hex>.")
+    ] = None,
+) -> None:
+    """Run the daily chain (SPEC §5.3, §15; ADR-0037), each step in a process of its own: the
+    ATS extract, silver for every source, the silver gate, gold, the gold gate, the load, the
+    warehouse gate and the metrics views. Stops at the first step that fails, so a blocking DQ
+    failure stops what comes after its gate. Needs the stack's databases and the PII salt (`uv
+    run --env-file .env`)."""
+    from hirestream import pipeline
+    from hirestream.config import PipelineConfigError, load_pipeline_config
+
+    if mode not in pipeline.MODES:
+        raise typer.BadParameter(f"choose from {', '.join(pipeline.MODES)}", param_hint="--mode")
+    if day is not None:
+        try:
+            when = date.fromisoformat(day)
+        except ValueError as exc:
+            raise typer.BadParameter(
+                f"not a YYYY-MM-DD date: {day!r}", param_hint="--date"
+            ) from exc
+    else:
+        try:
+            root = load_pipeline_config().lake_paths().root
+        except PipelineConfigError as exc:
+            raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
+        if not root.startswith("file:"):
+            raise typer.BadParameter(
+                f"the lake {root} isn't local: pass a date", param_hint="--date"
+            )
+        try:
+            when = pipeline.window_end(Path(root.removeprefix("file:")))
+        except pipeline.PipelineError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--date") from exc
+    started = datetime.now(UTC)
+    rid = run_id or f"{started:%Y%m%dT%H%M%SZ}-pipeline-{secrets.token_hex(2)}"
+    chain = pipeline.steps(when, cast("pipeline.Mode", mode), rid)
+    typer.echo(f"run_id={rid} date={when} as_of={_iso(pipeline.as_of(when))} mode={mode}")
+    results = pipeline.run(
+        chain, os.environ, execute=_execute, on_start=_step_started, on_end=_step_ended
+    )
+    typer.echo("")
+    for line in pipeline.table(results):
+        typer.echo(line)
+    if failed := [r for r in results if not r.ok]:
+        skipped = [s.name for s in chain[len(results) :]]
+        after = f"; not run: {', '.join(skipped)}" if skipped else ""
+        typer.echo(f"run pipeline: {failed[0].step.name} failed{after}", err=True)
+        raise typer.Exit(code=1)
+
+
+@run_app.command("smoke")
+def run_smoke(
+    preset: Annotated[str, typer.Option(help="Preset from the config: tiny, dev, or full.")],
+    seed: Annotated[int | None, typer.Option(min=0, help="Overrides meta.seed.")] = None,
+    work_dir: Annotated[
+        Path, typer.Option(help="Each smoke run's folder goes here: its lake, GC logs, report.")
+    ] = Path("data/smoke"),
+    keep_lake: Annotated[
+        bool, typer.Option("--keep-lake", help="Keep the lake afterwards (full: several GB).")
+    ] = False,
+    config: Annotated[
+        Path, typer.Option(exists=True, dir_okay=False, help="Generator config.")
+    ] = DEFAULT_CONFIG,
+) -> None:
+    """Run the whole pipeline on a preset in a lake and databases of its own, every Spark job on
+    the default 1 GB heap, and report each step's time, peak RSS and heap (ADR-0037). Creates
+    two throwaway databases, on the ATS's server and the warehouse's (`uv run --env-file .env`),
+    and drops them afterwards; the stack's own databases aren't touched."""
+    from hirestream import pipeline, smoke
+    from hirestream.config import PipelineConfigError, load_pipeline_config
+    from hirestream.transforms import gold
+    from hirestream.warehouse import connect
+
+    if preset not in (names := preset_names(config)):
+        raise typer.BadParameter(f"choose from {names}", param_hint="--preset")
+    try:
+        memory = load_pipeline_config().spark.driver_memory
+    except PipelineConfigError as exc:
+        raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
+    if memory is not None:
+        raise typer.BadParameter(
+            f"the smoke measures Spark's default 1 GB heap, but config/pipeline sets "
+            f"spark.driver_memory: {memory}; unset it",
+            param_hint="config/pipeline",
+        )
+    ats_server, warehouse_server = resolve_ats_dsn(), connect.resolve_dsn()
+    if ats_server is None or warehouse_server is None:
+        typer.echo(
+            "run smoke: needs the ATS and warehouse servers: set the ATS_DB_* and WAREHOUSE_DB_* "
+            "keys in .env and run with `uv run --env-file .env`",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    day = load_config(config, preset).window.sim_end
+    typer.echo(f"smoke: preset={preset} date={day}, gold split by table, measured")
+    done = smoke.run_smoke(
+        preset,
+        day,
+        list(gold.TABLES),
+        config=config,
+        seed=seed,
+        work_dir=work_dir,
+        keep=keep_lake,
+        ats_server=ats_server,
+        warehouse_server=warehouse_server,
+        environ=os.environ,
+        on_start=_step_started,
+        on_end=_step_ended,
+        execute=_execute,
+    )
+    typer.echo("")
+    for line in pipeline.table(done.results, measured=True):
+        typer.echo(line)
+    typer.echo(f"report={done.folder / 'report.md'}")
+    if done.lake is not None:
+        typer.echo(f"lake={done.lake}")
+    if not done.ok:
+        typer.echo(f"run smoke: {done.results[-1].step.name} failed", err=True)
+        raise typer.Exit(code=1)
+
+
+def _execute(step: Step, env: Mapping[str, str]) -> tuple[int, float | None]:
+    """The pipeline's step runner, looked up when called, so tests can replace it."""
+    from hirestream import pipeline
+
+    return pipeline.execute(step, env)
+
+
+def _step_started(step: Step) -> None:
+    typer.echo(f"== {step.name}: {step.shown()}")
+
+
+def _step_ended(result: StepResult) -> None:
+    outcome = "ok" if result.ok else f"failed (exit {result.exit_code})"
+    typer.echo(f"== {result.step.name}: {outcome} in {result.seconds:.1f} s")
+
+
 @app.command("load")
 def load_warehouse(
     target: Annotated[
@@ -766,7 +922,8 @@ def dq_run(
         specs = tuple(s for s in specs if s.id in wanted)
     started = datetime.now(UTC)
     rid = run_id or f"{started:%Y%m%dT%H%M%SZ}-dq-{secrets.token_hex(2)}"
-    counts = _warehouse_counts() if layer == "warehouse" else None
+    dsn = _warehouse_dsn() if layer == "warehouse" else None
+    counts = None if dsn is None else _warehouse_counts(dsn)
     spark = build_spark_session(config.spark_settings(app_name=f"dq-{layer}"))
     lake = Lake(spark, config.lake_paths())
     provided = {}
@@ -809,6 +966,9 @@ def dq_run(
     ]
     for problem in [*problems, *alerts.send(found, to)]:
         typer.echo(f"dq run: {problem}", err=True)
+    # The last gate of a run publishes its results without waiting for a load. It does so after
+    # the alerts, so a warehouse that can't take them doesn't silence a failed check.
+    copied = dsn is None or _copy_dq_results(dsn, config.lake_paths())
     if blocked := result.blocked:
         names = ", ".join(f"{r.spec.id} ({r.spec.table})" for r in blocked)
         typer.echo(
@@ -817,14 +977,13 @@ def dq_run(
             err=True,
         )
         raise typer.Exit(code=1)
+    if not copied:
+        raise typer.Exit(code=1)
 
 
-def _warehouse_counts() -> dict[str, int | None]:
-    """Each gold table's rows in the warehouse, for X-04; exits 1 without a warehouse."""
-    import psycopg
-
-    from hirestream.transforms import gold
-    from hirestream.warehouse import connect, load
+def _warehouse_dsn() -> str:
+    """The warehouse the warehouse gate checks; exits 1 without one."""
+    from hirestream.warehouse import connect
 
     dsn = connect.resolve_dsn()
     if dsn is None:
@@ -834,12 +993,48 @@ def _warehouse_counts() -> dict[str, int | None]:
             err=True,
         )
         raise typer.Exit(code=1)
+    return dsn
+
+
+def _warehouse_counts(dsn: str) -> dict[str, int | None]:
+    """Each gold table's rows in the warehouse, for X-04."""
+    import psycopg
+
+    from hirestream.transforms import gold
+    from hirestream.warehouse import load
+
     try:
         with psycopg.connect(dsn, autocommit=True) as conn:
             return load.table_counts(conn, gold.TABLES)
     except psycopg.Error as exc:
         typer.echo(f"dq run: {exc}", err=True)
         raise typer.Exit(code=1) from exc
+
+
+def _copy_dq_results(dsn: str, paths: LakePaths) -> bool:
+    """Every recorded DQ attempt the warehouse lacks, this gate's included, into
+    `ops.dq_results` (ADR-0037): the warehouse gate runs after the load, which would otherwise
+    bring its result in only at the next run's load. False, said on stderr, when they can't be
+    copied: they stay in the lake for the next load."""
+    import psycopg
+
+    from hirestream.warehouse import load
+    from hirestream.warehouse.gold_files import GoldFilesError, LocalLake
+
+    try:
+        lake = LocalLake.at(paths)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            load.apply_ddl(conn)  # ops.dq_results exists even in a warehouse never loaded
+            copied = load.load_dq_results(conn, lake)
+    except (GoldFilesError, load.LoadError, psycopg.Error) as exc:
+        typer.echo(
+            f"dq run: the results stay in the lake, not copied to the warehouse: {exc}", err=True
+        )
+        return False
+    typer.echo(
+        f"dq results: {copied:,} attempt{'' if copied == 1 else 's'} copied to the warehouse"
+    )
+    return True
 
 
 def _dq_report(result: DqRun) -> None:

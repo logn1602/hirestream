@@ -182,6 +182,21 @@ def test_overwrite_replaces_generated_data(tmp_path: Path, quiet_config: Path) -
     assert len([f for f in files if f.path.startswith("bronze/hris/")]) == 89
 
 
+def test_overwrite_replaces_earlier_runs_too(tmp_path: Path, quiet_config: Path) -> None:
+    """A run folder describes the data it came with, and gold reads the window from the lake's
+    one run (ADR-0025), so replacing the data replaces the run before it (ADR-0037)."""
+    old = tmp_path / "_runs" / "old" / "manifest.json"
+    old.parent.mkdir(parents=True)
+    old.write_text("{}")
+    refused, out = _backfill(tmp_path, "--preset", "tiny", "--run-id", "new", config=quiet_config)
+    assert refused == 2 and "_runs already holds generated data" in plain(out) and old.exists()
+    code, out = _backfill(
+        tmp_path, "--preset", "tiny", "--overwrite", "--run-id", "new", config=quiet_config
+    )
+    assert code == 0, out
+    assert sorted(p.name for p in (tmp_path / "_runs").iterdir()) == ["new"]
+
+
 def test_lake_root_defaults_to_env_var(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quiet_config: Path
 ) -> None:
@@ -689,6 +704,24 @@ def test_dq_run_needs_a_warehouse_to_check_it(
     result = runner.invoke(app, ["dq", "run", "--layer", "warehouse"])
     assert result.exit_code == 1
     assert "dq run: no warehouse configured: set HIRESTREAM_WAREHOUSE_DSN" in plain(result.output)
+
+
+@pytest.mark.parametrize(
+    ("root", "dsn"),
+    [
+        ("s3a://bucket/lake", "dbname=unused"),  # not a local lake
+        (None, "host=127.0.0.1 port=1 dbname=x connect_timeout=2"),  # nothing listens there
+    ],
+)
+def test_dq_results_the_warehouse_cant_take_stay_in_the_lake(
+    root: str | None, dsn: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The warehouse gate copies its results after sending its alerts; when the copy fails,
+    the gate exits 1 and the next load brings them in (ADR-0037)."""
+    paths = LakePaths.from_root(root or tmp_path)
+    assert cli._copy_dq_results(dsn, paths) is False
+    err = capsys.readouterr().err
+    assert "dq run: the results stay in the lake, not copied to the warehouse" in err
 
 
 def test_check_ground_truth_needs_one_run_and_a_warehouse(

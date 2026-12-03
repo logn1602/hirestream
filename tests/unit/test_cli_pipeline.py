@@ -1,0 +1,193 @@
+"""`hirestream run pipeline` and `run smoke` (ADR-0037), with the steps faked: what each runs,
+in what order, and how it stops. The e2e test runs them for real (tests/e2e)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+from hirestream.cli import app
+from hirestream.config import PipelineConfig, SparkConfig
+from hirestream.pipeline import Step
+from tests.cli import cli_runner, plain
+
+runner = cli_runner()
+CONFIG = Path(__file__).parents[2] / "config" / "generator" / "base.yaml"
+
+
+class Steps:
+    def __init__(self, fail: str | None = None) -> None:
+        self.fail = fail
+        self.ran: list[Step] = []
+
+    def __call__(self, step: Step, env: Mapping[str, str]) -> tuple[int, float | None]:
+        self.ran.append(step)
+        return (1 if step.name == self.fail else 0), 80.0
+
+
+@pytest.fixture
+def lake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A lake holding one generator run that ends on 2025-12-31."""
+    root = tmp_path / "lake"
+    run = root / "_runs" / "g1"
+    run.mkdir(parents=True)
+    window = {"sim_start": "2025-01-01", "sim_end": "2025-12-31"}
+    (run / "manifest.json").write_text(json.dumps({"window": window}))
+    monkeypatch.setenv("HIRESTREAM_LAKE_ROOT", str(root))
+    return root
+
+
+def test_run_pipeline_runs_the_chain_for_the_lakes_last_day(
+    lake: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = Steps()
+    monkeypatch.setattr("hirestream.pipeline.execute", steps)
+    result = runner.invoke(app, ["run", "pipeline", "--mode", "bulk", "--run-id", "p1"])
+    assert result.exit_code == 0, result.output
+    out = plain(result.output)
+    assert "run_id=p1 date=2025-12-31 as_of=2026-01-01T00:00:00Z mode=bulk" in out
+    assert [s.name for s in steps.ran][:2] == ["ingest-ats", "silver-scheduling"]
+    assert len(steps.ran) == 11 and steps.ran[-1].name == "metrics"
+    assert (
+        "== gold: hirestream run gold --mode full --as-of 2026-01-01T00:00:00Z --run-id p1" in out
+    )
+    assert "== gold: ok in" in out and "total" in out
+
+
+def test_run_pipeline_names_its_own_run_and_takes_a_date(
+    lake: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = Steps()
+    monkeypatch.setattr("hirestream.pipeline.execute", steps)
+    result = runner.invoke(app, ["run", "pipeline", "--date", "2025-06-30"])
+    assert result.exit_code == 0, result.output
+    out = plain(result.output)
+    assert "date=2025-06-30 as_of=2025-07-01T00:00:00Z mode=incremental" in out
+    run_id = steps.ran[0].args[-1]
+    assert "-pipeline-" in run_id and all(run_id in s.args for s in steps.ran[:-1])
+
+
+def test_run_pipeline_stops_at_a_failed_gate(lake: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    steps = Steps(fail="dq-silver")
+    monkeypatch.setattr("hirestream.pipeline.execute", steps)
+    result = runner.invoke(app, ["run", "pipeline", "--run-id", "p2"])
+    assert result.exit_code == 1
+    assert steps.ran[-1].name == "dq-silver" and len(steps.ran) == 6
+    out = plain(result.output)
+    assert "== dq-silver: failed (exit 1)" in out
+    assert "run pipeline: dq-silver failed; not run: gold, dq-gold, load" in out
+
+
+def test_run_pipeline_needs_a_date_when_the_lake_has_no_single_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HIRESTREAM_LAKE_ROOT", str(tmp_path / "empty"))
+    result = runner.invoke(app, ["run", "pipeline"])
+    assert result.exit_code == 2 and "pass --date" in plain(result.output)
+
+
+def test_run_pipeline_needs_a_local_lake_for_its_default_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = PipelineConfig(env="cloud", lake_root="s3a://bucket/lake", dq_checks=Path("x"))
+    monkeypatch.setattr("hirestream.config.load_pipeline_config", lambda: config)
+    result = runner.invoke(app, ["run", "pipeline"])
+    assert result.exit_code == 2 and "isn't local: pass a date" in plain(result.output)
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--mode", "weekly"], "choose from incremental, bulk"),
+        (["--date", "31/12/2025"], "not a YYYY-MM-DD date"),
+    ],
+)
+def test_run_pipeline_rejects_bad_arguments(args: list[str], message: str) -> None:
+    result = runner.invoke(app, ["run", "pipeline", *args])
+    assert result.exit_code == 2 and message in plain(result.output)
+
+
+class Databases:
+    def __init__(self) -> None:
+        self.dropped: list[str] = []
+
+    @contextmanager
+    def __call__(self, server: str, name: str) -> Iterator[str]:
+        try:
+            yield f"dbname={name}"
+        finally:
+            self.dropped.append(name)
+
+
+@pytest.fixture
+def servers(monkeypatch: pytest.MonkeyPatch) -> Databases:
+    monkeypatch.setenv("HIRESTREAM_ATS_DSN", "dbname=ats")
+    monkeypatch.setenv("HIRESTREAM_WAREHOUSE_DSN", "dbname=warehouse")
+    dbs = Databases()
+    monkeypatch.setattr("hirestream.smoke.throwaway_database", dbs)
+    return dbs
+
+
+def test_run_smoke_measures_every_step(
+    tmp_path: Path, servers: Databases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = Steps()
+    monkeypatch.setattr("hirestream.pipeline.execute", steps)
+    args = [
+        "run",
+        "smoke",
+        "--preset",
+        "tiny",
+        "--work-dir",
+        str(tmp_path),
+        "--config",
+        str(CONFIG),
+    ]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    out = plain(result.output)
+    assert "smoke: preset=tiny date=2025-03-31, gold split by table, measured" in out
+    assert steps.ran[0].name == "generate" and steps.ran[-1].name == "ground-truth"
+    assert "gold-dim_employee" in [s.name for s in steps.ran]
+    assert "peak RSS heap max after GC after old GC full GCs" in out and "report=" in out
+    assert len(servers.dropped) == 2
+
+
+def test_run_smoke_reports_a_failed_step(
+    tmp_path: Path, servers: Databases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("hirestream.pipeline.execute", Steps(fail="silver-hris"))
+    args = ["run", "smoke", "--preset", "tiny", "--work-dir", str(tmp_path), "--keep-lake"]
+    result = runner.invoke(app, [*args, "--config", str(CONFIG)])
+    assert result.exit_code == 1
+    out = plain(result.output)
+    assert "run smoke: silver-hris failed" in out and "lake=" in out
+
+
+def test_run_smoke_measures_only_the_default_heap(
+    servers: Databases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sized = PipelineConfig(
+        env="local", lake_root="/tmp/x", dq_checks=Path("x"), spark=SparkConfig(driver_memory="2g")
+    )
+    monkeypatch.setattr("hirestream.config.load_pipeline_config", lambda: sized)
+    result = runner.invoke(app, ["run", "smoke", "--preset", "tiny", "--config", str(CONFIG)])
+    assert result.exit_code == 2
+    assert "measures Spark's default 1 GB heap, but config/pipeline sets" in plain(result.output)
+
+
+def test_run_smoke_needs_both_servers(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("HIRESTREAM_ATS_DSN", "ATS_DB_NAME", "HIRESTREAM_WAREHOUSE_DSN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("WAREHOUSE_DB_NAME", raising=False)
+    result = runner.invoke(app, ["run", "smoke", "--preset", "tiny", "--config", str(CONFIG)])
+    assert result.exit_code == 1 and "needs the ATS and warehouse servers" in plain(result.output)
+
+
+def test_run_smoke_rejects_an_unknown_preset() -> None:
+    result = runner.invoke(app, ["run", "smoke", "--preset", "huge", "--config", str(CONFIG)])
+    assert result.exit_code == 2 and "choose from" in plain(result.output)
