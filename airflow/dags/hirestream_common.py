@@ -8,12 +8,14 @@ runs one run at a time.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shlex
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from airflow.providers.standard.operators.bash import BashOperator
+from airflow.sdk.exceptions import AirflowFailException
 
 HOME = os.environ.get("HIRESTREAM_HOME", "/opt/hirestream")
 RETRIES = 2
@@ -34,6 +36,29 @@ DAG_DEFAULTS: dict[str, Any] = {
     "catchup": False,
     "tags": ["hirestream"],
 }
+
+
+def run_hash(run_id: str) -> str:
+    """Eight hex digits of a DAG run's id. A run's tasks, retries and clears included, share
+    them, and two runs don't, even after Airflow's database is reset, since Airflow's id holds
+    the moment it was triggered (ADR-0046)."""
+    return hashlib.sha256(run_id.encode()).hexdigest()[:8]
+
+
+def simulated_day(logical_date: datetime | None, form: str = "%Y-%m-%d") -> str:
+    """The simulated day a run processes: its logical date's, in UTC (ADR-0046). Airflow 3 can
+    trigger a run without one; such a run fails as its first tasks render, without retries,
+    since there is no day to process."""
+    if logical_date is None:
+        raise AirflowFailException(
+            "this DAG runs for a simulated day: trigger it with a logical date, such as "
+            "2025-03-31T00:00:00+00:00 (make airflow-daily DATE=2025-03-31)"
+        )
+    return logical_date.astimezone(UTC).strftime(form)
+
+
+# A DAG's user_defined_filters
+FILTERS: dict[str, Any] = {"run_hash": run_hash, "simulated_day": simulated_day}
 
 
 def hirestream(task_id: str, *args: str, timeout: timedelta, **kwargs: Any) -> BashOperator:

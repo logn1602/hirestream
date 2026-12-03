@@ -1,9 +1,10 @@
 # HireStream's task runner. Targets are filled in by the tasks noted below (docs/PROGRESS.md).
 .DEFAULT_GOAL := help
 .PHONY: help setup fmt lint test e2e smoke up down ps generate calibrate pipeline dashboards \
-	airflow-build airflow-test airflow-up airflow-check airflow-down
+	airflow-build airflow-test airflow-up airflow-check airflow-daily airflow-cli airflow-down
 
 PRESET ?= tiny
+MODE ?= incremental
 # Test processes (pytest-xdist): each starts its own Spark session. 0 runs in one process.
 WORKERS ?= 4
 COMPOSE := docker compose -f docker/docker-compose.yml --env-file .env
@@ -84,6 +85,16 @@ airflow-up: .env ## Start the stack and Airflow (localhost:8080) and wait until 
 
 airflow-check: ## Run hirestream_check through the scheduler and wait for it (needs make airflow-up)
 	$(AIRFLOW) exec -T airflow-scheduler bash -s hirestream_check < airflow/run-dag.sh
+
+# A simulated day, as hirestream_daily's logical date (ADR-0046). The first run on a freshly
+# generated lake takes MODE=bulk; CLEAR=1 clears that day's run and waits for it to run again.
+airflow-daily: ## Run hirestream_daily for DATE (MODE=incremental|bulk, CLEAR=1 to rerun it)
+	@test -n "$(DATE)" || { echo "make airflow-daily needs DATE=YYYY-MM-DD, a simulated day" >&2; exit 1; }
+	$(AIRFLOW) exec -T airflow-scheduler bash -s hirestream_daily --date $(DATE) --timeout 3600 \
+		$(if $(CLEAR),--clear,--conf '{"mode": "$(MODE)"}') < airflow/run-dag.sh
+
+airflow-cli: ## Run hirestream ARGS inside the scheduler, as a task does (needs make airflow-up)
+	$(AIRFLOW) exec -T -w /opt/hirestream airflow-scheduler hirestream $(ARGS)
 
 airflow-down: ## Stop Airflow, leaving the stack up (its volumes are kept)
 	$(AIRFLOW) rm --stop --force $(AIRFLOW_SERVICES)

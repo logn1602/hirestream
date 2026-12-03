@@ -5,16 +5,22 @@ Runs inside the image with Airflow's own Python, which has no pytest: `make airf
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import os
+import shlex
 import shutil
 import subprocess
 import unittest
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 from airflow.dag_processing.dagbag import BundleDagBag
 from airflow.providers.standard.operators.bash import BashOperator
+from airflow.sdk.exceptions import AirflowFailException, ParamValidationError
 
 DAGS = Path(os.environ.get("AIRFLOW__CORE__DAGS_FOLDER", "/opt/airflow/dags"))
 HOME = Path(os.environ["HIRESTREAM_HOME"])
@@ -29,14 +35,18 @@ def venv_python(code: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def dag_bag() -> BundleDagBag:
+    # As the DAG processor parses them: the bundle's folder on sys.path, so a DAG file can
+    # import hirestream_common beside it.
+    return BundleDagBag(dag_folder=DAGS, bundle_path=DAGS, bundle_name="dags-folder")
+
+
 class Dags(unittest.TestCase):
     bag: BundleDagBag
 
     @classmethod
     def setUpClass(cls) -> None:
-        # As the DAG processor parses them: the bundle's folder on sys.path, so a DAG file can
-        # import hirestream_common beside it.
-        cls.bag = BundleDagBag(dag_folder=DAGS, bundle_path=DAGS, bundle_name="dags-folder")
+        cls.bag = dag_bag()
 
     def tasks(self) -> list[tuple[str, BashOperator]]:
         return [(dag.dag_id, task) for dag in self.bag.dags.values() for task in dag.tasks]
@@ -45,7 +55,7 @@ class Dags(unittest.TestCase):
         self.assertEqual(self.bag.import_errors, {})
 
     def test_the_dags(self) -> None:
-        self.assertEqual(sorted(self.bag.dag_ids), ["hirestream_check"])
+        self.assertEqual(sorted(self.bag.dag_ids), ["hirestream_check", "hirestream_daily"])
 
     def test_a_dag_runs_one_run_at_a_time(self) -> None:
         for dag in self.bag.dags.values():
@@ -69,6 +79,112 @@ class Dags(unittest.TestCase):
                 self.assertTrue(task.bash_command.startswith("hirestream "))
                 self.assertEqual(task.cwd, str(HOME))
                 self.assertEqual(list(task.skip_on_exit_code), [])
+
+
+class Daily(unittest.TestCase):
+    """hirestream_daily (ADR-0046): the package's chain for one simulated day, a task per step."""
+
+    dag: Any
+    chain: list[str]  # the step names of `hirestream run pipeline`, in its order
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.dag = dag_bag().dags["hirestream_daily"]
+        done = venv_python(
+            "import json; from datetime import date; from hirestream import pipeline; "
+            "chain = pipeline.steps(date(2025, 3, 31), 'incremental', 'r'); "
+            "print(json.dumps([step.name for step in chain]))"
+        )
+        assert done.returncode == 0, done.stderr
+        cls.chain = json.loads(done.stdout)
+
+    def task(self, step: str) -> Any:
+        return self.dag.get_task(step.replace("-", "_"))
+
+    def render(
+        self,
+        step: str,
+        run_id: str,
+        mode: str = "bulk",
+        logical_date: datetime | None = datetime(2025, 3, 31, tzinfo=UTC),
+    ) -> list[str]:
+        context = {
+            "dag_run": SimpleNamespace(logical_date=logical_date),
+            "run_id": run_id,
+            "params": {"mode": mode},
+        }
+        template = self.dag.get_template_env().from_string(self.task(step).bash_command)
+        return shlex.split(template.render(**context))
+
+    def test_it_runs_when_triggered_for_a_day(self) -> None:
+        self.assertEqual(type(self.dag.timetable).__name__, "NullTimetable")
+
+    def test_a_task_per_step_of_the_packages_chain(self) -> None:
+        self.assertEqual(len(self.chain), 11)
+        expected = sorted(name.replace("-", "_") for name in self.chain)
+        self.assertEqual(sorted(self.dag.task_ids), expected)
+
+    def test_each_task_runs_its_step_for_the_runs_logical_date(self) -> None:
+        airflow_run = "manual__2026-12-03T23:30:00.123456+00:00"
+        ours = "daily-20250331-" + hashlib.sha256(airflow_run.encode()).hexdigest()[:8]
+        for step in self.chain:
+            with self.subTest(step=step):
+                self.assertEqual(
+                    self.render(step, airflow_run),
+                    ["hirestream", "run", "pipeline", "--date", "2025-03-31", "--mode", "bulk",
+                     "--run-id", ours, "--step", step],
+                )  # fmt: skip
+
+    def test_a_run_without_a_logical_date_fails_without_retrying(self) -> None:
+        for step in self.chain:
+            with self.subTest(step=step), self.assertRaises(AirflowFailException) as failed:
+                self.render(step, "manual__2026-12-03T23:30:00+00:00", logical_date=None)
+            self.assertIn("trigger it with a logical date", str(failed.exception))
+
+    def test_the_day_is_the_logical_dates_in_utc(self) -> None:
+        late = datetime(2025, 3, 31, 21, tzinfo=timezone(timedelta(hours=-5)))  # 02:00 UTC
+        command = self.render("gold", "r", logical_date=late)
+        self.assertEqual(command[command.index("--date") + 1], "2025-04-01")
+        self.assertTrue(command[command.index("--run-id") + 1].startswith("daily-20250401-"))
+
+    def test_a_run_keeps_its_id_and_two_runs_differ(self) -> None:
+        first = self.render("gold", "manual__2026-12-03T23:30:00+00:00")
+        again = self.render("dq-gold", "manual__2026-12-03T23:30:00+00:00")
+        other = self.render("gold", "manual__2026-12-03T23:31:00+00:00")
+        run_id = first.index("--run-id") + 1
+        self.assertEqual(first[run_id], again[run_id])
+        self.assertNotEqual(first[run_id], other[run_id])
+
+    def test_the_mode_is_incremental_unless_bulk_is_asked_for(self) -> None:
+        self.assertEqual(self.dag.params["mode"], "incremental")
+        command = self.render("load", "r", mode="incremental")
+        self.assertEqual(command[command.index("--mode") + 1], "incremental")
+        with self.assertRaises(ParamValidationError):
+            self.dag.params.get_param("mode").resolve("weekly")
+
+    def test_silver_runs_side_by_side_and_the_ats_after_its_extract(self) -> None:
+        silver = [step for step in self.chain if step.startswith("silver-")]
+        self.assertEqual(len(silver), 4)
+        for step in silver:
+            with self.subTest(step=step):
+                upstream = {"ingest_ats"} if step == "silver-ats" else set()
+                self.assertEqual(self.task(step).upstream_task_ids, upstream)
+        self.assertEqual(
+            self.task("dq-silver").upstream_task_ids, {s.replace("-", "_") for s in silver}
+        )
+
+    def test_a_gate_stops_every_step_after_it(self) -> None:
+        for i, gate in enumerate(self.chain):
+            if not gate.startswith("dq-"):
+                continue
+            with self.subTest(gate=gate):
+                after = {t.task_id for t in self.task(gate).get_flat_relatives(upstream=False)}
+                before = {t.task_id for t in self.task(gate).get_flat_relatives(upstream=True)}
+                self.assertEqual(after, {s.replace("-", "_") for s in self.chain[i + 1 :]})
+                self.assertEqual(before, {s.replace("-", "_") for s in self.chain[:i]})
+        for task in self.dag.tasks:
+            with self.subTest(task=task.task_id):
+                self.assertEqual(task.trigger_rule, "all_success")
 
 
 class Image(unittest.TestCase):
