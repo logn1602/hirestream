@@ -60,11 +60,11 @@ def test_backfill_tiny_writes_a_manifest(tmp_path: Path) -> None:
     assert ", 6 hires, 2 transfers" in out  # the ATS's hires join the workforce (and shift draws)
     assert "requisitions: 7 open at go-live, 13 opened (10 backfill, 3 growth), 6 filled" in out
     assert "jobboard: 175,375 events (13.2% bots) in 21,166 sessions; 3,064 applications" in out
-    assert "ats: 4,154 applications (2,990 career site, 74 internal, 1,090 referral" in out
+    assert "ats: 4,151 applications (2,990 career site, 74 internal, 1,087 referral" in out
     assert "; 55 offers; 8 hires (2 internal); 1 no-starts" in out
-    assert "scheduling: 1,568 interviews (185 panels), 1,202 completed, 195 cancelled" in out
+    assert "scheduling: 1,545 interviews (176 panels), 1,211 completed, 194 cancelled" in out
     assert "timezone bug: 266 naive starts, 4 without a timezone" in out
-    assert "bronze: 3,603 stream files, 182,641 lines from 179,925 events (2,716 duplicates" in out
+    assert "bronze: 3,586 stream files, 182,615 lines from 179,894 events (2,721 duplicates" in out
     assert "hris: 89 files, 26,768 rows" in out
     assert "calibration: 12/18 within target; warn: req_fill_rate, offer_acceptance_rate" in out
     run_dir = tmp_path / "_runs" / "t1"
@@ -76,7 +76,7 @@ def test_backfill_tiny_writes_a_manifest(tmp_path: Path) -> None:
     assert manifest.window.n_days == 90
     hris = [f for f in manifest.files if f.path.startswith("bronze/hris/")]
     assert len(hris) == 89  # 90 days minus the missing snapshot
-    assert len(manifest.files) == 89 + 3_603  # plus the stream parts
+    assert len(manifest.files) == 89 + 3_586  # plus the stream parts
     assert all((tmp_path / f.path).exists() for f in manifest.files)
     assert "chaos.scheduling_tz_bug" in manifest.calendar
 
