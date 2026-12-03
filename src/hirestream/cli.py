@@ -811,8 +811,10 @@ def metrics_check_ground_truth(
         raise typer.Exit(code=1)
     truth = json.loads((runs / run_id / "ground_truth.json").read_text(encoding="utf-8"))
     preset = json.loads((runs / run_id / "manifest.json").read_text(encoding="utf-8"))["preset"]
-    targets = load_config(config, preset).calibration_targets.hidden_truth_bands
+    generator = load_config(config, preset)
+    targets = generator.calibration_targets.hidden_truth_bands
     bands = {name: tuple(getattr(targets, name)) for name in ("ht1", "ht2", "ht3")}
+    long_in_role = generator.workforce.mobility_propensity.tenure_in_role_threshold_days
     dsn = connect.resolve_dsn()
     if dsn is None:
         typer.echo(
@@ -823,7 +825,7 @@ def metrics_check_ground_truth(
         raise typer.Exit(code=1)
     try:
         with psycopg.connect(dsn, autocommit=True) as conn:
-            checks = ground_truth.check(conn, truth, bands)
+            checks = ground_truth.check(conn, truth, bands, long_in_role)
     except psycopg.Error as exc:
         typer.echo(f"metrics check-ground-truth: {exc}", err=True)
         raise typer.Exit(code=1) from exc
