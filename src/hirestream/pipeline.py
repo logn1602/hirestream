@@ -1,9 +1,10 @@
 """The local pipeline: SPEC §5.3's `run pipeline`, the daily chain of §15 (ADR-0037).
 
-Every step is a `hirestream` command in a process of its own, as each will be an Airflow task
-(T3.2). They run in order under one run id, so the checks of a run judge the silver runs that
-share it (ADR-0031), and the chain stops at the first step that exits non-zero. A blocking DQ
-failure exits 1, so nothing after its gate runs: SPEC §12.1's circuit breaker.
+Every step is a `hirestream` command in a process of its own, as each is an Airflow task in
+`hirestream_daily`, which runs one step at a time through `run pipeline --step` (ADR-0046). They
+run in order under one run id, so the checks of a run judge the silver runs that share it
+(ADR-0031), and the chain stops at the first step that exits non-zero. A blocking DQ failure
+exits 1, so nothing after its gate runs: SPEC §12.1's circuit breaker.
 
 A run for day D is as of the next midnight (UTC), which makes D the gates' logical date. `bulk`
 rebuilds everything, for a freshly backfilled lake's first run: an incremental stream run lists
@@ -96,6 +97,14 @@ def steps(
     chain.append(Step("dq-warehouse", ("dq", "run", "--layer", "warehouse", *run)))
     chain.append(Step("metrics", ("metrics", "refresh"), spark=False))
     return chain
+
+
+def select(chain: Sequence[Step], name: str) -> Step:
+    """The step of `chain` called `name`: an Airflow task runs one (ADR-0046)."""
+    for step in chain:
+        if step.name == name:
+            return step
+    raise PipelineError(f"no step {name!r}: choose from {', '.join(s.name for s in chain)}")
 
 
 def window_end(lake_root: Path) -> date:

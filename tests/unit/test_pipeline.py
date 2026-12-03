@@ -101,6 +101,13 @@ def test_gold_can_be_split_by_table() -> None:
     assert names(chain).index("dq-silver") < names(chain).index("gold-dim_date")
 
 
+def test_a_step_is_selected_by_name() -> None:
+    chain = pipeline.steps(DAY, "incremental", "r1")
+    assert pipeline.select(chain, "dq-gold") is chain[7]
+    with pytest.raises(pipeline.PipelineError, match="no step 'gold-facts': choose from ingest"):
+        pipeline.select(chain, "gold-facts")
+
+
 def test_an_unknown_mode_is_refused() -> None:
     with pytest.raises(ValueError, match="mode must be one of"):
         pipeline.steps(DAY, "weekly", "r1")  # type: ignore[arg-type]

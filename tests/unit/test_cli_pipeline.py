@@ -82,6 +82,48 @@ def test_run_pipeline_stops_at_a_failed_gate(lake: Path, monkeypatch: pytest.Mon
     assert "run pipeline: dq-silver failed; not run: gold, dq-gold, load" in out
 
 
+def test_run_pipeline_runs_one_step_as_an_airflow_task_does(
+    lake: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = Steps()
+    monkeypatch.setattr("hirestream.pipeline.execute", steps)
+    args = ["run", "pipeline", "--date", "2025-03-31", "--run-id", "d1", "--step", "silver-ats"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert [s.name for s in steps.ran] == ["silver-ats"]
+    assert steps.ran[0].args == (
+        "run", "silver", "--source", "ats", "--mode", "incremental",
+        "--as-of", "2025-04-01T00:00:00Z", "--run-id", "d1",
+    )  # fmt: skip
+    assert "mode=incremental step=silver-ats" in plain(result.output)
+
+
+def test_a_failed_step_fails_the_command(lake: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    steps = Steps(fail="dq-gold")
+    monkeypatch.setattr("hirestream.pipeline.execute", steps)
+    result = runner.invoke(app, ["run", "pipeline", "--run-id", "d2", "--step", "dq-gold"])
+    assert result.exit_code == 1 and [s.name for s in steps.ran] == ["dq-gold"]
+    out = plain(result.output)
+    assert "run pipeline: dq-gold failed" in out and "not run" not in out
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--step", "gold"], "a single step needs the run's id"),
+        (["--step", "gold-facts", "--run-id", "d3"], "no step 'gold-facts': choose from"),
+    ],
+)
+def test_run_pipeline_refuses_a_step_it_cant_run(
+    lake: Path, args: list[str], message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = Steps()
+    monkeypatch.setattr("hirestream.pipeline.execute", steps)
+    result = runner.invoke(app, ["run", "pipeline", *args])
+    assert result.exit_code == 2 and message in plain(result.output)
+    assert steps.ran == []
+
+
 def test_run_pipeline_needs_a_date_when_the_lake_has_no_single_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
