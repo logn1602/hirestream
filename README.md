@@ -4,12 +4,28 @@ A data platform for the recruiting and internal-mobility systems of **Halcyon**,
 25,000-person company: multi-source event ingestion, a bronze/silver/gold lake, a Kimball
 warehouse, data-quality gates, WBR-style metrics, query tuning, and an AWS deployment via CDK.
 
-> **Status:** Phase 2, the batch pipeline, is in progress. Silver is built for the scheduling
-> service, the job board and the ATS (from an incremental extract); HRIS silver and the gold
-> model are next. See [`docs/PROGRESS.md`](docs/PROGRESS.md).
+> **Status:** Phase 2, the batch pipeline, runs end to end locally: four sources into bronze,
+> silver and gold in Spark, a Postgres warehouse behind three data-quality gates, the metrics
+> views and two Metabase dashboards, checked against the generator's ground truth on every pull
+> request. The internal-mobility check (HT3) and a full-size run close the phase; Airflow comes
+> next. See [`docs/PROGRESS.md`](docs/PROGRESS.md).
 
 - Design and requirements: [`docs/SPEC.md`](docs/SPEC.md)
 - Simulation parameters: [`config/generator/base.yaml`](config/generator/base.yaml)
+
+## Quickstart
+You need Docker, [uv](https://docs.astral.sh/uv/) and Java 17. First copy `.env.example` to `.env`
+and replace its `change-me` values: the PII salt, the database passwords and the Metabase admin.
+
+```bash
+make setup                 # the Python 3.11 environment and the git hooks
+make up                    # ats-db, warehouse-db and Metabase, in Docker
+make pipeline PRESET=dev   # a year of Halcyon through every layer, checked against the truth
+```
+
+Then `make dashboards` builds the WBR and Pipeline Health dashboards at `http://localhost:3000`.
+`PRESET=tiny` takes a couple of minutes; `full` simulates 18 months. The RUNBOOK's
+[Pipeline runs](docs/RUNBOOK.md#pipeline-runs) explains each step and what to do when one fails.
 
 ## The generator at full scale
 `hirestream generate backfill --preset full` simulates 18 months of a 25,000-person company. These
@@ -32,11 +48,11 @@ are the actuals SPEC §6.11 asks for, from seed 1602:
     12 hours wall, because the laptop slept.
   - **Same output:** all three runs wrote byte-identical files.
   - **Details:** [ADR-0017](docs/decisions/0017-full-preset-acceptance.md).
-- **Dev for comparison:** 1.5–1.8 M events in about 75 s at under 200 MiB, and 17 of 18 targets on
-  each of five seeds. HT4 at dev is an explained miss
+- **Dev for comparison:** 1.5 to 1.8 M events in about 75 s at under 200 MiB, and 17 of 18 targets
+  on each of five seeds. HT4 at dev is an explained miss
   ([ADR-0016](docs/decisions/0016-calibration-tuning-at-dev.md)).
 
-**Synthetic data — no real people.** Every person, company, and event is generated. No
+**Synthetic data, no real people.** Every person, company, and event is generated. No
 demographic or protected attributes exist anywhere in the project, by design.
 
 ## License
