@@ -36,7 +36,9 @@ Decided in ADR-0030; how to run a gate and what each alert means is in RUNBOOK, 
   counts in Postgres, since Spark code can't reach it.
 - **Results** go to `ops/dq_results/<run_id>/<layer>/<attempt>/` (SPEC §12.1's columns), then
   the record `state/dq_runs/<run_id>/<layer>/<attempt>.json` marks them complete. A retried gate
-  writes a new attempt; nothing is overwritten. The warehouse's `ops.dq_results` comes in T2.12.
+  writes a new attempt; nothing is overwritten. Each load copies the attempts the warehouse
+  lacks into `ops.dq_results`, and the warehouse gate copies its own after its alerts
+  (ADR-0033, ADR-0037), so Pipeline Health (M11) reads every gate's latest result.
 
 ## Circuit breaker
 `hirestream dq run` exits 1 when a blocking check fails, so the DAG's next task doesn't run: a
@@ -119,6 +121,18 @@ The checks in `config/dq/checks.yaml`: all of SPEC §12.2. S-JB-03 is reserved u
 
 The first failing code in this order wins (ADR-0019 §3, ADR-0020). Fields outside the quarantine
 set that are missing or can't be cast arrive as null; DQ owns them (a renamed `req_id` is COE-001).
+
+HRIS rows are checked in their own order (ADR-0023 §4). Their quarantine keeps `employee_id`, the
+source file and line, and no raw line, since it would hold a name and an email (§5):
+
+| Order | Code | Means |
+|---|---|---|
+| 1 | `MALFORMED_ROW` | the field count isn't the header's, or a quote sits outside a quoted field |
+| 2 | `MISSING_REQUIRED_FIELD` | `snapshot_date`, `employee_id` or `employment_status` is empty or absent |
+| 3 | `INVALID_ENUM` | `employment_status` isn't active, leave or terminated |
+| 4 | `UNPARSEABLE_TIMESTAMP` | a date that is present isn't `yyyy-MM-dd` |
+| 5 | `SNAPSHOT_DATE_MISMATCH` | the row's `snapshot_date` isn't its file's date |
+| after | `CONFLICTING_DUPLICATE` | the employee's copies in one file differ (decided across rows, among those that pass the rest) |
 
 Each run's `ground_truth.json` has `expected_quarantine`: the lines silver must quarantine, per
 source and reason (ADR-0014 §5, ADR-0015).
