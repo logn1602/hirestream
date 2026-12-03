@@ -1,6 +1,6 @@
 # PROGRESS: HireStream
 
-**Current phase:** 3 · **Next task:** T3.1 · **Last updated:** 2026-12-03 (T3.0b: X-03 waits two weeks)
+**Current phase:** 3 · **Next task:** T3.2 · **Last updated:** 2026-12-03 (T3.1: Airflow beside the stack)
 
 How this works: Claude Code takes the first unchecked task (or the one Shubh names), follows `CLAUDE.md`, and ticks the box inside that task's own PR. Branches are `<type>/<task-id>-<slug>`. `§N` refers to `docs/SPEC.md`.
 
@@ -78,7 +78,9 @@ Exit: dev end-to-end clean; CI e2e green; ground truth reconciles. Ask Shubh bef
 - [x] **T3.0** X-02's grace period (§12): X-02 expects an external hire in HRIS once their start is 7 days before the logical date, but the ATS records a no-start 1 to 10 days after the start (`no_start_correction_delay_days`), so a genuine no-start can still read `hired` and warn in the window's last days. It did at full in T2.18: A000431244, a no-start whose start was 9 days before the end. SPEC §12 sets the 7 days, so the fix is a SPEC change: an ADR, and Shubh's OK on it. Give the grace room for the correction, test a no-start 8 days before the logical date, and keep X-02 warning on a hire HRIS really lacks. Before T3.2 runs the gates daily.
   - Done: Shubh approved 14 days (ADR-0042, SPEC §12.2 amended). The catalog test judges a hire exactly 14 days back and skips a `hired` no-start 8 days back, and a test ties the grace to the generator's longest correction at every preset; on T2.18's kept full lake X-02 now passes
   - [x] **T3.0b** X-03 waits the same 14 days, with the same test (Shubh, 2026-12-03; ADR-0043): it also covers a move HRIS exports up to 14 days late, exactly
-- [ ] **T3.1** Airflow in compose (JRE 17 + pinned pyspark + wheel); thin DAG helpers.
+- [x] **T3.1** Airflow in compose (JRE 17 + pinned pyspark + wheel); thin DAG helpers.
+  - Done (ADR-0044): the official 3.4.0 image with Temurin 17.0.21.1 pinned by digest and hirestream's wheel in a virtualenv of its own; `docker/docker-compose.airflow.yml` joins the stack's project (LocalExecutor, two tasks at a time); BashOperator helpers with 2 retries, doubling backoff, a timeout per task and one run per DAG; `hirestream doctor` and the manual `hirestream_check` DAG; the DAG and image tests run inside the image; CI's `airflow` job always runs and skips its steps when nothing it covers changed
+  - Also, for later: making `airflow` a required check is Shubh's call; a code change reaches Airflow only in a rebuilt image (`make airflow-up` rebuilds)
 - [ ] **T3.2** `hirestream_daily` DAG with gates + idempotency test (rerun → identical outputs).
   - Also: `publish_run_summary` defines and writes `ops.pipeline_runs` (moved here from T2.12, ADR-0033).
   - Also: Shubh decides how S-SCH-02 judges a quiet day before the gates run daily: at dev, SPEC's per-run 1% line fails 16 days a year, 9 of them for one to three stray lines (ADR-0031 has the options; recommended: at least 3 quarantined lines). Every step of a run gets the DAG's run id, which the checks of a run judge by.
