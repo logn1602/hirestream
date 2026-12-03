@@ -174,7 +174,7 @@ the warehouse against the run's ground truth (ADR-0035). It exits 1 if any check
 | `ht2` | first-gate decisions and advances per channel; referral / career_site pass rate | counts exact, ratio in band |
 | `ht3` | internal applications by their employee's days in role that day, over active employee-days, long / short in role (`dim_employee.role_start_date`, ADR-0038) | in band |
 | `ht4` | M07's acceptance across the days-to-offer buckets | falls |
-| `workforce` | M09's transfers and promotions by month | exact, less the changes HRIS held back |
+| `workforce` | M09's transfers and promotions by month | less the changes HRIS held back: at least the truth's unlisted ones, at most those plus the listed ones dated that month; names each listed change gold missed (ADR-0041) |
 
 A hidden-truth check whose effect the generator itself didn't realize, as on a preset too small to
 show it, is a warning, not a failure: at tiny, acceptance doesn't fall across its 55 offers, and

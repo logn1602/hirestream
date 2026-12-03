@@ -1,6 +1,7 @@
 # ADR-0035: M09 to M11, and the warehouse checked against the ground truth
 
-- **Status:** Accepted; decision 5 replaced by ADR-0038, which checks HT3
+- **Status:** Accepted; decision 5 replaced by ADR-0038, which checks HT3; decision 4's exact
+  movements replaced by ADR-0041's bounds
 - **Date:** 2026-12-02
 - **Task:** T2.13 (T2.13b)
 
@@ -52,7 +53,8 @@
      - the job board fact against the truth's `expected_silver_events`;
      - HT2's first-gate counts per channel, which the warehouse reproduces exactly;
      - M09's transfers and promotions by month, less what HRIS held back. That one goes beyond
-       SPEC, because the truth allows it.
+       SPEC, because the truth allows it. (At full it can't be exact: ADR-0041 bounds it by the
+       changes a snapshot may not show.)
    - **Within the injected loss:** the scheduling interviews fall short of the scheduled events
      by no more than the lines chaos made unusable.
    - **Hidden truths are graded against what the data held.** In band (or falling, for HT4)

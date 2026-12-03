@@ -329,7 +329,10 @@ SPEC §10.3, with what SPEC left open decided in ADR-0026 and ADR-0038
 
 **Where gold differs from the generator's truth:** a change HRIS still held back at the window's
 end never reaches gold (ADR-0005 §6). Ground truth version 3 lists those changes, and the checks
-subtract them (ADR-0026 §9, ADR-0035).
+subtract them (ADR-0026 §9, ADR-0035). Changes that first show in the same file make one
+transition with one type, and a change in an employee's first file makes none. Ground truth
+version 5 lists each transfer or promotion that may not get a movement of its own, with why, and
+`workforce` allows gold to be short by those and no more (ADR-0041).
 
 ## Reprocessing window
 SPEC §10.5: gold rebuilds what silver touched, plus the trailing 7 days as a safety net, and facts

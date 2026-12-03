@@ -10,8 +10,10 @@
   role starts (ADR-0038), HT4 from M07. Where the generator's own realized effect misses its band
   or direction too, as on a preset too small to show it (tiny's HT3 and HT4), there is nothing
   to recover: that is a warning, not a failure.
-- **Movements are exact** once the changes HRIS still held back at the window's end are taken
-  off: M09's transfers and promotions by month.
+- **Movements are bounded** (ADR-0041): M09's transfers and promotions by month are at most the
+  truth's, less what HRIS still held back at the window's end, and short by no more than the
+  changes the truth lists as ones a snapshot may not show as their own movement. The check names
+  each listed change gold has no movement for.
 """
 
 from __future__ import annotations
@@ -29,6 +31,8 @@ Bands = Mapping[str, tuple[float, float]]
 Status = Literal["pass", "fail", "warn", "not checked"]
 BUCKETS: Final = ("<=30", "31-45", "46-60", ">60")  # HT4, as the generator names them
 SAMPLE: Final = 5  # differences shown per check
+NAMED: Final = 20  # listed changes named per check
+MOVEMENT_TYPE: Final = {"transfer": "internal_transfer", "promotion": "promotion"}
 
 
 @dataclass(frozen=True)
@@ -57,7 +61,7 @@ def check(
         _ht2(conn, hidden["ht2"], bands["ht2"]),
         _ht3(conn, hidden["ht3"], truth["window"], bands["ht3"], long_in_role_days),
         _ht4(conn, bool(hidden["ht4"]["monotonic"])),
-        _movements(conn, truth["workforce"], truth["hris"]["unexported_changes"]),
+        _movements(conn, truth["workforce"], truth["hris"]),
     ]
 
 
@@ -281,36 +285,76 @@ def _ht4(conn: psycopg.Connection[Any], realized: bool) -> Check:
     return Check("ht4", "fail", detail)
 
 
+_M09: Final = (
+    "SELECT month, sum(transfers), sum(promotions) FROM metrics.m09_internal_mobility GROUP BY 1"
+)
+_MOVES: Final = (
+    "SELECT employee_id, movement_date_key, movement_type FROM gold.fct_employee_movement"
+    " WHERE movement_type IN ('internal_transfer', 'promotion')"
+)
+
+
 def _movements(
-    conn: psycopg.Connection[Any], workforce: Mapping[str, Any], held: Sequence[Mapping[str, Any]]
+    conn: psycopg.Connection[Any], workforce: Mapping[str, Any], hris: Mapping[str, Any]
 ) -> Check:
-    """M09's months against the truth's, less the changes HRIS still held back at the end."""
-    want: dict[str, list[int]] = {}
+    months = {_month(m): (int(t), int(p)) for m, t, p in _rows(conn, _M09)}
+    moves = {(e, int(k), str(kind)) for e, k, kind in _rows(conn, _MOVES)}
+    return movements(workforce, hris, months, moves)
+
+
+def movements(
+    workforce: Mapping[str, Any],
+    hris: Mapping[str, Any],
+    months: Mapping[str, tuple[int, int]],
+    moves: set[tuple[str, int, str]],
+) -> Check:
+    """M09's (transfers, promotions) by month against the truth's (ADR-0041). `moves` holds
+    gold's transfers and promotions as (employee_id, date key, movement type).
+
+    A month may hold its own changes less what HRIS held back past the end: at least those the
+    truth doesn't list, and at most those plus the listed changes gold dates in it, on the day
+    of the row that shows them. A ground truth before v5 lists none, so the check is exact."""
+    listed = [c for c in hris.get("may_not_show", []) if c["kind"] in MOVEMENT_TYPE]
+    low: dict[str, list[int]] = {}
     for kind, key in (("transfer", "transfers_by_month"), ("promotion", "promotions_by_month")):
         for month, n in workforce[key].items():
-            want.setdefault(month, [0, 0])[kind == "promotion"] = int(n)
-    for change in held:
-        if change["kind"] in ("transfer", "promotion"):
-            want.setdefault(change["day"][:7], [0, 0])[change["kind"] == "promotion"] -= 1
-    got = {
-        _month(m): [int(t), int(p)]
-        for m, t, p in _rows(
-            conn,
-            "SELECT month, sum(transfers), sum(promotions) FROM metrics.m09_internal_mobility"
-            " GROUP BY 1",
-        )
-    }
-    months = sorted(got)
-    diff = [m for m in months if got[m] != want.get(m, [0, 0])]
+            low.setdefault(month, [0, 0])[kind == "promotion"] += int(n)
+    for change in [*hris["unexported_changes"], *listed]:
+        if change["kind"] in MOVEMENT_TYPE:
+            low.setdefault(change["day"][:7], [0, 0])[change["kind"] == "promotion"] -= 1
+    slack: dict[str, list[int]] = {}
+    for change in listed:
+        if change["shown_on"] is not None:
+            slack.setdefault(change["shown_on"][:7], [0, 0])[change["kind"] == "promotion"] += 1
     if not months:
         return Check("workforce", "fail", "no complete months to compare")
-    if diff:
-        shown = ", ".join(f"{m}: {got[m]} not {want.get(m, [0, 0])}" for m in diff[:SAMPLE])
-        return Check("workforce", "fail", f"transfers and promotions differ: {shown}")
+    outside = []
+    for month in sorted(months):
+        lo = low.get(month, [0, 0])
+        hi = [n + more for n, more in zip(lo, slack.get(month, [0, 0]), strict=True)]
+        if not all(a <= n <= b for a, n, b in zip(lo, months[month], hi, strict=True)):
+            outside.append(f"{month}: {list(months[month])} outside {lo} to {hi}")
+    missed = [
+        c
+        for c in listed
+        if c["shown_on"] is None
+        or (c["employee_id"], _date_key(c["shown_on"]), MOVEMENT_TYPE[c["kind"]]) not in moves
+    ]
+    names = ", ".join(
+        f"{c['employee_id']} {c['kind']} on {c['day']} ({c['reason']})" for c in missed[:NAMED]
+    )
+    if len(missed) > NAMED:
+        names += f" and {len(missed) - NAMED} more"
+    gaps = f"gold has no movement for {len(missed)} of the {len(listed)} listed changes"
+    gaps += f": {names}" if missed else ""
+    if outside:
+        shown = ", ".join(outside[:SAMPLE])
+        detail = f"transfers and promotions out of bounds: {shown}; {gaps}"
+        return Check("workforce", "fail", detail)
     return Check(
         "workforce",
         "pass",
-        f"transfers and promotions in {len(months)} months, less what HRIS held back",
+        f"transfers and promotions in {len(months)} months within the truth's bounds; {gaps}",
     )
 
 
@@ -349,3 +393,7 @@ def _number(conn: psycopg.Connection[Any], query: str, args: tuple[Any, ...]) ->
 
 def _month(value: date) -> str:
     return value.strftime("%Y-%m")
+
+
+def _date_key(day: str) -> int:
+    return int(day.replace("-", ""))
