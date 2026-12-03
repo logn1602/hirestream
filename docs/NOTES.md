@@ -899,3 +899,73 @@ Entry template:
   stacked PR, check that its base is main. Either run `gh pr edit <n> --base main` once the PR
   under it merges, or turn on GitHub's "Automatically delete head branches" setting: it deletes
   the lower branch when its PR merges, which moves the PR above it to main.
+
+## 2026-12-03: the silver gate ran out of memory at full (T2.17)
+- **Symptom:** the end-of-phase smoke at full stopped at `dq-silver` after 27 s with
+  `OutOfMemoryError: Java heap space`. Every job before it had passed on the 1 GB heap. The gate
+  had only ever run at tiny and dev, where it took 17 to 26 s.
+- **Where:** the stack ended in `ReadAheadInputStream.<init>`, under
+  `UnsafeSorterSpillReader`, `UnsafeKVExternalSorter.sortedIterator` and
+  `HashAggregateExec.finishAggregate`, in a shuffle map task. The Python side was
+  `checks.measure`'s `unique` branch: `df.groupBy(*keys).count()`. Run alone on the kept lake,
+  S-JB-01 (`event_id` unique over 22.2 M job board events) passed, but at 1,008 MiB after a
+  collection and with a full GC: inside the gate, the checks before it tipped it over.
+- **Root cause:** a group-by aggregates partially in the scan's tasks before it shuffles. The
+  table's 548 files (2.4 MB each) pack into 28 scan tasks of up to 128 MiB, and with an almost
+  unique key each task's hash map held about 790,000 event ids. Ten such tasks share the
+  heap, so each spilled many times, and merging the spills opens a read buffer per file that
+  Spark's memory manager doesn't count. The same mechanism as stream silver's dedup sort on
+  2026-11-30, in code that was never measured at full.
+- **Fix:** a `unique` check shuffles by its keys first, over one task per file of the table and
+  at least the session's shuffle partitions (`checks.spread`). The writers already sized a file
+  for one task, so each group-by task now holds about one file's keys, and the partial
+  aggregate runs after the shuffle. A test pins that plan: one exchange, by the keys, with no
+  aggregate below it. The gate then passed 29 of 29 on the same lake in 39 s, with no full GC.
+- **Lesson:** a check is a Spark job too. Anything that reads a whole table belongs in the
+  smoke at every size, gates included; the gate's runtime at dev said nothing about its memory.
+
+## 2026-12-03: dim_employee passed at full once, then ran out of memory (T2.17)
+- **Symptom:** with the silver gate fixed, the rest of the chain ran on the kept full lake.
+  `dim_employee` passed in 20 s but held 974 MiB after old collections on the 1 GB heap. Built
+  again on the same lake for a baseline, it died after 16 s with `OutOfMemoryError`.
+- **Where:** the same spill reader (`UnsafeSorterSpillReader.<init>`), under
+  `UnsafeExternalRowSorter.sort` feeding `WindowExec`: the `lag(record_hash)` window that finds
+  each employee's changes.
+- **Root cause:** that window sorted all 14.3 M HRIS rows in the session's 8 shuffle partitions,
+  about 1.8 M rows a task: the layout ADR-0023 removed from HRIS silver in T2.5. ADR-0026 had
+  noted the window as a memory path and left it to this run.
+- **Fix:** the rows shuffle by employee into one task per snapshot file first; the window and the
+  grouping after it reuse that shuffle. Same lake: 641 MiB after old collections, the same
+  52,379 rows (an `exceptAll` both ways found nothing), 21.5 s.
+- **Lesson:** one pass at 974 MiB was luck, not a margin. A level near the heap's size is a
+  failure that hasn't happened yet; rebuild once more before believing it.
+
+## 2026-12-03: at full, gold's movements miss six of the truth's transfers and promotions (T2.17)
+- **Symptom:** `check-ground-truth` at full failed `workforce`: M09 short by 2 promotions in
+  2025-01 and by 1 transfer or promotion in 2025-03, 2025-05, 2026-01 and 2026-03. At dev it
+  is exact.
+- **How I found each one:** the truth has only monthly counts, so I replayed the full
+  simulation in process (seed 1602, the same events) and matched every transfer and promotion
+  with gold's movements by employee and day.
+- **What they are:**
+  - **The first day:** two promotions on 2025-01-01, the window's first day. The first snapshot
+    already shows the new level, so no transition exists to classify.
+  - **One transition, two changes:** a promotion and a return from leave on the same day
+    (`leave_end` wins, SPEC's order); a promotion and an internal transfer on the same day
+    (`internal_transfer` wins, and the truth counts both).
+  - **A late export that merged two changes:** a promotion on 2026-01-28, held back by HRIS,
+    went out with the employee's termination on 2026-02-03 as one new state, classified
+    `termination`.
+  - **A generator defect:** one internal candidate accepted two offers (2025-02-20 and
+    2025-02-21), both starting 2025-03-10. The truth counts two transfers; the employee moved
+    once. It happens once at full and never at dev.
+  - Two more changes are dated a few days late in gold, merged with the next change by a late
+    export, but in the same month, so M09 doesn't see them.
+- **Not fixed here:** each case is structural (what snapshots can show, SPEC's first-match
+  order) or the generator's, so reconciling them changes the ground truth or the generator.
+  Shubh chose both for T2.18: ground truth v5 lists each transfer or promotion a snapshot may
+  not show, with its reason, and the check allows gold to be short by those and no more; and
+  accepting an offer withdraws the candidate's other applications. The double acceptance stays
+  off that list: the generator should never make one.
+- **Lesson:** an exact check at dev is a claim about dev. Rare structural cases (two changes on
+  one day, a late export meeting the next change) need the full size to show up at all.
