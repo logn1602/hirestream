@@ -12,3 +12,6 @@ CREATE UNLOGGED TABLE IF NOT EXISTS staging.fct_application_pipeline (LIKE gold.
 CREATE UNLOGGED TABLE IF NOT EXISTS staging.fct_interview (LIKE gold.fct_interview);
 CREATE UNLOGGED TABLE IF NOT EXISTS staging.fct_jobboard_event (LIKE gold.fct_jobboard_event);
 CREATE UNLOGGED TABLE IF NOT EXISTS staging.agg_jobboard_req_daily (LIKE gold.agg_jobboard_req_daily);
+
+-- Staging tables made before a gold column was added gain it the same way (ADR-0038).
+ALTER TABLE staging.dim_employee ADD COLUMN IF NOT EXISTS role_start_date date;

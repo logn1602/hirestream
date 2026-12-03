@@ -54,6 +54,7 @@ def versions(emp: str, *steps: tuple[date, dict[str, Any]]) -> list[dict[str, An
                 "record_hash": 0,
                 "is_inferred": bool(change.get("_inferred")),
                 "_first_seen_date": start,
+                "role_start_date": None,  # the movement fact doesn't read it
             }
         )
     return rows

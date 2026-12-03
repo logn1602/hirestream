@@ -18,6 +18,13 @@ Built from `silver.hris_snapshots`, one row per (`snapshot_date`, `employee_id`)
 5. `effective_to` is the next version's start (exclusive); `9999-12-31` for the current one.
 6. Type 1 attributes (`hire_date`, `email_hash`, `ats_candidate_id`) are the latest row's, on
    every version.
+7. `role_start_date` is the day the employee's current role began, a role being a team, role
+   family and level (ADR-0038). A version that changes any of the three starts a role on its
+   `effective_from`. Any other version keeps the role start before it: a new manager, location
+   or status, or a reorg that moves the whole team to another org. A first sighting takes its
+   `job_effective_date` when that is between the hire and the snapshot: it is the day of the
+   employee's last change, which the initial world sets to the current role's start (ADR-0004).
+   Otherwise it takes its `effective_from`. A split takes `hire_date` for both versions.
 
 `employee_sk` is xxhash64(`employee_id`, `effective_from`): the same on every rebuild, and one per
 version, since an employee's starts strictly increase.
@@ -25,8 +32,8 @@ version, since an employee's starts strictly increase.
 An incremental build reprocesses from a snapshot date `since` (step 8): it keeps the previous
 versions first seen before `since`, which only rows before it decide, seeds each employee's fold
 with the newest of them, and folds the rows from `since` on. `_first_seen_date`, the snapshot
-that first showed a version, is what makes that cut possible. The result equals a full build of
-the same rows (tested).
+that first showed a version, is what makes that cut possible. The seed carries its role and role
+start, so the fold carries them on too. The result equals a full build of the same rows (tested).
 """
 
 from __future__ import annotations
@@ -65,6 +72,8 @@ TYPE2: Final = (
     "termination_date",
 )
 TYPE1: Final = ("hire_date", "email_hash", "ats_candidate_id")
+ROLE: Final = ("team", "role_family", "job_level")  # a change to any of them starts a role
+ROLE_START: Final = "role_start_date"
 # Descriptive text: "unknown" in the unknown member. Ids and dates stay null there (ADR-0025).
 TEXT: Final = ("org", "team", "role_family", "job_level", "location_city", "employment_status")
 OPEN_END: Final = date(9999, 12, 31)
@@ -94,6 +103,7 @@ SCHEMA: Final = StructType(
         StructField("record_hash", LongType()),
         StructField("is_inferred", BooleanType()),  # not reported by HRIS (ADR-0026)
         StructField(FIRST_SEEN, DateType()),  # the snapshot that first showed it
+        StructField(ROLE_START, DateType()),  # when the current role began (ADR-0038)
     ]
 )
 # What the fold reads from each change row, oldest first (array_sort orders by the first field).
@@ -102,6 +112,7 @@ CHANGE: Final = StructType(
         StructField("snapshot_date", DateType()),
         StructField("is_seed", BooleanType()),
         StructField("seed_from", DateType()),
+        StructField("seed_role_start", DateType()),
         StructField("job_effective_date", DateType()),
         *(SCHEMA[c] for c in TYPE2),
         StructField("hire_date", DateType()),
@@ -113,6 +124,7 @@ VERSION: Final = StructType(
         StructField("effective_from", DateType()),
         StructField("clamped", BooleanType()),
         StructField("is_inferred", BooleanType()),
+        StructField(ROLE_START, DateType()),
     ]
 )
 
@@ -149,6 +161,7 @@ def build(
             F.col("v.effective_from").alias("effective_from"),
             F.col("v.is_inferred").alias("is_inferred"),
             F.col("v.snapshot_date").alias(FIRST_SEEN),
+            F.col(f"v.{ROLE_START}").alias(ROLE_START),
             F.col("v.clamped").alias("clamped"),
         )
         .observe(clamped, F.count_if(F.col("clamped")).alias("clamped"))
@@ -177,6 +190,7 @@ def build(
             record_hash(),
             "is_inferred",
             FIRST_SEEN,
+            ROLE_START,
         )
     )
     spark = snapshots.sparkSession
@@ -192,7 +206,8 @@ def record_hash() -> Column:
 
 def _seeds(kept: DataFrame) -> DataFrame:
     """Per employee, the newest kept version, standing in for the rows before `since`: the fold
-    starts from its `effective_from`, and the first newer row is a change if its hash differs."""
+    starts from its `effective_from` and role start, and the first newer row is a change if its
+    hash differs."""
     newest = Window.partitionBy(NATURAL).orderBy(F.col("effective_from").desc())
     last = kept.withColumn("_n", F.row_number().over(newest)).where(F.col("_n") == 1)
     return last.select(
@@ -204,6 +219,7 @@ def _seeds(kept: DataFrame) -> DataFrame:
         F.col("record_hash"),
         F.lit(True).alias("is_seed"),
         F.col("effective_from").alias("seed_from"),
+        F.col(ROLE_START).alias("seed_role_start"),
     )
 
 
@@ -219,6 +235,7 @@ def _changes(fresh: DataFrame, seeds: DataFrame | None) -> DataFrame:
         "record_hash",
         F.lit(False).alias("is_seed"),
         F.lit(None).cast(DateType()).alias("seed_from"),
+        F.lit(None).cast(DateType()).alias("seed_role_start"),
     )
     if seeds is not None:
         rows = rows.unionByName(seeds)
@@ -232,9 +249,12 @@ def _changes(fresh: DataFrame, seeds: DataFrame | None) -> DataFrame:
 
 
 def _fold(changes: Column) -> Column:
-    """The versions an employee's change rows give, each with its start (steps 3 to 5)."""
+    """The versions an employee's change rows give, each with its start (steps 3 to 5) and its
+    role start (step 7). The accumulator carries the last change's role and role start."""
     zero = F.struct(
         F.lit(None).cast(DateType()).alias("prev"),
+        F.lit(None).cast(DateType()).alias("role_start"),
+        *(F.lit(None).cast(StringType()).alias(c) for c in ROLE),
         F.array().cast(ArrayType(VERSION)).alias("out"),
     )
 
@@ -253,11 +273,22 @@ def _fold(changes: Column) -> Column:
             .otherwise(c["snapshot_date"])
         )
         clamped = ~first & retro.isNotNull() & ~F.coalesce(usable, F.lit(False))
-        reported = _version(c, start, clamped, inferred=F.lit(False))
+        same_role = F.lit(True)
+        for name in ROLE:
+            same_role = same_role & acc[name].eqNullSafe(c[name])
+        role_start = (
+            F.when(c["is_seed"], c["seed_role_start"])
+            .when(split, c["hire_date"])
+            .when(first & (c["hire_date"] <= retro) & (retro <= c["snapshot_date"]), retro)
+            .when(first | ~same_role, start)
+            .otherwise(acc["role_start"])
+        )
+        reported = _version(c, start, clamped, role_start, inferred=F.lit(False))
         inferred = _version(
             c,
             c["hire_date"],
             F.lit(False),
+            role_start,
             inferred=F.lit(True),
             status=F.lit(ACTIVE),
             termination=F.lit(None).cast(DateType()),
@@ -267,7 +298,12 @@ def _fold(changes: Column) -> Column:
             .when(split, F.concat(acc["out"], F.array(inferred, reported)))
             .otherwise(F.concat(acc["out"], F.array(reported)))
         )
-        return F.struct(start.alias("prev"), out.alias("out"))
+        return F.struct(
+            start.alias("prev"),
+            role_start.alias("role_start"),
+            *(c[name].alias(name) for name in ROLE),
+            out.alias("out"),
+        )
 
     return F.aggregate(changes, zero, merge, lambda acc: acc["out"])
 
@@ -288,6 +324,7 @@ def _version(
     c: Column,
     start: Column,
     clamped: Column,
+    role_start: Column,
     *,
     inferred: Column,
     status: Column | None = None,
@@ -305,4 +342,5 @@ def _version(
         start.alias("effective_from"),
         clamped.alias("clamped"),
         inferred.alias("is_inferred"),
+        role_start.alias(ROLE_START),
     )

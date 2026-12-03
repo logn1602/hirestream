@@ -79,8 +79,11 @@ CREATE TABLE IF NOT EXISTS gold.dim_employee (
     record_hash bigint,
     is_inferred boolean,
     _first_seen_date date,
+    role_start_date date,
     PRIMARY KEY (employee_sk)
 );
+-- A warehouse created before T2.16 gains the column here, last, as in the table above (ADR-0038).
+ALTER TABLE gold.dim_employee ADD COLUMN IF NOT EXISTS role_start_date date;
 CREATE INDEX IF NOT EXISTS dim_employee_employee_id ON gold.dim_employee (employee_id);
 
 CREATE TABLE IF NOT EXISTS gold.fct_employee_movement (

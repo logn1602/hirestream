@@ -249,10 +249,14 @@ def _employee_baseline(i: _Inputs) -> tuple[DataFrame | None, date | None]:
     """Where an incremental dim_employee build starts: the live version, and the earliest
     snapshot date a silver run rebuilt since that version was built, or the first day of the
     trailing `reprocess_days`, whichever is earlier. (None, None) means a full build: asked
-    for, the first one, or a live version whose run left no record of what it read."""
+    for, the first one, a live version whose run left no record of what it read, or one
+    written before `role_start_date` existed, which can't seed the fold (ADR-0038)."""
     lake = i.lake
     live = versions.live(lake, pointer(dim_employee.TABLE))
     if i.mode == "full" or live is None or not lake.exists(record_key(lake, live.name)):
+        return None, None
+    key = live.key(lake.paths.gold(dim_employee.TABLE))
+    if not _has_column(lake, key, dim_employee.ROLE_START):
         return None, None
     before = lake.read_json(record_key(lake, live.name))["inputs"].get("hris")
     latest = i.hris.latest
@@ -263,8 +267,13 @@ def _employee_baseline(i: _Inputs) -> tuple[DataFrame | None, date | None]:
     if i.reprocess_days:
         starts.append(latest - timedelta(days=i.reprocess_days - 1))
     since = min(starts, default=latest + timedelta(days=1))  # nothing new: nothing to fold
-    previous = lake.read_parquet(live.key(lake.paths.gold(dim_employee.TABLE)), dim_employee.SCHEMA)
+    previous = lake.read_parquet(key, dim_employee.SCHEMA)
     return previous, since
+
+
+def _has_column(lake: Lake, key: str, column: str) -> bool:
+    """Whether the Parquet under `key` has `column`, from its footers."""
+    return lake.exists(key) and column in lake.spark.read.parquet(lake.paths.uri(key)).columns
 
 
 def _movements(i: _Inputs) -> DataFrame:
