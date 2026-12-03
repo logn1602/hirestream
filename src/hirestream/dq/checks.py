@@ -132,8 +132,8 @@ def spread(df: DataFrame, keys: Sequence[str]) -> DataFrame:
     shuffle partitions, before a group-by on them.
 
     Grouping a nearly unique key in place aggregates in the scan's tasks first, and each of them
-    holds every key of up to 128 MiB of Parquet. At full, S-JB-01's 15 or so scan tasks held
-    1.5 M event ids each and ran the 1 GB heap out of memory merging their spills. The writers
+    holds every key of up to 128 MiB of Parquet. At full, S-JB-01's 28 scan tasks held about
+    790,000 event ids each and ran the 1 GB heap out of memory merging their spills. The writers
     sized each file for one task (a date per file), so after this shuffle a group-by task holds
     about one file's keys, and the aggregate runs once, after the shuffle (ADR-0039)."""
     floor = int(df.sparkSession.conf.get("spark.sql.shuffle.partitions") or 1)
