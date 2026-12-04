@@ -581,8 +581,9 @@ def run_pipeline(
     """Run the daily chain (SPEC §5.3, §15; ADR-0037), each step in a process of its own: the
     ATS extract, the HRIS landing check, silver for every source, the silver gate, gold, the gold
     gate, the load, the warehouse gate and the metrics views. Stops at the first step that fails,
-    so a blocking DQ failure stops what comes after its gate. Needs the stack's databases and the
-    PII salt (`uv run --env-file .env`)."""
+    so a blocking DQ failure stops what comes after its gate, then publishes the run's summary
+    (`run summary`, ADR-0048) whatever happened. Needs the stack's databases and the PII salt
+    (`uv run --env-file .env`)."""
     from hirestream import pipeline
     from hirestream.config import PipelineConfigError, load_pipeline_config
 
@@ -626,13 +627,23 @@ def run_pipeline(
     results = pipeline.run(
         chain, os.environ, execute=_execute, on_start=_step_started, on_end=_step_ended
     )
+    closing: list[StepResult] = []
+    if step is None:  # a whole run publishes its summary, failed or not (ADR-0048)
+        states = pipeline.states(chain, results)
+        last = pipeline.summary(when, cast("pipeline.Mode", mode), rid, states, started)
+        closing = pipeline.run(
+            [last], os.environ, execute=_execute, on_start=_step_started, on_end=_step_ended
+        )
     typer.echo("")
-    for line in pipeline.table(results):
+    for line in pipeline.table([*results, *closing]):
         typer.echo(line)
     if failed := [r for r in results if not r.ok]:
         skipped = [s.name for s in chain[len(results) :]]
         after = f"; not run: {', '.join(skipped)}" if skipped else ""
         typer.echo(f"run pipeline: {failed[0].step.name} failed{after}", err=True)
+        raise typer.Exit(code=1)
+    if not all(r.ok for r in closing):
+        typer.echo("run pipeline: the run's summary wasn't published", err=True)
         raise typer.Exit(code=1)
 
 

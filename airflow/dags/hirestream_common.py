@@ -9,8 +9,10 @@ runs one run at a time.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shlex
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -57,8 +59,27 @@ def simulated_day(logical_date: datetime | None, form: str = "%Y-%m-%d") -> str:
     return logical_date.astimezone(UTC).strftime(form)
 
 
+def step_states(found: Mapping[str, Mapping[str, str | None]], run_id: str, own: str) -> str:
+    """The run's task states as `hirestream run summary --states` takes them (ADR-0048): JSON of
+    each step, a task's id with hyphens, to its state; the summary's own task left out. `found`
+    is what `ti.get_task_states(run_ids=[run_id])` returns, by run id then task id."""
+    tasks = found.get(run_id, {})
+    states = {task.replace("_", "-"): state for task, state in tasks.items() if task != own}
+    return json.dumps(dict(sorted(states.items())), separators=(",", ":"))
+
+
+def utc(moment: datetime) -> str:
+    """A moment as ISO-8601 in UTC, such as a DAG run's start."""
+    return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
 # A DAG's user_defined_filters
-FILTERS: dict[str, Any] = {"run_hash": run_hash, "simulated_day": simulated_day}
+FILTERS: dict[str, Any] = {
+    "run_hash": run_hash,
+    "simulated_day": simulated_day,
+    "step_states": step_states,
+    "utc": utc,
+}
 
 
 def hirestream(task_id: str, *args: str, timeout: timedelta, **kwargs: Any) -> BashOperator:

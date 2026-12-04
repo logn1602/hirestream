@@ -83,6 +83,20 @@ def gate_results(conn: psycopg.Connection[Any], run_id: str) -> list[tuple[Any, 
     ).fetchall()
 
 
+def summary(conn: psycopg.Connection[Any], run_id: str) -> tuple[Any, ...]:
+    """The run's row in ops.pipeline_runs (ADR-0048), and the sources its silver counts cover."""
+    run = conn.execute(
+        "SELECT status, steps, steps_succeeded, dq_failures FROM ops.pipeline_runs"
+        " WHERE run_id = %s",
+        (run_id,),
+    ).fetchone()
+    sources = conn.execute(
+        "SELECT DISTINCT source FROM ops.pipeline_run_silver WHERE run_id = %s ORDER BY 1",
+        (run_id,),
+    ).fetchall()
+    return run, [s for (s,) in sources]
+
+
 @pytest.mark.parametrize("preset", ["tiny", pytest.param("dev", marks=pytest.mark.slow)])
 def test_the_pipeline_end_to_end(preset: str, tmp_path: Path, spark: SparkSession) -> None:
     with throwaway_db() as ats, throwaway_db() as warehouse:
@@ -100,19 +114,24 @@ def test_the_pipeline_end_to_end(preset: str, tmp_path: Path, spark: SparkSessio
         with psycopg.connect(warehouse, autocommit=True) as conn:
             gates = gate_results(conn, RUN)
             loaded = warehouse_contents(conn)
+            published = summary(conn, RUN)
         built = lake_contents(spark, tmp_path / "lake")
         # The same day again, the daily mode, as a second run of hirestream_daily would.
         again = cli(env, "run", "pipeline", "--run-id", RERUN)
         with psycopg.connect(warehouse, autocommit=True) as conn:
             gates_again = gate_results(conn, RERUN)
             loaded_again = warehouse_contents(conn)
+            published_again = summary(conn, RERUN)
         built_again = lake_contents(spark, tmp_path / "lake")
     for output in (ran, again):
         steps = [line for line in output.splitlines() if line.startswith("== ") and " in " in line]
-        assert len(steps) == 12 and all(": ok in " in line for line in steps), output
+        assert len(steps) == 13 and all(": ok in " in line for line in steps), output
+        assert steps[-1].startswith("== summary: ok in"), output
     for results in (gates, gates_again):
         assert [layer for layer, _, _ in results] == ["gold", "silver", "warehouse"]
         assert all(failed == 0 for _, _, failed in results), results  # X-04's own included
+    assert published == (("success", 12, 12, 0), ["ats", "hris", "jobboard", "scheduling"])
+    assert published_again[0] == ("success", 12, 12, 0)
     assert [name for name, found in loaded.items() if found is None or found[0] == 0] == []
     assert len(built) == len(tables.SILVER) + len(gold.TABLES)
     assert built_again == built

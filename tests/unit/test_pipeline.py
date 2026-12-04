@@ -105,6 +105,23 @@ def test_gold_can_be_split_by_table() -> None:
     assert names(chain).index("dq-silver") < names(chain).index("gold-dim_date")
 
 
+def test_the_summary_runs_after_the_chain_with_each_steps_state() -> None:
+    chain = pipeline.steps(DAY, "incremental", "r1")
+    results = [pipeline.StepResult(chain[0], 0, 1.0), pipeline.StepResult(chain[1], 1, 1.0)]
+    states = pipeline.states(chain, results)
+    assert list(states) == names(chain)
+    assert (states["ingest-ats"], states["ingest-hris"], states["metrics"]) == (
+        "success", "failed", "upstream_failed"
+    )  # fmt: skip
+    started = datetime(2026, 1, 1, 1, 2, 3, tzinfo=UTC)
+    step = pipeline.summary(DAY, "incremental", "r1", {"gold": "success"}, started)
+    assert (step.name, step.spark) == ("summary", False)
+    assert step.args == (
+        "run", "summary", "--date", "2025-12-31", "--mode", "incremental", "--run-id", "r1",
+        "--states", '{"gold":"success"}', "--started-at", "2026-01-01T01:02:03Z",
+    )  # fmt: skip
+
+
 def test_a_step_is_selected_by_name() -> None:
     chain = pipeline.steps(DAY, "incremental", "r1")
     assert pipeline.select(chain, "dq-gold") is chain[8]
