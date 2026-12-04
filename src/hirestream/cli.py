@@ -532,6 +532,13 @@ def run_pipeline(
     run_id: Annotated[
         str | None, typer.Option(help="Every step's run id. Default: <UTC time>-pipeline-<4 hex>.")
     ] = None,
+    step: Annotated[
+        str | None,
+        typer.Option(
+            help="Run only this step of the chain, as an Airflow task does (ADR-0046). Needs "
+            "--run-id: the gates judge the silver runs that share it."
+        ),
+    ] = None,
 ) -> None:
     """Run the daily chain (SPEC §5.3, §15; ADR-0037), each step in a process of its own: the
     ATS extract, silver for every source, the silver gate, gold, the gold gate, the load, the
@@ -543,6 +550,11 @@ def run_pipeline(
 
     if mode not in pipeline.MODES:
         raise typer.BadParameter(f"choose from {', '.join(pipeline.MODES)}", param_hint="--mode")
+    if step is not None and run_id is None:
+        raise typer.BadParameter(
+            "a single step needs the run's id: the gates judge the silver runs that share it",
+            param_hint="--run-id",
+        )
     if day is not None:
         try:
             when = date.fromisoformat(day)
@@ -566,7 +578,13 @@ def run_pipeline(
     started = datetime.now(UTC)
     rid = run_id or f"{started:%Y%m%dT%H%M%SZ}-pipeline-{secrets.token_hex(2)}"
     chain = pipeline.steps(when, cast("pipeline.Mode", mode), rid)
-    typer.echo(f"run_id={rid} date={when} as_of={_iso(pipeline.as_of(when))} mode={mode}")
+    if step is not None:
+        try:
+            chain = [pipeline.select(chain, step)]
+        except pipeline.PipelineError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--step") from exc
+    only = f" step={step}" if step is not None else ""
+    typer.echo(f"run_id={rid} date={when} as_of={_iso(pipeline.as_of(when))} mode={mode}{only}")
     results = pipeline.run(
         chain, os.environ, execute=_execute, on_start=_step_started, on_end=_step_ended
     )

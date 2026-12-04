@@ -119,12 +119,12 @@ jobs:
         if: always()
 
   # The Airflow image (ADR-0044): builds it, runs the DAG and image tests inside it, then starts
-  # the stack with Airflow and runs hirestream_check through the scheduler. The job always runs,
-  # so it can be a required check that never leaves a PR waiting, and stops after its first step
-  # when nothing it covers has changed.
+  # the stack with Airflow and runs hirestream_check through the scheduler, then hirestream_daily
+  # on a tiny lake, twice (ADR-0046). The job always runs, so it can be a required check that
+  # never leaves a PR waiting, and stops after its first step when nothing it covers has changed.
   airflow:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
         with:
@@ -134,7 +134,9 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: |
-          paths=(airflow/ docker/ .dockerignore pyproject.toml uv.lock .github/workflows/ci.yml)
+          # src/hirestream/pipeline.py: hirestream_daily has a task per step of its chain.
+          paths=(airflow/ docker/ .dockerignore pyproject.toml uv.lock .github/workflows/ci.yml
+            src/hirestream/pipeline.py)
           if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             echo "No commit to compare with: checking the image."
             echo "run=true" >> "$GITHUB_OUTPUT"
@@ -148,8 +150,8 @@ jobs:
       - name: Build the image and run the DAG and image tests inside it
         if: steps.changed.outputs.run == 'true'
         run: make airflow-test
-      # .env.example's change-me values, except Airflow's secrets (refused as change-me), the
-      # runner's user id, and a lake of its own the scheduler can write.
+      # .env.example's change-me values, except Airflow's secrets and the PII salt (refused as
+      # change-me), the runner's user id, and a lake of its own the scheduler can write.
       - name: Configure the stack
         if: steps.changed.outputs.run == 'true'
         run: |
@@ -157,7 +159,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/lake"
           echo "AIRFLOW_UID=$(id -u)" >> "$GITHUB_ENV"
           echo "AIRFLOW_LAKE_DIR=$RUNNER_TEMP/lake" >> "$GITHUB_ENV"
-          for key in AIRFLOW_ADMIN_PASSWORD AIRFLOW_DB_PASSWORD AIRFLOW_JWT_SECRET; do
+          for key in AIRFLOW_ADMIN_PASSWORD AIRFLOW_DB_PASSWORD AIRFLOW_JWT_SECRET HIRESTREAM_PII_SALT; do
             value=$(openssl rand -hex 32)
             echo "::add-mask::$value"
             echo "$key=$value" >> "$GITHUB_ENV"
@@ -168,6 +170,25 @@ jobs:
       - name: Run hirestream_check through the scheduler
         if: steps.changed.outputs.run == 'true'
         run: make airflow-check
+      # The generator writes the scheduler's lake and the stack's ats-db, as `make generate`
+      # does on a laptop; tiny's window ends on 2025-03-31.
+      - name: Generate a tiny lake
+        if: steps.changed.outputs.run == 'true'
+        run: make airflow-cli ARGS="generate backfill --preset tiny"
+      - name: Run hirestream_daily for tiny's last day, in bulk
+        if: steps.changed.outputs.run == 'true'
+        run: make airflow-daily DATE=2025-03-31 MODE=bulk
+      - name: Check the warehouse against the ground truth
+        if: steps.changed.outputs.run == 'true'
+        run: make airflow-cli ARGS="metrics check-ground-truth"
+      # Clearing a run reruns every task under the run's id: silver and gold find their runs
+      # finished, the gates check again, and the load replaces the warehouse's tables.
+      - name: Clear that run and wait for it to run again
+        if: steps.changed.outputs.run == 'true'
+        run: make airflow-daily DATE=2025-03-31 CLEAR=1
+      - name: Check the ground truth again
+        if: steps.changed.outputs.run == 'true'
+        run: make airflow-cli ARGS="metrics check-ground-truth"
       - name: Memory in use
         if: steps.changed.outputs.run == 'true'
         run: docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}'
