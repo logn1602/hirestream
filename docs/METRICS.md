@@ -123,9 +123,15 @@ spellings).
   source and, for freshness (S-SCH-05, S-JB-05), quarantine rate (S-SCH-02, S-JB-02) and
   duplicate rate (S-JB-07), what its observed value measures.
 - **Loads:** every warehouse load attempt per table (`ops.load_audit`), with its duration.
-- **Not yet:** the quarantine rate by reason needs each silver run's counts by reason in the
-  warehouse. They come with `ops.pipeline_runs` (T3.2).
-- **Views:** `metrics.m11_dq_results` and `metrics.m11_load_durations`.
+- **Runs:** every pipeline run's summary (`ops.pipeline_runs`, ADR-0048): its status, the step
+  that stopped it, how many steps succeeded, its gates' warnings and failures (the latest attempt
+  per gate), and its seconds.
+- **Quarantine rate by reason:** per run, silver table and reason code, the lines quarantined
+  over the lines the silver run read, from each silver run's record of the run
+  (`ops.pipeline_run_silver`, `ops.pipeline_run_quarantine`). A table with nothing quarantined
+  has no row. A bulk run reads every line of bronze, so its rate is the whole history's.
+- **Views:** `metrics.m11_dq_results`, `metrics.m11_load_durations`,
+  `metrics.m11_pipeline_runs` and `metrics.m11_quarantine_by_reason`.
 
 ## WBR layout
 The **HireStream WBR** dashboard in Metabase (SPEC §13.1, §14; ADR-0036), built by

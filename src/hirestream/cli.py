@@ -636,6 +636,107 @@ def run_pipeline(
         raise typer.Exit(code=1)
 
 
+@run_app.command("summary")
+def run_summary(
+    day: Annotated[str, typer.Option("--date", help="The run's day, YYYY-MM-DD.")],
+    run_id: Annotated[str, typer.Option(help="The run's id, every step's.")],
+    states: Annotated[
+        str,
+        typer.Option(
+            help='Each step\'s state, as JSON: {"ingest-ats": "success", ...}. A step left out '
+            "has none (not_run)."
+        ),
+    ],
+    mode: Annotated[str, typer.Option(help="The run's mode: incremental or bulk.")] = "incremental",
+    started_at: Annotated[
+        str | None, typer.Option(help="When the run started, ISO-8601 (default: unknown).")
+    ] = None,
+) -> None:
+    """Publish a run's summary into the warehouse's ops tables (SPEC §15, ADR-0048): each step's
+    state, what its silver runs read and quarantined by reason, and its gates' latest results,
+    after copying the DQ attempts the warehouse lacks. Alerts once when the run failed. Exits 0
+    once published, whatever the run's status. Needs the warehouse (`uv run --env-file .env`)."""
+    import json
+
+    import psycopg
+
+    from hirestream import alerts, pipeline
+    from hirestream.config import PipelineConfigError, load_pipeline_config
+    from hirestream.warehouse import connect, gold_files, load
+    from hirestream.warehouse import run_summary as summaries
+
+    if mode not in pipeline.MODES:
+        raise typer.BadParameter(f"choose from {', '.join(pipeline.MODES)}", param_hint="--mode")
+    try:
+        when = date.fromisoformat(day)
+    except ValueError as exc:
+        raise typer.BadParameter(f"not a YYYY-MM-DD date: {day!r}", param_hint="--date") from exc
+    started = None if started_at is None else _as_of(started_at)
+    try:
+        given = json.loads(states)
+    except json.JSONDecodeError as exc:
+        raise typer.BadParameter(f"not JSON: {exc}", param_hint="--states") from exc
+    if not isinstance(given, dict) or not all(isinstance(v, str | None) for v in given.values()):
+        raise typer.BadParameter("want an object of step names to states", param_hint="--states")
+    chain = [s.name for s in pipeline.steps(when, cast("pipeline.Mode", mode), run_id)]
+    try:
+        steps = summaries.steps_of(chain, given)
+        lake = gold_files.LocalLake.at(load_pipeline_config().lake_paths())
+    except summaries.SummaryError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--states") from exc
+    except (PipelineConfigError, gold_files.GoldFilesError) as exc:
+        raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
+    dsn = connect.resolve_dsn()
+    if dsn is None:
+        typer.echo(
+            "run summary: no warehouse configured: set HIRESTREAM_WAREHOUSE_DSN, or the "
+            "WAREHOUSE_DB_* keys in .env and run with `uv run --env-file .env`",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    silver, quarantine = summaries.silver_counts(lake, run_id)
+    summary = summaries.Summary(
+        run_id, when, mode, steps, started, datetime.now(UTC), silver, quarantine
+    )
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("SET TIME ZONE 'UTC'")
+            load.apply_ddl(conn)
+            attempts = load.load_dq_results(conn, lake)
+            published = summaries.publish(conn, summary)
+    except (load.LoadError, psycopg.Error) as exc:
+        typer.echo(f"run summary: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    stopped = f" failed_step={summary.failed_step}" if summary.failed_step else ""
+    typer.echo(
+        f"run_id={run_id} date={when} mode={mode} status={summary.status}{stopped} "
+        f"warehouse={connect.describe(dsn)}"
+    )
+    typer.echo(f"steps: {summary.succeeded} of {len(steps)} succeeded")
+    if summary.not_run:
+        typer.echo(f"not run: {', '.join(summary.not_run)}")
+    for c in silver:
+        reasons = ", ".join(
+            f"{q.reason} {q.lines:,}"
+            for q in quarantine
+            if (q.source, q.table) == (c.source, c.table)
+        )
+        typer.echo(
+            f"silver {c.table}: {c.lines:,} lines, {c.written:,} written, {c.duplicates:,} "
+            f"duplicates, {c.quarantined:,} quarantined{f' ({reasons})' if reasons else ''}"
+        )
+    w, f = published.dq_warnings, published.dq_failures
+    typer.echo(
+        f"dq: {w} warning{'' if w == 1 else 's'}, {f} failure{'' if f == 1 else 's'} (the latest "
+        f"attempt per gate); {attempts} attempt{'' if attempts == 1 else 's'} copied"
+    )
+    typer.echo("published: ops.pipeline_runs")
+    if summary.status != summaries.SUCCESS:
+        to, problems = alerts.sinks(lambda line: typer.echo(line, err=True))
+        for line in [*problems, *alerts.send([summaries.RunAlert(published)], to)]:
+            typer.echo(line, err=True)
+
+
 @run_app.command("smoke")
 def run_smoke(
     preset: Annotated[str, typer.Option(help="Preset from the config: tiny, dev, or full.")],

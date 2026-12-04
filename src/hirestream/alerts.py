@@ -1,9 +1,10 @@
-"""Data quality alerts (SPEC §12.1, ADR-0030): every warning and failure goes to the console, and
-to Slack when `HIRESTREAM_SLACK_WEBHOOK` is set. SNS, the cloud sink, comes with the monitoring
-stack that creates its topic (Phase 4).
+"""Alerts (SPEC §12.1, ADR-0030): every DQ warning and failure, and a failed pipeline run
+(ADR-0048), go to the console, and to Slack when `HIRESTREAM_SLACK_WEBHOOK` is set. SNS, the
+cloud sink, comes with the monitoring stack that creates its topic (Phase 4).
 
-Each alert carries the check id, its table, the observed value against the threshold, the run id
-and the check's RUNBOOK section. The webhook URL is a secret: no message includes it, and a
+A DQ alert carries the check id, its table, the observed value against the threshold, the run id
+and the check's RUNBOOK section; a run's alert, the step that stopped it and its RUNBOOK
+section. The webhook URL is a secret: no message includes it, and a
 failed send reports only what kind of error it was. A sink that fails never changes the gate's
 result.
 """
@@ -48,10 +49,16 @@ class Alert:
         )
 
 
+class Message(Protocol):
+    """An alert a sink can send: a DQ result's (`Alert`) or a run's."""
+
+    def text(self) -> str: ...
+
+
 class Sink(Protocol):
     name: str
 
-    def send(self, alerts: Sequence[Alert]) -> None: ...
+    def send(self, alerts: Sequence[Message]) -> None: ...
 
 
 class ConsoleSink:
@@ -60,13 +67,13 @@ class ConsoleSink:
     def __init__(self, echo: Callable[[str], None]) -> None:
         self._echo = echo
 
-    def send(self, alerts: Sequence[Alert]) -> None:
+    def send(self, alerts: Sequence[Message]) -> None:
         for alert in alerts:
             self._echo(alert.text())
 
 
 class SlackSink:
-    """One message per gate to a Slack incoming webhook, every alert a line of it."""
+    """One message per gate (or run) to a Slack incoming webhook, every alert a line of it."""
 
     name = "slack"
 
@@ -76,7 +83,7 @@ class SlackSink:
         self._url = url
         self._open = opener
 
-    def send(self, alerts: Sequence[Alert]) -> None:
+    def send(self, alerts: Sequence[Message]) -> None:
         body = json.dumps({"text": "\n".join(a.text() for a in alerts)}).encode("utf-8")
         request = urllib.request.Request(
             self._url, data=body, headers={"Content-Type": "application/json"}, method="POST"
@@ -101,7 +108,7 @@ def sinks(
     return found, problems
 
 
-def send(alerts: Sequence[Alert], to: Sequence[Sink]) -> list[str]:
+def send(alerts: Sequence[Message], to: Sequence[Sink]) -> list[str]:
     """Send `alerts` to every sink; returns a line for each sink that failed, without its
     address. Nothing is sent when there is nothing to say."""
     problems: list[str] = []
