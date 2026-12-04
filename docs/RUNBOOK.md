@@ -216,12 +216,13 @@ in T4.1) follows the same path and needs Shubh's approval. A required job must r
 pull request: a job skipped by a workflow-level `paths` filter never does, and blocks the merge.
 
 ## Pipeline runs
-<!-- Backfill and reading ops.pipeline_runs (T3.2d, T3.3). -->
+<!-- Backfill (T3.3). -->
 
 ### The whole pipeline (T2.15; ADR-0037)
 One command runs the daily chain for a day, each step in a process of its own and all under one
 run id: the ATS extract, the HRIS landing check, silver for each source, the silver gate, gold,
-the gold gate, the load, the warehouse gate and the metrics views.
+the gold gate, the load, the warehouse gate and the metrics views. Then, whatever happened, it
+publishes the run's summary (A failed run, below).
 
 - **From nothing, at dev** (the stack up, `.env` filled in):
 
@@ -283,8 +284,45 @@ check, and a gate that fails stops every task after it.
 - **A task fails:** it retries twice, after 1 and then 2 minutes. A gate that fails on the data
   fails each try, each attempt recorded; the alerts are in its log and in Slack. Fix the cause,
   then clear the failed task (Clear, "downstream" on) so it and everything after it run again.
+- **`publish_run_summary`** runs last in every run, after a failure too: it is the run's
+  teardown (ADR-0048). It doesn't decide the run's state: a failed run stays failed, and a
+  summary that can't publish shows as a failed task in a run that kept the chain's state. Its
+  log shows what it published (A failed run, below).
 - **Any command, as a task runs it:** `make airflow-cli ARGS="dq run --layer silver --as-of
   2026-01-01T00:00:00Z --run-id R"`, from `/opt/hirestream` in the scheduler.
+
+### A failed run
+Every run ends by publishing its summary into the warehouse (T3.2d; ADR-0048):
+`publish_run_summary` in Airflow, the last step of `run pipeline` locally. When the run failed,
+the summary sends one alert, to the console and to Slack:
+
+```
+RUN FAILED daily-20250330-1a2b3c4d for 2025-03-30 (incremental): ingest-hris failed; not run: silver-hris, dq-silver, ... · docs/RUNBOOK.md#a-failed-run
+```
+
+- **Find the cause:** the failed step's own output (its task's log in Airflow, the lines above
+  `== <step>: failed` locally). A gate that failed also sent its checks' alerts: start from
+  those, under DQ alerts below. Pipeline Health lists the runs and the newest failures.
+- **In the warehouse:**
+
+  ```sql
+  SELECT * FROM ops.pipeline_runs ORDER BY finished_at DESC LIMIT 5;
+  SELECT position, step, state FROM ops.pipeline_run_steps WHERE run_id = '<run id>' ORDER BY 1;
+  ```
+
+  `pipeline_run_silver` and `pipeline_run_quarantine` hold what each silver run of the run read,
+  wrote and quarantined, by reason.
+- **Do:** fix the cause, then clear the failed task with its downstream tasks (Airflow), or run
+  `run pipeline` again with the same `--run-id`. The summary publishes again over the run's rows.
+- **"the run's summary wasn't published"** (`run pipeline`), or `publish_run_summary` failed:
+  the warehouse was unreachable, or its DDL couldn't be applied. Bring the warehouse back and
+  clear `publish_run_summary` alone, or publish by hand:
+
+  ```bash
+  uv run --env-file .env hirestream run summary --date D --run-id R --states '{"gold": "success", ...}'
+  ```
+
+  A step the states don't name is recorded as `not_run`.
 
 ### End to end (T2.15; ADR-0037)
 `tests/e2e/test_pipeline.py` runs `generate backfill`, `run pipeline --mode bulk` and

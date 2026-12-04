@@ -175,6 +175,7 @@ hirestream ingest hris --date YYYY-MM-DD
 hirestream run silver --source {scheduling,jobboard,ats,hris} [--mode {incremental,bulk}]
 hirestream run gold [--tables ...] [--reprocess-days 7] [--mode {incremental,full}]
 hirestream run pipeline [--date YYYY-MM-DD] [--mode {incremental,bulk}] [--step NAME]   # full daily chain, local; one step of it per Airflow task; ADR-0037, ADR-0046
+hirestream run summary --date YYYY-MM-DD --run-id ... --states JSON   # a run's summary into ops.pipeline_runs, alert on failure; ADR-0048
 hirestream dq run --layer {silver,gold,warehouse} --run-id ...
 hirestream load --target postgres [--tables ...]
 hirestream metrics check-ground-truth --run-id ...
@@ -527,7 +528,7 @@ Screenshots go to `docs/img/`.
 
 ## 15. Orchestration (Airflow)
 DAGs are thin wrappers over the CLI (`@task.bash` or BashOperator) with 2 retries and exponential backoff, per-task timeouts, and `max_active_runs=1`.
-- `hirestream_daily` (per simulated day; ADR-0046): no schedule, since the simulation's days aren't the calendar's. A run processes the simulated day of its logical date, a task per step of `hirestream run pipeline --step` under one run id per DAG run, the silver sources side by side; it is triggered for a day (`make airflow-daily`), and `hirestream_live_tail` triggers one per simulated day. Gold runs as one task (ADR-0037). The chain: ingest_ats, ingest_hris → silver_{scheduling, jobboard, ats, hris} → dq_silver (gate) → gold_dims → gold_facts (touched partitions ∪ trailing 7 days) → dq_gold (gate) → load_warehouse → dq_warehouse (X-04) → refresh_metrics → publish_run_summary (`ops.pipeline_runs`; alert on failure).
+- `hirestream_daily` (per simulated day; ADR-0046): no schedule, since the simulation's days aren't the calendar's. A run processes the simulated day of its logical date, a task per step of `hirestream run pipeline --step` under one run id per DAG run, the silver sources side by side; it is triggered for a day (`make airflow-daily`), and `hirestream_live_tail` triggers one per simulated day. Gold runs as one task (ADR-0037). The chain: ingest_ats, ingest_hris → silver_{scheduling, jobboard, ats, hris} → dq_silver (gate) → gold_dims → gold_facts (touched partitions ∪ trailing 7 days) → dq_gold (gate) → load_warehouse → dq_warehouse (X-04) → refresh_metrics → publish_run_summary (`ops.pipeline_runs`; alert on failure; the run's teardown, so it runs after a failure too, ADR-0048).
 - `hirestream_backfill` (manual): bulk mode over a date range. **Must produce the same tables** as day-by-day incremental runs (tested at `tiny`).
 - `hirestream_live_tail` (manual): advances the simulation N days in real time (default one simulated day per wall-clock minute) to exercise streaming ingestion.
 
