@@ -65,7 +65,8 @@
 7. **Timeouts:** about five times each step's bulk run at full (ADR-0039). The extract gets 15
    minutes, each silver source 30, each gate 15, gold 30, the load 30, the metrics views 5.
 8. **`ingest_hris` and `publish_run_summary` join the chain in T3.2c,** with `ops.pipeline_runs`.
-   Locally the generator writes HRIS's files straight into bronze.
+   Locally the generator writes HRIS's files straight into bronze. (T3.2c added `ingest_hris`,
+   upstream of `silver_hris`, ADR-0047; `publish_run_summary` follows in T3.2d.)
 9. **Tests:**
    - **In the image** (`make airflow-test`):
      - the DAG's tasks are `pipeline.steps()`'s names;
