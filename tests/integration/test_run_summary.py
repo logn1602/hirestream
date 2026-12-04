@@ -14,6 +14,7 @@ import psycopg
 import pytest
 
 from hirestream.cli import app
+from hirestream.dashboards import questions
 from hirestream.warehouse import metrics
 from hirestream.warehouse.run_summary import Quarantined, SilverCount, Summary, publish, steps_of
 from tests.cli import cli_runner, plain
@@ -107,6 +108,15 @@ def test_a_cleared_run_republishes_over_its_rows(wh: psycopg.Connection[Any]) ->
     ]
     assert rows(wh, "SELECT count(*) FROM ops.pipeline_run_steps") == [(4,)]
     assert rows(wh, "SELECT count(*) FROM ops.pipeline_run_quarantine") == [(0,)]
+
+
+def test_pipeline_healths_run_cards_read_the_summaries(wh: psycopg.Connection[Any]) -> None:
+    publish(wh, failed_run())
+    cards = questions.HEALTH_CARDS
+    runs = rows(wh, cards["runs"].sql)
+    assert [(r[0], r[1], r[3], r[4]) for r in runs] == [(DAY, "r1", "failed", "dq-silver")]
+    reasons = rows(wh, cards["quarantine"].sql)
+    assert [(r[0], r[3], r[4]) for r in reasons] == [(DAY, "BAD_JSON", 5), (DAY, "LATE", 1)]
 
 
 def test_run_summary_publishes_from_the_lake_and_alerts_on_a_failed_run(

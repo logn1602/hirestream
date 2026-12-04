@@ -166,8 +166,10 @@ The **HireStream WBR** dashboard in Metabase (SPEC §13.1, §14; ADR-0036), buil
   the bot share with views-to-submits by internal or not, and the top 15 requisitions by views
   over the trailing 6 weeks.
 - **Pipeline Health** (`docs/img/metabase_pipeline_health.png`) shows M11: each check's latest
-  result per gate, the newest failures and warnings, freshness and the quarantine and duplicate
-  rates as their checks last measured them, and the warehouse loads.
+  result per gate, the newest failures and warnings, the 14 newest pipeline runs, freshness and
+  the quarantine and duplicate rates as their checks last measured them, the quarantine rate by
+  reason for each of the 14 newest days (its latest run), and the warehouse loads. The
+  screenshot predates the run cards (T3.2d).
 
 ## Ground-truth verification
 `uv run --env-file .env hirestream metrics check-ground-truth [--run-id <generator run>]` checks

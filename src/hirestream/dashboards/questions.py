@@ -618,6 +618,45 @@ HEALTH_CARDS: Final = {
         width=14,
         height=12,
     ),
+    "runs": Card(
+        name="M11 Pipeline runs: the latest 14",
+        sql=(
+            "-- M11 the 14 newest pipeline runs: how each ended, the step that stopped it, its\n"
+            "-- gates' latest warnings and failures, and its seconds (ADR-0048).\n"
+            "SELECT logical_date, run_id, mode, status, failed_step, steps_succeeded, steps,\n"
+            "    dq_warnings, dq_failures, seconds, finished_at\n"
+            "FROM metrics.m11_pipeline_runs\n"
+            "ORDER BY finished_at DESC, run_id DESC\nLIMIT 14"
+        ),
+        display="table",
+        width=GRID_WIDTH,
+        height=6,
+    ),
+    "quarantine": Card(
+        name="M11 Quarantine rate by reason: the latest 14 days",
+        sql=(
+            "-- M11 for each of the 14 newest logical dates, its latest run's quarantined lines\n"
+            "-- per silver table and reason, and their share of the lines read (ADR-0048).\n"
+            "WITH latest AS (\n"
+            "    SELECT run_id FROM (\n"
+            "        SELECT run_id,\n"
+            "            row_number() OVER (\n"
+            "                PARTITION BY logical_date ORDER BY finished_at DESC, run_id DESC\n"
+            "            ) AS n,\n"
+            "            dense_rank() OVER (ORDER BY logical_date DESC) AS day\n"
+            "        FROM metrics.m11_pipeline_runs\n"
+            "    ) AS ranked WHERE n = 1 AND day <= 14\n"
+            ")\n"
+            "SELECT q.logical_date, q.source, q.table_name, q.reason, q.quarantined, q.lines,\n"
+            "    q.rate\n"
+            "FROM metrics.m11_quarantine_by_reason AS q\n"
+            "JOIN latest AS l ON l.run_id = q.run_id\n"
+            "ORDER BY q.logical_date DESC, q.source, q.table_name, q.reason"
+        ),
+        display="table",
+        width=GRID_WIDTH,
+        height=7,
+    ),
     "load_runs": Card(
         name="M11 Warehouse load seconds per run",
         sql=(
@@ -642,20 +681,23 @@ def pipeline_health() -> Dashboard:
     c = HEALTH_CARDS
     return Dashboard(
         name="Pipeline Health",
-        description="M11: freshness, quarantine and duplicate rates, DQ results and warehouse "
-        "loads (SPEC §14).",
+        description="M11: pipeline runs, freshness, quarantine and duplicate rates, quarantine "
+        "by reason, DQ results and warehouse loads (SPEC §14).",
         rows=(
             (
                 Text(
                     "## Pipeline Health (M11)\nEach DQ check's latest result, the newest "
                     "failures and warnings, and the warehouse loads. Freshness: hours from the "
                     "newest arrival to the end of the run's logical date, below zero when data "
-                    "arrived after it (a backfilled lake). Quarantine by reason comes in T3.2.",
+                    "arrived after it (a backfilled lake). Each run's summary, and the "
+                    "quarantine rate by reason of each day's latest run.",
                     height=3,
                 ),
             ),
             (c["status"], c["failures"]),
+            (c["runs"],),
             (c["freshness"],),
+            (c["quarantine"],),
             (c["loads"], c["load_runs"]),
         ),
     )
