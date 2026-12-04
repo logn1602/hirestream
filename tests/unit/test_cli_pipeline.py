@@ -50,8 +50,8 @@ def test_run_pipeline_runs_the_chain_for_the_lakes_last_day(
     assert result.exit_code == 0, result.output
     out = plain(result.output)
     assert "run_id=p1 date=2025-12-31 as_of=2026-01-01T00:00:00Z mode=bulk" in out
-    assert [s.name for s in steps.ran][:2] == ["ingest-ats", "silver-scheduling"]
-    assert len(steps.ran) == 11 and steps.ran[-1].name == "metrics"
+    assert [s.name for s in steps.ran][:3] == ["ingest-ats", "ingest-hris", "silver-scheduling"]
+    assert len(steps.ran) == 12 and steps.ran[-1].name == "metrics"
     assert (
         "== gold: hirestream run gold --mode full --as-of 2026-01-01T00:00:00Z --run-id p1" in out
     )
@@ -68,7 +68,10 @@ def test_run_pipeline_names_its_own_run_and_takes_a_date(
     out = plain(result.output)
     assert "date=2025-06-30 as_of=2025-07-01T00:00:00Z mode=incremental" in out
     run_id = steps.ran[0].args[-1]
-    assert "-pipeline-" in run_id and all(run_id in s.args for s in steps.ran[:-1])
+    assert steps.ran[1].args == ("ingest", "hris", "--date", "2025-06-30")
+    unnamed = {"ingest-hris", "metrics"}  # a check of the day's file, and views
+    assert "-pipeline-" in run_id
+    assert all(run_id in s.args for s in steps.ran if s.name not in unnamed)
 
 
 def test_run_pipeline_stops_at_a_failed_gate(lake: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -76,7 +79,7 @@ def test_run_pipeline_stops_at_a_failed_gate(lake: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr("hirestream.pipeline.execute", steps)
     result = runner.invoke(app, ["run", "pipeline", "--run-id", "p2"])
     assert result.exit_code == 1
-    assert steps.ran[-1].name == "dq-silver" and len(steps.ran) == 6
+    assert steps.ran[-1].name == "dq-silver" and len(steps.ran) == 7
     out = plain(result.output)
     assert "== dq-silver: failed (exit 1)" in out
     assert "run pipeline: dq-silver failed; not run: gold, dq-gold, load" in out

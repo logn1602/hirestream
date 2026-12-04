@@ -579,10 +579,10 @@ def run_pipeline(
     ] = None,
 ) -> None:
     """Run the daily chain (SPEC §5.3, §15; ADR-0037), each step in a process of its own: the
-    ATS extract, silver for every source, the silver gate, gold, the gold gate, the load, the
-    warehouse gate and the metrics views. Stops at the first step that fails, so a blocking DQ
-    failure stops what comes after its gate. Needs the stack's databases and the PII salt (`uv
-    run --env-file .env`)."""
+    ATS extract, the HRIS landing check, silver for every source, the silver gate, gold, the gold
+    gate, the load, the warehouse gate and the metrics views. Stops at the first step that fails,
+    so a blocking DQ failure stops what comes after its gate. Needs the stack's databases and the
+    PII salt (`uv run --env-file .env`)."""
     from hirestream import pipeline
     from hirestream.config import PipelineConfigError, load_pipeline_config
 

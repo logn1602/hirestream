@@ -79,6 +79,8 @@ def steps(
     full = ("--full",) if bulk else ()
     run = ("--as-of", moment, "--run-id", run_id)
     chain = [Step("ingest-ats", ("ingest", "ats", *full, "--run-id", run_id))]
+    landing = ("ingest", "hris", "--date", day.isoformat())
+    chain.append(Step("ingest-hris", landing, spark=False))  # a check, in Python (ADR-0047)
     for source in SILVER_SOURCES:
         silver: tuple[str, ...] = ("run", "silver", "--source", source, "--mode", mode, *run)
         chain.append(Step(f"silver-{source}", silver))

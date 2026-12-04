@@ -52,6 +52,7 @@ def test_the_chain_is_spec_15s_order_under_one_run_id() -> None:
     chain = pipeline.steps(DAY, "incremental", "r1")
     assert names(chain) == [
         "ingest-ats",
+        "ingest-hris",
         "silver-scheduling",
         "silver-jobboard",
         "silver-ats",
@@ -63,8 +64,9 @@ def test_the_chain_is_spec_15s_order_under_one_run_id() -> None:
         "dq-warehouse",
         "metrics",
     ]
-    for step in chain[:-1]:
-        assert step.args[step.args.index("--run-id") + 1] == "r1", step.name
+    for step in chain:
+        if step.name not in {"ingest-hris", "metrics"}:  # a check of a file, and views
+            assert step.args[step.args.index("--run-id") + 1] == "r1", step.name
     for step in chain:
         if "--as-of" in step.args:
             assert step.args[step.args.index("--as-of") + 1] == AS_OF
@@ -79,12 +81,14 @@ def test_the_chain_is_spec_15s_order_under_one_run_id() -> None:
     )
     assert "--full" not in by["ingest-ats"].args and "--full" not in by["load"].args
     assert by["gold"].args[:4] == ("run", "gold", "--mode", "incremental")
-    assert [s.name for s in chain if not s.spark] == ["load", "metrics"]
+    assert by["ingest-hris"].args == ("ingest", "hris", "--date", "2025-12-31")
+    assert [s.name for s in chain if not s.spark] == ["ingest-hris", "load", "metrics"]
 
 
 def test_bulk_rebuilds_everything() -> None:
     by = {s.name: s for s in pipeline.steps(DAY, "bulk", "r1")}
     assert by["ingest-ats"].args == ("ingest", "ats", "--full", "--run-id", "r1")
+    assert by["ingest-hris"].args == ("ingest", "hris", "--date", "2025-12-31")
     assert all(by[f"silver-{s}"].args[5] == "bulk" for s in pipeline.SILVER_SOURCES)
     assert by["gold"].args[:4] == ("run", "gold", "--mode", "full")
     assert by["load"].args == ("load", "--target", "postgres", "--full", "--run-id", "r1")
@@ -103,7 +107,7 @@ def test_gold_can_be_split_by_table() -> None:
 
 def test_a_step_is_selected_by_name() -> None:
     chain = pipeline.steps(DAY, "incremental", "r1")
-    assert pipeline.select(chain, "dq-gold") is chain[7]
+    assert pipeline.select(chain, "dq-gold") is chain[8]
     with pytest.raises(pipeline.PipelineError, match="no step 'gold-facts': choose from ingest"):
         pipeline.select(chain, "gold-facts")
 
@@ -166,9 +170,10 @@ def test_run_stops_at_the_first_failure() -> None:
         on_end=lambda r: ended.append((r.step.name, r.exit_code)),
         clock=lambda: float(next(ticks)),
     )
-    assert [r.step.name for r in results] == names(chain)[:6]
-    assert ended[-1] == ("dq-silver", 1) and started == names(chain)[:6]
-    assert [r.ok for r in results] == [True] * 5 + [False]
+    upto = names(chain).index("dq-silver") + 1
+    assert [r.step.name for r in results] == names(chain)[:upto]
+    assert ended[-1] == ("dq-silver", 1) and started == names(chain)[:upto]
+    assert [r.ok for r in results] == [True] * (upto - 1) + [False]
     assert all(r.seconds == 1.0 and r.heap is None for r in results)
     assert all("JAVA_TOOL_OPTIONS" not in env for _, env in fake.seen)
 
