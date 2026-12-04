@@ -81,8 +81,14 @@ class Dags(unittest.TestCase):
                 self.assertEqual(list(task.skip_on_exit_code), [])
 
 
+SUMMARY = "publish_run_summary"
+AIRFLOW_RUN = "manual__2026-12-03T23:30:00.123456+00:00"
+OURS = "daily-20250331-" + hashlib.sha256(AIRFLOW_RUN.encode()).hexdigest()[:8]
+
+
 class Daily(unittest.TestCase):
-    """hirestream_daily (ADR-0046): the package's chain for one simulated day, a task per step."""
+    """hirestream_daily (ADR-0046): the package's chain for one simulated day, a task per step,
+    and the run's summary as its teardown (ADR-0048)."""
 
     dag: Any
     chain: list[str]  # the step names of `hirestream run pipeline`, in its order
@@ -107,11 +113,15 @@ class Daily(unittest.TestCase):
         run_id: str,
         mode: str = "bulk",
         logical_date: datetime | None = datetime(2025, 3, 31, tzinfo=UTC),
+        ti: Any = None,
+        started: datetime | None = None,
     ) -> list[str]:
         context = {
-            "dag_run": SimpleNamespace(logical_date=logical_date),
+            "dag": self.dag,
+            "dag_run": SimpleNamespace(logical_date=logical_date, start_date=started),
             "run_id": run_id,
             "params": {"mode": mode},
+            "ti": ti,
         }
         template = self.dag.get_template_env().from_string(self.task(step).bash_command)
         return shlex.split(template.render(**context))
@@ -119,21 +129,68 @@ class Daily(unittest.TestCase):
     def test_it_runs_when_triggered_for_a_day(self) -> None:
         self.assertEqual(type(self.dag.timetable).__name__, "NullTimetable")
 
-    def test_a_task_per_step_of_the_packages_chain(self) -> None:
+    def test_a_task_per_step_of_the_packages_chain_and_the_summary(self) -> None:
         self.assertEqual(len(self.chain), 12)
-        expected = sorted(name.replace("-", "_") for name in self.chain)
+        expected = sorted([*(name.replace("-", "_") for name in self.chain), SUMMARY])
         self.assertEqual(sorted(self.dag.task_ids), expected)
 
     def test_each_task_runs_its_step_for_the_runs_logical_date(self) -> None:
-        airflow_run = "manual__2026-12-03T23:30:00.123456+00:00"
-        ours = "daily-20250331-" + hashlib.sha256(airflow_run.encode()).hexdigest()[:8]
         for step in self.chain:
             with self.subTest(step=step):
                 self.assertEqual(
-                    self.render(step, airflow_run),
+                    self.render(step, AIRFLOW_RUN),
                     ["hirestream", "run", "pipeline", "--date", "2025-03-31", "--mode", "bulk",
-                     "--run-id", ours, "--step", step],
+                     "--run-id", OURS, "--step", step],
                 )  # fmt: skip
+
+    def test_the_summary_waits_for_every_step_and_runs_whatever_happened(self) -> None:
+        summary = self.dag.get_task(SUMMARY)
+        self.assertTrue(summary.is_teardown)
+        self.assertEqual(summary.trigger_rule, "all_done_setup_success")
+        self.assertEqual(summary.upstream_task_ids, {s.replace("-", "_") for s in self.chain})
+        self.assertEqual(summary.downstream_task_ids, set())
+
+    def test_the_chains_last_step_decides_the_runs_state(self) -> None:
+        # Airflow judges a run by its leaves, a teardown left out unless on_failure_fail_dagrun
+        # is set, which would make the summary the only leaf: a failed run would end in success.
+        summary = self.dag.get_task(SUMMARY)
+        self.assertFalse(summary.on_failure_fail_dagrun)
+        leaves = {
+            t.task_id for t in self.dag.tasks if t.downstream_task_ids <= {SUMMARY} and t != summary
+        }
+        self.assertEqual(leaves, {"metrics"})
+
+    def test_the_summary_publishes_the_runs_task_states(self) -> None:
+        found = {
+            AIRFLOW_RUN: {
+                "silver_hris": "failed", "ingest_ats": "success",
+                "dq_silver": "upstream_failed", "load": None, SUMMARY: "running",
+            }
+        }  # fmt: skip
+
+        def get_task_states(dag_id: str, run_ids: list[str]) -> dict[str, Any]:
+            self.assertEqual((dag_id, run_ids), ("hirestream_daily", [AIRFLOW_RUN]))
+            return found
+
+        ti = SimpleNamespace(task_id=SUMMARY, get_task_states=get_task_states)
+        started = datetime(2026, 12, 4, 3, 13, 21, 599672, tzinfo=UTC)
+        command = self.render(SUMMARY, AIRFLOW_RUN, ti=ti, started=started)
+        states = command[command.index("--states") + 1]
+        self.assertEqual(
+            json.loads(states),
+            {"dq-silver": "upstream_failed", "ingest-ats": "success", "load": None,
+             "silver-hris": "failed"},
+        )  # fmt: skip
+        # The same command as the package's own summary step, but for the states' order.
+        done = venv_python(
+            "import json; from datetime import date, datetime; from hirestream import pipeline; "
+            f"step = pipeline.summary(date(2025, 3, 31), 'bulk', {OURS!r}, {{}}, "
+            f"datetime.fromisoformat({started.isoformat()!r})); print(json.dumps(step.args))"
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        package = json.loads(done.stdout)
+        package[package.index("--states") + 1] = states
+        self.assertEqual(command, ["hirestream", *package])
 
     def test_a_run_without_a_logical_date_fails_without_retrying(self) -> None:
         for step in self.chain:
@@ -179,12 +236,14 @@ class Daily(unittest.TestCase):
                 continue
             with self.subTest(gate=gate):
                 after = {t.task_id for t in self.task(gate).get_flat_relatives(upstream=False)}
+                after.discard(SUMMARY)  # the teardown, after everything
                 before = {t.task_id for t in self.task(gate).get_flat_relatives(upstream=True)}
                 self.assertEqual(after, {s.replace("-", "_") for s in self.chain[i + 1 :]})
                 self.assertEqual(before, {s.replace("-", "_") for s in self.chain[:i]})
         for task in self.dag.tasks:
             with self.subTest(task=task.task_id):
-                self.assertEqual(task.trigger_rule, "all_success")
+                if task.task_id != SUMMARY:
+                    self.assertEqual(task.trigger_rule, "all_success")
 
 
 class Image(unittest.TestCase):

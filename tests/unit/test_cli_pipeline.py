@@ -51,7 +51,20 @@ def test_run_pipeline_runs_the_chain_for_the_lakes_last_day(
     out = plain(result.output)
     assert "run_id=p1 date=2025-12-31 as_of=2026-01-01T00:00:00Z mode=bulk" in out
     assert [s.name for s in steps.ran][:3] == ["ingest-ats", "ingest-hris", "silver-scheduling"]
-    assert len(steps.ran) == 12 and steps.ran[-1].name == "metrics"
+    assert len(steps.ran) == 13 and [s.name for s in steps.ran[-2:]] == ["metrics", "summary"]
+    summary = steps.ran[-1].args
+    states = json.loads(summary[summary.index("--states") + 1])
+    assert len(states) == 12 and set(states.values()) == {"success"}
+    assert summary[:8] == (
+        "run",
+        "summary",
+        "--date",
+        "2025-12-31",
+        "--mode",
+        "bulk",
+        "--run-id",
+        "p1",
+    )
     assert (
         "== gold: hirestream run gold --mode full --as-of 2026-01-01T00:00:00Z --run-id p1" in out
     )
@@ -79,10 +92,28 @@ def test_run_pipeline_stops_at_a_failed_gate(lake: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr("hirestream.pipeline.execute", steps)
     result = runner.invoke(app, ["run", "pipeline", "--run-id", "p2"])
     assert result.exit_code == 1
-    assert steps.ran[-1].name == "dq-silver" and len(steps.ran) == 7
+    assert [s.name for s in steps.ran[-2:]] == ["dq-silver", "summary"] and len(steps.ran) == 8
     out = plain(result.output)
-    assert "== dq-silver: failed (exit 1)" in out
+    assert "== dq-silver: failed (exit 1)" in out and "== summary: ok in" in out
     assert "run pipeline: dq-silver failed; not run: gold, dq-gold, load" in out
+    summary = steps.ran[-1].args
+    states = json.loads(summary[summary.index("--states") + 1])
+    assert (states["silver-hris"], states["dq-silver"], states["gold"], states["metrics"]) == (
+        "success",
+        "failed",
+        "upstream_failed",
+        "upstream_failed",
+    )
+
+
+def test_run_pipeline_fails_when_its_summary_isnt_published(
+    lake: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = Steps(fail="summary")
+    monkeypatch.setattr("hirestream.pipeline.execute", steps)
+    result = runner.invoke(app, ["run", "pipeline", "--run-id", "p3"])
+    assert result.exit_code == 1 and steps.ran[-1].name == "summary"
+    assert "run pipeline: the run's summary wasn't published" in plain(result.output)
 
 
 def test_run_pipeline_runs_one_step_as_an_airflow_task_does(

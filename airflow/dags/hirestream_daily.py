@@ -14,6 +14,12 @@ run triggered without one fails at once.
 - **Order:** the four silver sources run side by side, the ATS's after its extract and the
   HRIS's after its landing check (ADR-0047). Each gate is upstream of every step after it, so a
   blocking failure stops the run there (SPEC §12.1).
+- **`publish_run_summary`** (ADR-0048) is the run's teardown: it waits for every other task and
+  runs whatever happened to them, publishes the run's summary into the warehouse (each task's
+  state, the silver counts, the gates' results) and alerts once if the run failed. A teardown
+  doesn't decide the run's state: `metrics`, the chain's last step, still does, so a failed run
+  stays failed. (`on_failure_fail_dagrun` would make the teardown the run's only leaf, and its
+  success would mark a failed run successful.)
 """
 
 from __future__ import annotations
@@ -25,11 +31,17 @@ from airflow.sdk import DAG, Param, chain
 from hirestream_common import DAG_DEFAULTS, FILTERS, hirestream
 
 DAY = "{{ dag_run.logical_date | simulated_day }}"
+# Every task's state in this run, read when the summary renders, after the others have ended.
+STATES = (
+    "{{ ti.get_task_states(dag_id=dag.dag_id, run_ids=[run_id])"
+    " | step_states(run_id, ti.task_id) }}"
+)
 RUN_ID = 'daily-{{ dag_run.logical_date | simulated_day("%Y%m%d") }}-{{ run_id | run_hash }}'
 SILVER_SOURCES = ("scheduling", "jobboard", "ats", "hris")  # hirestream.pipeline's
 # About five times each step's longest bulk run at full (ADR-0039): silver-jobboard took 5 min
 # 22 s, the load 5 min 20 s, gold's tables 3 min 30 s together, the silver gate 63 s.
 TIMEOUT_MINUTES = {"ingest": 15, "silver": 30, "dq": 15, "gold": 30, "load": 30, "metrics": 5}
+SUMMARY_TIMEOUT = timedelta(minutes=5)
 
 
 def step(name: str) -> BashOperator:
@@ -66,3 +78,11 @@ with DAG(
     silver >> dq_silver
     after = [step(name) for name in ("gold", "dq-gold", "load", "dq-warehouse", "metrics")]
     chain(dq_silver, *after)
+    steps = [ingest_ats, ingest_hris, *silver, dq_silver, *after]
+    summary = hirestream(
+        "publish_run_summary",
+        "run", "summary", "--date", DAY, "--mode", "{{ params.mode }}", "--run-id", RUN_ID,
+        "--states", STATES, "--started-at", "{{ dag_run.start_date | utc }}",
+        timeout=SUMMARY_TIMEOUT,
+    )  # fmt: skip
+    steps >> summary.as_teardown()

@@ -101,6 +101,26 @@ def steps(
     return chain
 
 
+def summary(
+    day: date, mode: Mode, run_id: str, states: Mapping[str, str], started_at: datetime
+) -> Step:
+    """The run's summary (ADR-0048), which runs after its chain whatever happened to it, as
+    `hirestream_daily`'s `publish_run_summary` does: each step's state, as Airflow names them."""
+    args = (
+        "run", "summary", "--date", day.isoformat(), "--mode", mode, "--run-id", run_id,
+        "--states", json.dumps(dict(states), separators=(",", ":")),
+        "--started-at", started_at.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+    )  # fmt: skip
+    return Step("summary", args, spark=False)  # psycopg and the lake's JSON records
+
+
+def states(chain: Sequence[Step], results: Sequence[StepResult]) -> dict[str, str]:
+    """Each step's state after `run`: success or failed for the steps that ran, and
+    upstream_failed for those a failure kept from running, as Airflow would call them."""
+    ran = {r.step.name: "success" if r.ok else "failed" for r in results}
+    return {step.name: ran.get(step.name, "upstream_failed") for step in chain}
+
+
 def select(chain: Sequence[Step], name: str) -> Step:
     """The step of `chain` called `name`: an Airflow task runs one (ADR-0046)."""
     for step in chain:

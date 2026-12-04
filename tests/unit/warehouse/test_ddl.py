@@ -72,5 +72,6 @@ def test_the_files_apply_in_their_numbered_order() -> None:
         "002_gold.sql",
         "003_staging.sql",
         "004_ops.sql",
+        "005_pipeline_runs.sql",
     ]
     assert load.DDL == DDL

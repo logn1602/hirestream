@@ -98,7 +98,7 @@ def silver_runs(lake: Lake, read: Reader) -> DataFrame:
         written = _by_run(read, lake, [table] if table else _ats_tables())
         held = _by_run(read, lake, [quarantine] if quarantine else [])
         for record in found:
-            for name, counts in _counts(source, record):
+            for name, counts in run_counts(source, record):
                 run = record["run_id"]
                 rows.append(
                     (
@@ -161,7 +161,7 @@ VIEWS: Final[Mapping[str, tuple[Callable[[Lake, Reader], DataFrame], StructType]
 }
 
 
-def _counts(source: str, record: Mapping[str, Any]) -> Iterable[tuple[str, tuple[int, ...]]]:
+def run_counts(source: str, record: Mapping[str, Any]) -> Iterable[tuple[str, tuple[int, ...]]]:
     """(the silver table, (lines, written, duplicates, quarantined)) for each table the run
     wrote, as its record states them."""
     counts = record["counts"]

@@ -969,3 +969,25 @@ Entry template:
   off that list: the generator should never make one.
 - **Lesson:** an exact check at dev is a claim about dev. Rare structural cases (two changes on
   one day, a late export meeting the next change) need the full size to show up at all.
+
+## 2026-12-04: a failed daily run ended in success (T3.2d)
+- **Symptom:** testing `publish_run_summary` through the scheduler, a day whose HRIS export was
+  empty failed at `ingest_hris` after its retries. Every task after it was `upstream_failed`.
+  The teardown published `status=failed failed_step=ingest-hris` and sent its alert. Yet
+  `make airflow-daily` printed `hirestream_daily: success in 211 s`.
+- **Root cause:** the teardown had `on_failure_fail_dagrun=True`, so that a summary that
+  couldn't publish would fail the run. Airflow 3.4 judges a run by its "effective leaves":
+  - a teardown counts only when that flag is set;
+  - a task whose downstream holds a teardown that counts is no longer a leaf.
+
+  The summary is downstream of every task, so the flag made it the run's only leaf, and its
+  success was the run's. The in-image tests had checked the flag was set; nothing had run a
+  failing day.
+- **Fix:** no `on_failure_fail_dagrun`. `metrics`, the chain's last step, is again the leaf
+  that decides the run, and an in-image test pins it as the only one. CI's `airflow` job now
+  runs a failing day and requires both a failed run and a summary row that says so. A summary
+  that can't publish now shows as a failed task, not a failed run. CI checks the summary's row
+  after each run, so a broken summary still fails CI. ADR-0048 records it.
+- **Lesson:** a run's state is part of the DAG's contract. Test the failure path through the
+  real scheduler, not only the wiring: the flag read as "fail the run if the summary fails",
+  and did something else.
