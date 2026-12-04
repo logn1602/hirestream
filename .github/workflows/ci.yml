@@ -150,8 +150,8 @@ jobs:
       - name: Build the image and run the DAG and image tests inside it
         if: steps.changed.outputs.run == 'true'
         run: make airflow-test
-      # .env.example's change-me values, except Airflow's secrets (refused as change-me), the
-      # runner's user id, and a lake of its own the scheduler can write.
+      # .env.example's change-me values, except Airflow's secrets and the PII salt (refused as
+      # change-me), the runner's user id, and a lake of its own the scheduler can write.
       - name: Configure the stack
         if: steps.changed.outputs.run == 'true'
         run: |
@@ -159,7 +159,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/lake"
           echo "AIRFLOW_UID=$(id -u)" >> "$GITHUB_ENV"
           echo "AIRFLOW_LAKE_DIR=$RUNNER_TEMP/lake" >> "$GITHUB_ENV"
-          for key in AIRFLOW_ADMIN_PASSWORD AIRFLOW_DB_PASSWORD AIRFLOW_JWT_SECRET; do
+          for key in AIRFLOW_ADMIN_PASSWORD AIRFLOW_DB_PASSWORD AIRFLOW_JWT_SECRET HIRESTREAM_PII_SALT; do
             value=$(openssl rand -hex 32)
             echo "::add-mask::$value"
             echo "$key=$value" >> "$GITHUB_ENV"
