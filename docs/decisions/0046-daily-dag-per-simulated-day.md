@@ -124,6 +124,11 @@
   truth 9 pass, 1 warn (HT3, as ADR-0038 expects at tiny), 0 fail both times. A run without a
   logical date failed on `'ds' is undefined` after 4 minutes of retries before this ADR's filter;
   with it, the run failed in 12 s with the filter's message.
+- **Measured in CI** (`airflow` job, ubuntu-latest): the bulk run took 213 s and the cleared one
+  110 s, ground truth 0 fail both times; the job took 11 min against 4 before, within its 40.
+- **e2e-tiny grows by the rerun:** its test took 4 min 27 s before, and 6 to 7.5 min with it
+  (7 min 35 s on a slow runner while GitHub was degraded), inside SPEC §17's 10 minutes but
+  with less room. If it nears 10 minutes, the rerun's fingerprints are the part to trim first.
 
 ## References
 - SPEC §12.1, §15, §20; ADR-0019, ADR-0021, ADR-0024, ADR-0030, ADR-0031, ADR-0032,
