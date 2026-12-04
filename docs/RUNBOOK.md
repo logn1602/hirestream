@@ -216,12 +216,12 @@ in T4.1) follows the same path and needs Shubh's approval. A required job must r
 pull request: a job skipped by a workflow-level `paths` filter never does, and blocks the merge.
 
 ## Pipeline runs
-<!-- Backfill and reading ops.pipeline_runs (T3.2c, T3.3). -->
+<!-- Backfill and reading ops.pipeline_runs (T3.2d, T3.3). -->
 
 ### The whole pipeline (T2.15; ADR-0037)
 One command runs the daily chain for a day, each step in a process of its own and all under one
-run id: the ATS extract, silver for each source, the silver gate, gold, the gold gate, the load,
-the warehouse gate and the metrics views.
+run id: the ATS extract, the HRIS landing check, silver for each source, the silver gate, gold,
+the gold gate, the load, the warehouse gate and the metrics views.
 
 - **From nothing, at dev** (the stack up, `.env` filled in):
 
@@ -257,7 +257,8 @@ the warehouse gate and the metrics views.
 ### A day through Airflow (T3.2; ADR-0046)
 `hirestream_daily` runs the same chain as `run pipeline`, a task per step, for the simulated day
 of the run's logical date. It has no schedule: trigger it for a day. The four silver sources run
-side by side (two tasks at a time), and a gate that fails stops every task after it.
+side by side (two tasks at a time), the ATS's after its extract and the HRIS's after its landing
+check, and a gate that fails stops every task after it.
 
 - **From nothing, at dev** (`make airflow-up` done, `.env` holding the `AIRFLOW_*` keys):
 
@@ -491,6 +492,39 @@ Needs at least one committed extract (`ingest ats`) and the PII salt (below).
 - **Speed:** at full (2.39 M rows), a rebuild takes about 3 minutes on this VM, most of it
   writing stage changes' 548 `change_date` partitions. A run with nothing new takes about
   20 s, mostly Spark starting.
+
+### HRIS landing (T3.2c; ADR-0047)
+Checks that silver can read a day's HRIS export, before it does. It copies nothing: the
+generator writes the export straight into `bronze/hris/`. No Spark, no `.env`, no record.
+
+- **Check a day:**
+
+  ```bash
+  uv run hirestream ingest hris --date 2025-12-31
+  ```
+
+  It reads the latest revision under `bronze/hris/snapshot_date=2025-12-31/`, which is the file
+  silver reads for the day, and prints its rows, any header name the alias map renames (`mgr_id
+  -> manager_id`), and the earlier revisions it supersedes. About 0.3 s at every preset.
+- **"nothing filed under ..."** (exit 0): the HRIS sent nothing for that day. The day's chain
+  goes on, and S-HR-01 warns at the silver gate (below). The generator skips one day a year on
+  purpose (ADR-0005).
+- **A failed check** (exit 1) stops the day before `silver_hris`, and with it the silver gate
+  and everything after. The message names the file:
+  - "the file is empty": silver's listing would skip it, so the day would be read from an
+    earlier revision or not at all;
+  - "not a gzip file of UTF-8 text that reads to its end": a truncated or corrupt upload;
+  - "the first line isn't a header": the first line doesn't name `snapshot_date`,
+    `employee_id` and `employment_status` after the alias map, so it is data or a header silver
+    can't read a row by. "names ... more than once" is a header with a repeated column;
+  - "unexpected HRIS file" or "the file name's date isn't its folder's": a file outside the
+    layout.
+- **Do:** ask the HRIS for a corrected file and land it beside the broken one as
+  `employees_YYYYMMDD_r2.csv.gz` (then `_r3`, ...); never rewrite a file in place. Then clear the
+  day's `ingest_hris` task with its downstream tasks (or run `run pipeline` again). The landing
+  passes on the new revision, and silver builds the day from it.
+- **A short file passes:** the landing doesn't count rows. S-HR-02 compares the day with the
+  one before at the silver gate, and blocks (the `hris_partial_file` drill, T3.6).
 
 ### HRIS silver (T2.5; ADR-0023)
 Needs HRIS bronze (`make generate`) and the PII salt (below).

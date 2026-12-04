@@ -84,7 +84,7 @@ def run(tmp_path: Path, steps: Steps, dbs: Databases, *, keep: bool) -> smoke.Sm
 def test_a_smoke_runs_in_a_lake_and_databases_of_its_own(tmp_path: Path) -> None:
     steps, dbs = Steps(), Databases()
     done = run(tmp_path, steps, dbs, keep=False)
-    assert done.ok and done.planned == len(done.results) == 13
+    assert done.ok and done.planned == len(done.results) == 14
     assert done.run_id.startswith("smoke-tiny-20261202T210000Z-")
     assert [server for server, _ in dbs.made] == ["ats-server", "wh-server"]
     assert sorted(dbs.dropped) == sorted(name for _, name in dbs.made)

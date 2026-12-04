@@ -11,8 +11,9 @@ run triggered without one fails at once.
   judge the silver runs that share it. Clearing the run reruns its tasks under the same id, so
   a silver or gold run that finished is skipped and a gate checks again under a new attempt.
 - **`mode`:** `incremental`, the daily mode, or `bulk` for a freshly backfilled lake's first run.
-- **Order:** the four silver sources run side by side, the ATS's after its extract. Each gate is
-  upstream of every step after it, so a blocking failure stops the run there (SPEC §12.1).
+- **Order:** the four silver sources run side by side, the ATS's after its extract and the
+  HRIS's after its landing check (ADR-0047). Each gate is upstream of every step after it, so a
+  blocking failure stops the run there (SPEC §12.1).
 """
 
 from __future__ import annotations
@@ -57,9 +58,10 @@ with DAG(
     doc_md=__doc__,
     **DAG_DEFAULTS,
 ):
-    ingest_ats = step("ingest-ats")
+    ingest_ats, ingest_hris = step("ingest-ats"), step("ingest-hris")
     silver = [step(f"silver-{source}") for source in SILVER_SOURCES]
     ingest_ats >> silver[SILVER_SOURCES.index("ats")]
+    ingest_hris >> silver[SILVER_SOURCES.index("hris")]
     dq_silver = step("dq-silver")
     silver >> dq_silver
     after = [step(name) for name in ("gold", "dq-gold", "load", "dq-warehouse", "metrics")]

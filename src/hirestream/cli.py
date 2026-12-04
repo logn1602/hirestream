@@ -289,6 +289,44 @@ def _wm(value: object) -> str:
     return _iso(value) if isinstance(value, datetime) else str(value)
 
 
+@ingest_app.command("hris")
+def ingest_hris(
+    day: Annotated[str, typer.Option("--date", help="The snapshot date to land, YYYY-MM-DD.")],
+) -> None:
+    """Check that the day's HRIS export can be read before silver does (SPEC §8, ADR-0047).
+    Exits 1 when it can't; a day with no file passes, and S-HR-01 warns at the silver gate."""
+    from hirestream.config import PipelineConfigError, load_pipeline_config
+    from hirestream.ingest.hris_land import HrisLandingError, check
+
+    try:
+        when = date.fromisoformat(day)
+    except ValueError as exc:
+        raise typer.BadParameter(f"not a YYYY-MM-DD date: {day!r}", param_hint="--date") from exc
+    try:
+        paths = load_pipeline_config().lake_paths()
+    except PipelineConfigError as exc:
+        raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
+    try:
+        landing = check(paths, when)
+    except HrisLandingError as exc:
+        typer.echo(f"ingest hris: {exc} (RUNBOOK: HRIS landing)", err=True)
+        raise typer.Exit(code=1) from exc
+    if landing.file is None:
+        typer.echo(
+            f"ingest hris: nothing filed under {landing.folder}/ for {when}; silver has no "
+            "snapshot for the day, and S-HR-01 warns at the silver gate"
+        )
+        return
+    landed = landing.file
+    lines = f"{landed.lines:,} row{'' if landed.lines == 1 else 's'}"
+    typer.echo(f"ingest hris: {landed.key}: {lines}, readable")
+    if landed.renamed:
+        names = ", ".join(f"{a} -> {b}" for a, b in sorted(landed.renamed.items()))
+        typer.echo(f"header renames {names} (the alias map)")
+    for key in landing.superseded:
+        typer.echo(f"supersedes {key}")
+
+
 @run_app.command("silver")
 def run_silver(
     source: Annotated[str, typer.Option(help="scheduling, jobboard, ats or hris.")],
@@ -541,10 +579,10 @@ def run_pipeline(
     ] = None,
 ) -> None:
     """Run the daily chain (SPEC §5.3, §15; ADR-0037), each step in a process of its own: the
-    ATS extract, silver for every source, the silver gate, gold, the gold gate, the load, the
-    warehouse gate and the metrics views. Stops at the first step that fails, so a blocking DQ
-    failure stops what comes after its gate. Needs the stack's databases and the PII salt (`uv
-    run --env-file .env`)."""
+    ATS extract, the HRIS landing check, silver for every source, the silver gate, gold, the gold
+    gate, the load, the warehouse gate and the metrics views. Stops at the first step that fails,
+    so a blocking DQ failure stops what comes after its gate. Needs the stack's databases and the
+    PII salt (`uv run --env-file .env`)."""
     from hirestream import pipeline
     from hirestream.config import PipelineConfigError, load_pipeline_config
 

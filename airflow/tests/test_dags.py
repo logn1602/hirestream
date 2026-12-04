@@ -120,7 +120,7 @@ class Daily(unittest.TestCase):
         self.assertEqual(type(self.dag.timetable).__name__, "NullTimetable")
 
     def test_a_task_per_step_of_the_packages_chain(self) -> None:
-        self.assertEqual(len(self.chain), 11)
+        self.assertEqual(len(self.chain), 12)
         expected = sorted(name.replace("-", "_") for name in self.chain)
         self.assertEqual(sorted(self.dag.task_ids), expected)
 
@@ -162,13 +162,13 @@ class Daily(unittest.TestCase):
         with self.assertRaises(ParamValidationError):
             self.dag.params.get_param("mode").resolve("weekly")
 
-    def test_silver_runs_side_by_side_and_the_ats_after_its_extract(self) -> None:
+    def test_silver_runs_side_by_side_the_ats_and_hris_after_their_landing(self) -> None:
         silver = [step for step in self.chain if step.startswith("silver-")]
         self.assertEqual(len(silver), 4)
+        landed = {"silver-ats": {"ingest_ats"}, "silver-hris": {"ingest_hris"}}
         for step in silver:
             with self.subTest(step=step):
-                upstream = {"ingest_ats"} if step == "silver-ats" else set()
-                self.assertEqual(self.task(step).upstream_task_ids, upstream)
+                self.assertEqual(self.task(step).upstream_task_ids, landed.get(step, set()))
         self.assertEqual(
             self.task("dq-silver").upstream_task_ids, {s.replace("-", "_") for s in silver}
         )

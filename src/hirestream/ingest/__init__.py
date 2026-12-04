@@ -1,1 +1,1 @@
-"""Landing source data in bronze: the ATS extract (SPEC §8), HRIS landing later (T2.5)."""
+"""Landing source data in bronze (SPEC §8): the ATS extract and the HRIS landing check."""

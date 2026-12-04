@@ -109,7 +109,7 @@ def test_the_pipeline_end_to_end(preset: str, tmp_path: Path, spark: SparkSessio
         built_again = lake_contents(spark, tmp_path / "lake")
     for output in (ran, again):
         steps = [line for line in output.splitlines() if line.startswith("== ") and " in " in line]
-        assert len(steps) == 11 and all(": ok in " in line for line in steps), output
+        assert len(steps) == 12 and all(": ok in " in line for line in steps), output
     for results in (gates, gates_again):
         assert [layer for layer, _, _ in results] == ["gold", "silver", "warehouse"]
         assert all(failed == 0 for _, _, failed in results), results  # X-04's own included
