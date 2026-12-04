@@ -39,7 +39,9 @@ the services, and `make down` stops them, keeping their data volumes.
 joins the stack's compose project, so its scheduler reaches the databases by service name. The UI
 is at `http://localhost:8080` (`AIRFLOW_PORT`); sign in as `AIRFLOW_ADMIN_USER`. `make
 airflow-check` runs the `hirestream_check` DAG through the scheduler and waits for it. `make
-airflow-down` stops Airflow and leaves the stack up; `make down` stops both (ADR-0044).
+airflow-daily DATE=D` runs `hirestream_daily` for a simulated day (Pipeline runs, "A day through
+Airflow"). `make airflow-down` stops Airflow and leaves the stack up; `make down` stops both
+(ADR-0044).
 
 | Service | Port | Does |
 |---|---|---|
@@ -195,8 +197,9 @@ After a full backfill, run `HIRESTREAM_FULL_LAKE=<lake root> uv run pytest -m fu
 ## Branch protection
 `main` is protected by the repository ruleset `protect-main`, versioned in
 `.github/rulesets/main.json`: pull request required (0 approvals, merge commits only), required
-checks `lint`, `test`, `secrets`, `stack` and `e2e-tiny` (from T2.15) from GitHub Actions, no
-force pushes, no deletion, no bypass actors.
+checks `lint`, `test`, `secrets`, `stack`, `e2e-tiny` (from T2.15) and `airflow` (from T3.2) from
+GitHub Actions, no force pushes, no deletion, no bypass actors. `airflow` always reports: when
+nothing it covers changed, it passes after its first step.
 
 - **Show what applies to main:** `gh api repos/logn1602/hirestream/rules/branches/main`
 - **Find the ruleset id:** `gh api repos/logn1602/hirestream/rulesets --jq '.[] | "\(.id) \(.name)"'`
@@ -208,11 +211,12 @@ force pushes, no deletion, no bypass actors.
 **Symptom:** every PR shows a check as "Expected", with "Waiting for status to be reported", and can't merge.
 **Cause:** a CI job was renamed or removed, so the required check name never reports.
 **Fix:** rename a job in `ci.yml` and the context in `main.json` in the same PR, then reapply the
-ruleset once it merges. Adding a required check (`e2e-tiny` in T2.15, `infra` in T4.1) follows the
-same path and needs Shubh's approval.
+ruleset once it merges. Adding a required check (`e2e-tiny` in T2.15, `airflow` in T3.2, `infra`
+in T4.1) follows the same path and needs Shubh's approval. A required job must report on every
+pull request: a job skipped by a workflow-level `paths` filter never does, and blocks the merge.
 
 ## Pipeline runs
-<!-- Rerunning a day, backfill, reading ops.pipeline_runs (T3.2, T3.3). -->
+<!-- Backfill and reading ops.pipeline_runs (T3.2c, T3.3). -->
 
 ### The whole pipeline (T2.15; ADR-0037)
 One command runs the daily chain for a day, each step in a process of its own and all under one
@@ -247,6 +251,39 @@ the warehouse gate and the metrics views.
   idempotent, so what already ran builds the same tables again.
 - **"pass --date: ... holds a, b"** (or "holds none"): the lake holds several generator runs, or
   none. Name the day, or regenerate (`--overwrite` replaces earlier runs' folders too).
+- **One step:** `--step silver-ats` (with `--run-id`, which the gates judge by) runs only that
+  step of the day's chain. It is what each task of `hirestream_daily` runs (below).
+
+### A day through Airflow (T3.2; ADR-0046)
+`hirestream_daily` runs the same chain as `run pipeline`, a task per step, for the simulated day
+of the run's logical date. It has no schedule: trigger it for a day. The four silver sources run
+side by side (two tasks at a time), and a gate that fails stops every task after it.
+
+- **From nothing, at dev** (`make airflow-up` done, `.env` holding the `AIRFLOW_*` keys):
+
+  ```bash
+  make generate PRESET=dev                       # replaces data/lake and the ats-db
+  make airflow-daily DATE=2025-12-31 MODE=bulk   # the first run on a fresh lake: bulk
+  uv run --env-file .env hirestream metrics check-ground-truth
+  ```
+
+  `make airflow-daily` triggers the run through the scheduler, waits for it, and prints each
+  task's state and the logs of any that failed. After a bulk run, later days run in the daily
+  mode: `make airflow-daily DATE=...` (`MODE=incremental` is the default).
+- **From the UI:** Trigger DAG, set the logical date to the day at 00:00 UTC, and `mode` if
+  bulk. A run triggered without a logical date fails at once: "trigger it with a logical date".
+- **One run per day:** Airflow refuses a second run with the same logical date. To run a day
+  again, clear its run: `make airflow-daily DATE=D CLEAR=1`, or Clear in the UI. The cleared run
+  keeps its mode and its run id, `daily-<day>-<8 hex>`, so silver and gold find their runs
+  finished and skip, each gate checks again under a new attempt, and the load and the metrics
+  views run again. The tables come out the same.
+- **A run id** is the same for every task of a DAG run, retries and clears included: the gates
+  judge the silver runs that share it. Find it in any task's log, on the line `run_id=daily-...`.
+- **A task fails:** it retries twice, after 1 and then 2 minutes. A gate that fails on the data
+  fails each try, each attempt recorded; the alerts are in its log and in Slack. Fix the cause,
+  then clear the failed task (Clear, "downstream" on) so it and everything after it run again.
+- **Any command, as a task runs it:** `make airflow-cli ARGS="dq run --layer silver --as-of
+  2026-01-01T00:00:00Z --run-id R"`, from `/opt/hirestream` in the scheduler.
 
 ### End to end (T2.15; ADR-0037)
 `tests/e2e/test_pipeline.py` runs `generate backfill`, `run pipeline --mode bulk` and
