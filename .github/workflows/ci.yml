@@ -101,9 +101,11 @@ jobs:
   # SPEC §15 and §20: tiny built in bulk, as hirestream_backfill builds it, must equal tiny built
   # one simulated day at a time, as hirestream_daily would, table for table (ADR-0049). 95
   # incremental runs, so it runs only when what builds the lake changed, and always reports.
+  # The test took 42 minutes on its first run here (2026-12-05): 60 leaves room without hiding a
+  # hang for long.
   equality-tiny:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:16.15
