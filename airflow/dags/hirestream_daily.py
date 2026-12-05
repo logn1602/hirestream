@@ -3,9 +3,9 @@
 A run processes the day of its logical date, as `hirestream run pipeline --date <day>` does: a
 task per step of that chain, each running `run pipeline --step <step>`, so the commands stay in
 the package. The DAG has no schedule, because the simulation's days aren't the calendar's: a run
-is triggered for a day (`make airflow-daily DATE=...`, or the UI with a logical date), and T3.4's
-live tail will trigger one per simulated day. Airflow allows one run per logical date, and a
-run triggered without one fails at once.
+is triggered for a day (`make airflow-daily DATE=...`, or the UI with a logical date), and
+`hirestream_live_tail` triggers one for each day it lands (ADR-0053). Airflow allows one run per
+logical date, and a run triggered without one fails at once.
 
 - **Incremental only:** each silver source processes what is new since its last run, and gold
   what silver touched. A freshly generated lake can start from its first day, or be built in

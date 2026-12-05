@@ -2,7 +2,7 @@
 .DEFAULT_GOAL := help
 .PHONY: help setup fmt lint test e2e smoke up down ps generate live-tail calibrate pipeline \
 	dashboards airflow-build airflow-test airflow-up airflow-check airflow-daily airflow-backfill \
-	airflow-cli airflow-down equality
+	airflow-live-tail airflow-cli airflow-down equality
 
 PRESET ?= tiny
 # Test processes (pytest-xdist): each starts its own Spark session. 0 runs in one process.
@@ -109,6 +109,12 @@ airflow-backfill: ## Run hirestream_backfill: the lake in bulk up to DATE (CLEAR
 	@test -n "$(DATE)" || { echo "make airflow-backfill needs DATE=YYYY-MM-DD, a simulated day" >&2; exit 1; }
 	$(AIRFLOW) exec -T airflow-scheduler bash -s hirestream_backfill --date $(DATE) --timeout 3600 \
 		$(if $(CLEAR),--clear) < airflow/run-dag.sh
+
+airflow-live-tail: ## Run hirestream_live_tail through DATE (PACE=seconds a day), then wait for the daily runs it triggers
+	@test -n "$(DATE)" || { echo "make airflow-live-tail needs DATE=YYYY-MM-DD, the last simulated day to land" >&2; exit 1; }
+	$(AIRFLOW) exec -T airflow-scheduler bash -s hirestream_live_tail --date $(DATE) \
+		--unpause hirestream_daily --then-wait hirestream_daily --logs --timeout $(or $(TIMEOUT),14400) \
+		$(if $(PACE),--conf '{"seconds_per_day": $(PACE)}') $(if $(CLEAR),--clear) < airflow/run-dag.sh
 
 airflow-cli: ## Run hirestream ARGS inside the scheduler, as a task does (needs make airflow-up)
 	$(AIRFLOW) exec -T -w /opt/hirestream airflow-scheduler hirestream $(ARGS)
