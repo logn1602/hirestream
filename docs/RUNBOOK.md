@@ -39,9 +39,11 @@ the services, and `make down` stops them, keeping their data volumes.
 joins the stack's compose project, so its scheduler reaches the databases by service name. The UI
 is at `http://localhost:8080` (`AIRFLOW_PORT`); sign in as `AIRFLOW_ADMIN_USER`. `make
 airflow-check` runs the `hirestream_check` DAG through the scheduler and waits for it. `make
-airflow-backfill DATE=D` builds the lake in bulk up to a simulated day, and `make airflow-daily
-DATE=D` runs one day incrementally (Pipeline runs: "Backfill", "A day through Airflow"). `make
-airflow-down` stops Airflow and leaves the stack up; `make down` stops both (ADR-0044).
+airflow-backfill DATE=D` builds the lake in bulk up to a simulated day, `make airflow-daily
+DATE=D` runs one day incrementally, and `make airflow-live-tail DATE=D` lands a held-back lake's
+days up to D, each processed by a daily run (Pipeline runs: "Backfill", "A day through Airflow",
+"The live tail through Airflow"). `make airflow-down` stops Airflow and leaves the stack up;
+`make down` stops both (ADR-0044).
 
 | Service | Port | Does |
 |---|---|---|
@@ -207,6 +209,13 @@ files, the same ats-db rows, the same ground truth.
   default; `PACE=0` (`--seconds-per-day 0`) lands them back to back. It takes the preset from the
   run's manifest. Each day prints `landed D: … stream lines in … files, hris … rows, ats … rows`,
   and landing the window's last day prints `complete: ground_truth=…`.
+- **Up to a day instead:** `--through 2025-03-31` lands the days after the last landed one up to
+  that day, and nothing if they have landed. Airflow's `hirestream_live_tail` uses it, so a retry
+  lands only what is left (The live tail through Airflow, below).
+- **Triggering Airflow from the laptop:** `--trigger-dag hirestream_daily` triggers a daily run
+  for each landed day through Airflow's REST API at `http://127.0.0.1:${AIRFLOW_PORT}`, signed in
+  as `AIRFLOW_ADMIN_USER` (ADR-0053). Without it, the days land with no run: trigger them with
+  `make airflow-daily`.
 - **What landing day D writes:** D's stream lines into bronze, D+1's HRIS file, and D+1's ATS
   changes into the ats-db in one transaction. The HRIS and the ATS run a day ahead of the
   streams, as they do in a backfill.
@@ -219,9 +228,11 @@ files, the same ats-db rows, the same ground truth.
 - **Stopped halfway (Ctrl-C, SIGTERM, a crash):** run it again. A day whose ATS changes were
   committed but not yet recorded in the manifest isn't committed twice, and its files are written
   again with the same bytes.
-- **Symptom:** `… live-tail.lock exists`. **Cause:** a tail is running on this run, or one was
-  killed outright (SIGKILL, a crash). **Fix:** if no `hirestream generate live-tail` process is
-  running, remove the file.
+- **Symptom:** `… live-tail.lock exists, held by process N on H`. **Cause:** a tail is running on
+  this run, or one was killed outright on another host. A tail killed on this host (an OOM kill,
+  a restarted container) leaves a lock the next tail takes over, since its process is gone; a
+  container that was recreated has another host name, so its lock can't be judged. **Fix:** if no
+  `hirestream generate live-tail` process is running, remove the file.
 - **Symptom:** `replaying run … reproduced …`, or `… another config, seed or generator version`.
   **Cause:** this checkout's generator or config isn't the one that wrote the lake. **Fix:**
   regenerate with `make generate HOLD_BACK=N`.
@@ -351,8 +362,8 @@ of the run's logical date. It has no schedule: trigger it for a day. The four si
 side by side (two tasks at a time), the ATS's after its extract and the HRIS's after its landing
 check, and a gate that fails stops every task after it.
 
-- **After a backfill** (above), the next simulated day, once its data has landed (T3.4's live
-  tail will trigger these):
+- **After a backfill** (above), the next simulated day, once its data has landed
+  (`hirestream_live_tail` triggers these as it lands the days, below):
 
   ```bash
   make airflow-daily DATE=2026-01-01
@@ -381,6 +392,50 @@ check, and a gate that fails stops every task after it.
   log shows what it published (A failed run, below).
 - **Any command, as a task runs it:** `make airflow-cli ARGS="dq run --layer silver --as-of
   2026-01-01T00:00:00Z --run-id R"`, from `/opt/hirestream` in the scheduler.
+
+### The live tail through Airflow (T3.4c; ADR-0053)
+`hirestream_live_tail` lands a held-back lake's days as they happen, one simulated day a minute,
+and triggers `hirestream_daily` for each day it lands. Phase 3's exit runs it for 14 days.
+
+- **From nothing, at dev** (`make airflow-up` done):
+
+  ```bash
+  make airflow-cli ARGS="generate backfill --preset dev --hold-back-days 14 --overwrite"
+  make airflow-backfill DATE=2025-12-17     # the last landed day: sim_end - 14
+  make airflow-live-tail DATE=2025-12-31    # land through the window's end
+  make airflow-cli ARGS="metrics check-ground-truth"
+  ```
+
+  The first command replaces the lake's source data and the ats-db, as `make generate` does.
+- **What it does:** the DAG's one task, `land`, runs `hirestream generate live-tail --through
+  <logical date> --trigger-dag hirestream_daily` in the scheduler. Each landed day triggers that
+  day's daily run, named `live_tail__<day>__<generator run>`. The window's last day also lands
+  the lines that arrive in the following days (up to 5 at tiny, 7 at dev), and triggers a daily
+  run for each of those days too, so the pipeline sees every line. Daily runs run one at a time
+  and start in the order they were triggered, so they fall behind the tail and catch up after it.
+- **`make airflow-live-tail DATE=D`:** unpauses `hirestream_daily`, triggers the tail for D,
+  waits for it and prints its log, then waits for every daily run created since and prints a
+  line per run (day, state, seconds). It exits 1 if the tail or any of those runs failed.
+  `PACE=0` lands the days back to back; `TIMEOUT=S` sets the wait (default 4 hours).
+- **From the UI:** Trigger DAG on `hirestream_live_tail` with the last day to land as the logical
+  date; `seconds_per_day` empty keeps one a minute. Unpause `hirestream_daily` first.
+- **The tail failed:** fix the cause, then `make airflow-live-tail DATE=D CLEAR=1` (or Clear in
+  the UI): the cleared task lands what is left. A day the stopped tail had triggered but not
+  recorded is landed again with the same files, and its daily run is the one already triggered.
+- **A daily run failed:** the tail goes on landing, as a source would, and later runs still run,
+  one at a time. Fix the cause and clear the failed run's failed task, downstream on (A failed
+  run, below).
+- **Symptom:** `hirestream_daily is paused`. **Fix:** `make airflow-live-tail` unpauses it; from
+  the UI, unpause it, then clear the tail.
+- **Symptom:** `hirestream_daily already has a run for D that isn't live_tail__…`. **Cause:** a
+  run for that day from another lake (an earlier tail or `make airflow-daily`), since Airflow
+  keeps one run per logical date. **Fix:** delete those runs (Browse, Dag Runs), or start Airflow
+  over (Airflow, above), then clear the tail.
+- **Symptom:** `Airflow at … refused admin's sign-in: HTTP 401`. **Cause:** the admin's password
+  in Airflow isn't `.env`'s `AIRFLOW_ADMIN_PASSWORD` (`airflow-init` creates the admin only when
+  it is missing). **Fix:** reset it (Airflow, above).
+- **Memory and slots:** the tail holds one of the scheduler's two task slots while it runs, so
+  daily runs go one task at a time until it ends.
 
 ### A failed run
 Every run ends by publishing its summary into the warehouse (T3.2d; ADR-0048):
