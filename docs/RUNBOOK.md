@@ -247,9 +247,11 @@ generated lake is built; `hirestream_daily` carries on from the next day, increm
   holds (late deliveries land up to a week after `sim_end`), `hirestream_daily` gives the same
   silver, quarantine and gold tables. `make equality` checks that at tiny, in about 26
   minutes on a laptop (`HIRESTREAM_TEST_ATS_DSN`, as for `make e2e`).
-- **In CI it runs after the merge** (`.github/workflows/equality.yml`, ADR-0050): about 43
-  minutes, on a push to main that changes what builds the lake, every night at 07:23 UTC, and on
-  demand. It never runs on a pull request and is not a required check.
+- **In CI it runs after the merge** (`.github/workflows/equality.yml`, ADR-0050): 42 to 62
+  minutes, depending on the runner, on a push to main that changes what builds the lake, every
+  night at 07:23 UTC, and on demand. It never runs on a pull request and is not a required
+  check. The step stops itself after 90 minutes, as a failure with an error line: GitHub would
+  report a job past its own `timeout-minutes` as cancelled, like a run replaced while waiting.
   - **Check a branch before its merge:** `gh workflow run equality.yml --ref <branch>`, then
     `gh run watch` on the run it starts.
   - **Runs on main:** `gh run list --workflow equality.yml --branch main`. A failed run that
