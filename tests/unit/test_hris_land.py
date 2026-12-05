@@ -27,7 +27,7 @@ def put(root: Path, name: str, content: bytes | None = None, *, header: str | No
     if content is None:
         first = csv_line(list(COLUMNS)) if header is None else header
         rows = [csv_line(list(employee(DAY, e).values())) for e in ("E000001", "E000002")]
-        content = gzip.compress("".join(f"{line}\n" for line in [first, *rows]).encode())
+        content = gzip.compress("".join(f"{line}\n" for line in [first, *rows]).encode(), mtime=0)
     path = root / key
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
@@ -67,39 +67,82 @@ def test_the_alias_maps_a_renamed_header(tmp_path: Path) -> None:
 
 
 def test_a_short_file_passes_for_the_gate_to_judge(tmp_path: Path) -> None:
-    put(tmp_path, "employees_20250331.csv.gz", gzip.compress(csv_line(list(COLUMNS)).encode()))
+    header_only = gzip.compress(csv_line(list(COLUMNS)).encode(), mtime=0)
+    put(tmp_path, "employees_20250331.csv.gz", header_only)
     result = check(LakePaths.from_root(tmp_path), DAY)
     assert result.file is not None and result.file.lines == 0  # S-HR-02's to judge (T3.6)
 
 
+# Each case names its own id: pytest would otherwise build ids from the bytes, and gzip's header
+# holds a time unless mtime is given, so xdist workers that collect a second apart would see
+# different tests and stop the run (main, 2026-12-04; PR #64).
 @pytest.mark.parametrize(
     ("name", "content", "header", "message"),
     [
-        ("employees_20250331.csv.gz", b"", None, "the file is empty, and silver's listing"),
-        ("employees_20250331.csv.gz", b"snapshot_date,employee_id", None, "not a gzip file"),
-        (
+        pytest.param(
             "employees_20250331.csv.gz",
-            gzip.compress(b"snapshot_date,employee_id,employment_status\n" * 50)[:-12],
+            b"",
+            None,
+            "the file is empty, and silver's listing",
+            id="empty",
+        ),
+        pytest.param(
+            "employees_20250331.csv.gz",
+            b"snapshot_date,employee_id",
+            None,
+            "not a gzip file",
+            id="not-gzip",
+        ),
+        pytest.param(
+            "employees_20250331.csv.gz",
+            gzip.compress(b"snapshot_date,employee_id,employment_status\n" * 50, mtime=0)[:-12],
             None,
             "reads to its end",
+            id="cut-short",
         ),
-        ("employees_20250331.csv.gz", gzip.compress(b"\xff\xfe\n"), None, "UTF-8"),
-        ("employees_20250331.csv.gz", gzip.compress(b""), None, "the first line isn't a header"),
-        (
+        pytest.param(
+            "employees_20250331.csv.gz",
+            gzip.compress(b"\xff\xfe\n", mtime=0),
+            None,
+            "UTF-8",
+            id="not-utf8",
+        ),
+        pytest.param(
+            "employees_20250331.csv.gz",
+            gzip.compress(b"", mtime=0),
+            None,
+            "the first line isn't a header",
+            id="no-header",
+        ),
+        pytest.param(
             "employees_20250331.csv.gz",
             None,
             csv_line(list(employee(DAY, "E000003").values())),
             "doesn't name snapshot_date, employee_id, employment_status",
+            id="header-lacks-columns",
         ),
-        (
+        pytest.param(
             "employees_20250331.csv.gz",
             None,
             "snapshot_date,employee_id,employment_status,manager_id,mgr_id",
             "names manager_id more than once",
+            id="column-twice-after-aliases",
         ),
-        ("employees_20250330.csv.gz", None, None, "the file name's date isn't its folder's"),
-        ("employees_20250331_r1.csv.gz", None, None, "a correction's revision is 2 or more"),
-        ("employees.csv", None, None, "unexpected HRIS file"),
+        pytest.param(
+            "employees_20250330.csv.gz",
+            None,
+            None,
+            "the file name's date isn't its folder's",
+            id="date-not-folders",
+        ),
+        pytest.param(
+            "employees_20250331_r1.csv.gz",
+            None,
+            None,
+            "a correction's revision is 2 or more",
+            id="revision-1",
+        ),
+        pytest.param("employees.csv", None, None, "unexpected HRIS file", id="unexpected-name"),
     ],
 )
 def test_a_file_silver_couldnt_read_stops_the_day(
