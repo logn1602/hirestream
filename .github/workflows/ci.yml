@@ -123,12 +123,14 @@ jobs:
 
   # The Airflow image (ADR-0044): builds it, runs the DAG and image tests inside it, then starts
   # the stack with Airflow and runs hirestream_check through the scheduler, then
-  # hirestream_backfill on a tiny lake, twice (ADR-0046, ADR-0049), then a hirestream_daily day
-  # that fails, checking each run's summary (ADR-0048). The job always runs, so it can be a required check that
-  # never leaves a PR waiting, and stops after its first step when nothing it covers has changed.
+  # hirestream_backfill on a tiny lake that holds its last two days back, twice (ADR-0046,
+  # ADR-0049), then hirestream_live_tail, which lands those days and triggers hirestream_daily for
+  # each (ADR-0053), then a hirestream_daily day that fails, checking each run's summary
+  # (ADR-0048). The job always runs, so it can be a required check that never leaves a PR
+  # waiting, and stops after its first step when nothing it covers has changed.
   airflow:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7
         with:
@@ -139,9 +141,12 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: |
           # src/hirestream/pipeline.py: hirestream_daily has a task per step of its chain, and
-          # its teardown publishes the run's summary (warehouse/run_summary.py).
+          # its teardown publishes the run's summary (warehouse/run_summary.py);
+          # hirestream_live_tail runs the generator's live tail, which triggers runs through
+          # airflow_api.py.
           paths=(airflow/ docker/ .dockerignore pyproject.toml uv.lock .github/workflows/ci.yml
-            src/hirestream/pipeline.py src/hirestream/warehouse/run_summary.py)
+            src/hirestream/pipeline.py src/hirestream/warehouse/run_summary.py
+            src/hirestream/generator/live_tail.py src/hirestream/airflow_api.py)
           if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             echo "No commit to compare with: checking the image."
             echo "run=true" >> "$GITHUB_OUTPUT"
@@ -176,16 +181,14 @@ jobs:
         if: steps.changed.outputs.run == 'true'
         run: make airflow-check
       # The generator writes the scheduler's lake and the stack's ats-db, as `make generate`
-      # does on a laptop; tiny's window ends on 2025-03-31.
-      - name: Generate a tiny lake
+      # does on a laptop; tiny's window ends on 2025-03-31, and the live tail lands the last two
+      # days (ADR-0052).
+      - name: Generate a tiny lake, its last two days held back
         if: steps.changed.outputs.run == 'true'
-        run: make airflow-cli ARGS="generate backfill --preset tiny"
-      - name: Run hirestream_backfill up to tiny's last day
+        run: make airflow-cli ARGS="generate backfill --preset tiny --hold-back-days 2"
+      - name: Run hirestream_backfill up to the last landed day
         if: steps.changed.outputs.run == 'true'
-        run: make airflow-backfill DATE=2025-03-31
-      - name: Check the warehouse against the ground truth
-        if: steps.changed.outputs.run == 'true'
-        run: make airflow-cli ARGS="metrics check-ground-truth"
+        run: make airflow-backfill DATE=2025-03-29
       # publish_run_summary, the run's teardown, wrote one row (ADR-0048).
       - name: Check the run's summary in the warehouse
         if: steps.changed.outputs.run == 'true'
@@ -199,10 +202,7 @@ jobs:
       # finished, the gates check again, and the load replaces the warehouse's tables.
       - name: Clear that run and wait for it to run again
         if: steps.changed.outputs.run == 'true'
-        run: make airflow-backfill DATE=2025-03-31 CLEAR=1
-      - name: Check the ground truth again
-        if: steps.changed.outputs.run == 'true'
-        run: make airflow-cli ARGS="metrics check-ground-truth"
+        run: make airflow-backfill DATE=2025-03-29 CLEAR=1
       # The cleared run keeps its run id, so its summary replaced the first one's.
       - name: Check the summary again, still one row
         if: steps.changed.outputs.run == 'true'
@@ -212,19 +212,41 @@ jobs:
             -e QUERY="$query" warehouse-db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "$QUERY"')
           echo "ops.pipeline_runs: $found"
           [[ "$found" == "success|12|12" ]]
+      # The tail lands 2025-03-30 and 2025-03-31 back to back, each triggering hirestream_daily
+      # for its day, and the window's last day also for each later day its late lines arrive on
+      # (ADR-0053); the target waits for every one of those runs.
+      - name: Run the live tail through the window's end, and the daily runs it triggers
+        if: steps.changed.outputs.run == 'true'
+        run: make airflow-live-tail DATE=2025-03-31 PACE=0 TIMEOUT=2400
+      - name: Check the warehouse against the ground truth
+        if: steps.changed.outputs.run == 'true'
+        run: make airflow-cli ARGS="metrics check-ground-truth"
+      # The backfill's summary and one per daily run, each with all 12 steps done.
+      - name: Check every run's summary
+        if: steps.changed.outputs.run == 'true'
+        run: |
+          query="SELECT logical_date, run_id, status, steps_succeeded, steps FROM ops.pipeline_runs
+            ORDER BY logical_date, run_id"
+          found=$(docker compose -f docker/docker-compose.yml --env-file .env exec -T \
+            -e QUERY="$query" warehouse-db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "$QUERY"')
+          echo "$found"
+          [[ $(grep -c "^2025-0[34]-[0-9]*|daily-.*|success|12|12$" <<<"$found") -ge 3 ]]
+          [[ $(grep -vc "|success|12|12$" <<<"$found") -eq 0 ]]
       # An empty HRIS export (ADR-0047) fails ingest_hris after its retries: the run must end
-      # failed, its teardown still publishing a summary that says so (ADR-0048).
+      # failed, its teardown still publishing a summary that says so (ADR-0048). The day after
+      # the last the tail triggered, whose export would otherwise be missing.
       - name: Run a day that fails, and check it ends failed with its summary
         if: steps.changed.outputs.run == 'true'
         run: |
-          : > "$RUNNER_TEMP/lake/bronze/hris/snapshot_date=2025-03-30/employees_20250330_r2.csv.gz"
-          if make airflow-daily DATE=2025-03-30 > "$RUNNER_TEMP/failed.txt" 2>&1; then
+          day="$RUNNER_TEMP/lake/bronze/hris/snapshot_date=2025-04-06"
+          mkdir -p "$day" && : > "$day/employees_20250406_r1.csv.gz"
+          if make airflow-daily DATE=2025-04-06 > "$RUNNER_TEMP/failed.txt" 2>&1; then
             cat "$RUNNER_TEMP/failed.txt"
-            echo "hirestream_daily should have failed for 2025-03-30" && exit 1
+            echo "hirestream_daily should have failed for 2025-04-06" && exit 1
           fi
           grep -E "hirestream_daily: |publish_run_summary|ingest_hris" "$RUNNER_TEMP/failed.txt"
           grep -q "hirestream_daily: failed in" "$RUNNER_TEMP/failed.txt"
-          query="SELECT status, failed_step FROM ops.pipeline_runs WHERE logical_date = '2025-03-30'"
+          query="SELECT status, failed_step FROM ops.pipeline_runs WHERE logical_date = '2025-04-06'"
           found=$(docker compose -f docker/docker-compose.yml --env-file .env exec -T \
             -e QUERY="$query" warehouse-db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "$QUERY"')
           echo "ops.pipeline_runs: $found"
