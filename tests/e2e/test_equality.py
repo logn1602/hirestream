@@ -13,7 +13,8 @@ test runs them). The steps run their own CLI commands, but in this process, thro
 runner, so the 95 runs share one Spark session: through `hirestream run pipeline`, six JVMs
 would start for each day.
 
-`make equality` runs it; CI's `equality-tiny` job, when the code it covers changed.
+`make equality` runs it, and so does CI's `equality` workflow (ADR-0050): after a merge that
+changes the code it covers, every night, and on dispatch, but never on a pull request.
 """
 
 from __future__ import annotations

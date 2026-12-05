@@ -214,6 +214,8 @@ nothing it covers changed, it passes after its first step.
 ruleset once it merges. Adding a required check (`e2e-tiny` in T2.15, `airflow` in T3.2, `infra`
 in T4.1) follows the same path and needs Shubh's approval. A required job must report on every
 pull request: a job skipped by a workflow-level `paths` filter never does, and blocks the merge.
+So `equality-tiny`, which runs only after the merge (`equality.yml`, ADR-0050), is never a
+required check.
 
 ## Pipeline runs
 
@@ -244,8 +246,21 @@ generated lake is built; `hirestream_daily` carries on from the next day, increm
 - **It equals the daily runs.** Built day by day from the lake's first day to the last day bronze
   holds (late deliveries land up to a week after `sim_end`), `hirestream_daily` gives the same
   silver, quarantine and gold tables. `make equality` checks that at tiny, in about 26
-  minutes on a laptop (43 in CI) (`HIRESTREAM_TEST_ATS_DSN`, as for `make e2e`); CI's `equality-tiny` runs it when what
-  builds the lake changed.
+  minutes on a laptop (`HIRESTREAM_TEST_ATS_DSN`, as for `make e2e`).
+- **In CI it runs after the merge** (`.github/workflows/equality.yml`, ADR-0050): 42 to 62
+  minutes, depending on the runner, on a push to main that changes what builds the lake, every
+  night at 07:23 UTC, and on demand. It never runs on a pull request and is not a required
+  check. The step stops itself after 90 minutes, as a failure with an error line: GitHub would
+  report a job past its own `timeout-minutes` as cancelled, like a run replaced while waiting.
+  - **Check a branch before its merge:** `gh workflow run equality.yml --ref <branch>`, then
+    `gh run watch` on the run it starts.
+  - **Runs on main:** `gh run list --workflow equality.yml --branch main`. A failed run that
+    `docs/PROGRESS.md` doesn't name by its run id is the next task, ahead of the next unchecked
+    one (`/next-task` checks); the fix's PROGRESS row names every run it answers. The suspects are
+    the commits since the last run that passed.
+  - **The nightly stopped running:** GitHub disables a public repository's schedules after 60
+    days without activity. Re-enable the workflow in the Actions tab, or
+    `gh workflow enable equality.yml`.
 - **`make equality` fails with tables listed:** those tables differ between the two builds. Rerun
   the test with a breakpoint after the builds (`tmp_path` keeps both lakes) and compare the
   tables' rows; a difference is an incremental path that misses a change (a touched partition

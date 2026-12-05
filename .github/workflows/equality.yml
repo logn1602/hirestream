@@ -1,0 +1,99 @@
+name: equality
+
+# SPEC §15 and §20: tiny built in bulk, as hirestream_backfill builds it, must equal tiny built
+# one simulated day at a time, as hirestream_daily would, table for table (ADR-0049). The test
+# takes 43 minutes in CI, so it runs after the merge, never on a pull request, and it is not a
+# required check (ADR-0050). A failed run on main makes fixing it the next task.
+on:
+  push:
+    branches: [main]
+    # What builds the lake's tables and what the test reads them with: the package but for the
+    # parts that write none (the gates, the warehouse, the dashboards, the tools that only
+    # report), with the two DQ modules the test reads every table through added back; the
+    # contracts; the generator's and the pipeline's config; the test and its helpers; the
+    # toolchain; this file. A "!" pattern drops what the patterns above it matched, and a plain
+    # pattern after it adds a path back. A push that matches nothing starts no run.
+    paths:
+      - src/hirestream/**
+      - "!src/hirestream/dq/**"
+      - src/hirestream/dq/tables.py
+      - src/hirestream/dq/records.py
+      - "!src/hirestream/warehouse/**"
+      - "!src/hirestream/dashboards/**"
+      - "!src/hirestream/alerts.py"
+      - "!src/hirestream/doctor.py"
+      - "!src/hirestream/smoke.py"
+      - contracts/**
+      - config/generator/**
+      - config/pipeline/**
+      - tests/e2e/test_equality.py
+      - tests/cli.py
+      - tests/pg.py
+      - tests/pii.py
+      - pyproject.toml
+      - uv.lock
+      - .python-version
+      - Makefile
+      - .github/workflows/equality.yml
+  # Every night on main's latest commit, whatever changed: it covers what the filter above can
+  # miss and what changes outside the repository (the runner image, an action's major tag), and
+  # a seeded test that fails only some nights has a bug of its own. 07:23 UTC is off the hour,
+  # when GitHub delays scheduled runs the most.
+  schedule:
+    - cron: "23 7 * * *"
+  # On demand, on any branch: gh workflow run equality.yml --ref <branch>
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time per branch, and none cancelled once it starts: a newer run waits, and
+# replaces any older one still waiting. Each commit on main holds the ones before it, so the
+# newest covers them.
+concurrency:
+  group: equality-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  equality-tiny:
+    runs-on: ubuntu-latest
+    # The test took 42 and 43 minutes on PR #63, and about 62 on a slower runner, where the 95
+    # daily runs took 57 minutes instead of 41 and the job's old 60 cut it off before the
+    # comparison (main, 2026-12-05). GitHub reports a job past timeout-minutes as cancelled, not
+    # failed, so the step stops itself first, as a failure, after 90 minutes; the job's 100 is a
+    # backstop.
+    timeout-minutes: 100
+    services:
+      postgres:
+        image: postgres:16.15
+        env:
+          POSTGRES_USER: hirestream
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hirestream_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U hirestream -d hirestream_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      HIRESTREAM_TEST_ATS_DSN: postgresql://hirestream:postgres@localhost:5432/hirestream_test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      # timeout signals make's whole process group (pytest and the JVM with it), then kills
+      # what's left two minutes later.
+      - name: make equality, stopped as a failure after 90 minutes
+        run: |
+          rc=0
+          timeout --kill-after=2m 90m make equality || rc=$?
+          if [[ $rc -eq 124 || $rc -eq 137 ]]; then
+            echo "::error::make equality ran past 90 minutes and was stopped"
+          fi
+          exit "$rc"

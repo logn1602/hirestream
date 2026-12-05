@@ -19,7 +19,7 @@ If the spec is wrong, ambiguous, or out of date (library versions, AWS APIs), st
 ## Commands
 Created in T0.2; keep this list current as targets are added.
 - `make setup`: `uv sync` + `pre-commit install`
-- `make fmt` / `make lint` / `make test` / `make e2e`; `make test` runs on 4 pytest-xdist workers, one file per worker (`WORKERS=0` for one process), leaves out the `slow` and `e2e` tests, and fails under 85% coverage; `make e2e [PRESET=tiny|dev]` runs the whole pipeline through the CLI in a temporary lake and throwaway databases on `HIRESTREAM_TEST_ATS_DSN`'s server (CI's `e2e-tiny`; RUNBOOK "End to end"); `make equality` builds tiny in bulk and day by day and requires the same tables, about 26 minutes on a laptop and 43 in CI (CI's `equality-tiny`, when what builds the lake changed; ADR-0049, RUNBOOK "Backfill")
+- `make fmt` / `make lint` / `make test` / `make e2e`; `make test` runs on 4 pytest-xdist workers, one file per worker (`WORKERS=0` for one process), leaves out the `slow` and `e2e` tests, and fails under 85% coverage; `make e2e [PRESET=tiny|dev]` runs the whole pipeline through the CLI in a temporary lake and throwaway databases on `HIRESTREAM_TEST_ATS_DSN`'s server (CI's `e2e-tiny`; RUNBOOK "End to end"); `make equality` builds tiny in bulk and day by day and requires the same tables, about 26 minutes on a laptop; in CI, `equality.yml` runs it after the merge (on a push to main that changes what builds the lake, nightly, and on `gh workflow run equality.yml [--ref <branch>]`), 42 to 62 minutes by runner and stopped as a failure at 90, never on a PR and not a required check (ADR-0049, ADR-0050; RUNBOOK "Backfill")
 - `uv run pre-commit run --all-files`: every hook on the whole tree (first run builds hook envs)
 - `make up` / `make down` / `make ps`: the local stack (needs `.env`: `cp .env.example .env`); ats-db `localhost:15432`, warehouse-db `localhost:15433`, Metabase `localhost:3000`
 - `make generate PRESET=tiny|dev|full [SEED=N]` runs `hirestream generate backfill --overwrite`, which **replaces** generated source data under `data/lake/` (HRIS in `bronze/hris/`, manifest, `ground_truth.json` and `generation_report.md` in `_runs/<run_id>/`)
@@ -48,7 +48,7 @@ Created in T0.2; keep this list current as targets are added.
 ## Session protocol (every task)
 1. Verify identity: `git var GIT_AUTHOR_IDENT` must show `logn1602 <90748064+logn1602@users.noreply.github.com>`, and `gh auth status` must show `logn1602`. If not, stop and tell Shubh.
 2. `git switch main && git pull --ff-only` (skip the pull while no remote exists, i.e. T0.1). The working tree must be clean.
-3. Take the next unchecked task in `docs/PROGRESS.md` (or the one Shubh names). Read its SPEC sections, related ADRs, and the code it touches.
+3. Take the next unchecked task in `docs/PROGRESS.md` (or the one Shubh names). First, though: a failed `equality` run on main (a push, the nightly or a dispatch) that PROGRESS doesn't name by its run id makes fixing it the next task (ADR-0050; `/next-task` runs the check). Read its SPEC sections, related ADRs, and the code it touches.
 4. Post a plan: goal, files, tests, commands, risks, branch name. Then go straight to implementation and PR, unless a stop condition in the pace rules applies.
 5. Branch: `<type>/<task-id>-<slug>` (e.g. `feat/t1.3-hris-dynamics`).
 6. Implement in small commits with tests alongside the code. Before each commit, `make lint` and the tests for the modules it touches pass; the full `make test` passes once before pushing.

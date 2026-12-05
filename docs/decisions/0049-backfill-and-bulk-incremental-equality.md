@@ -100,6 +100,12 @@
   test job's 25-minute budget and e2e's 10 (SPEC §17).
 
 ## Consequences
+- **Amended by ADR-0050 (2026-12-04):** decision 6's job moved to `.github/workflows/equality.yml`
+  and no longer runs on pull requests: on a push to main that changes what builds the lake (a
+  workflow-level `paths` filter), nightly and on `workflow_dispatch`. It stays out of the required
+  checks, and a failed run on main is the next task. Its first run on main took about 62
+  minutes on a slower runner and hit the 60 below, which GitHub reports as cancelled, so the
+  step now stops itself after 90 minutes, as a failure.
 - **Measured on the laptop** (tiny, seed 1602, a 10-core Apple silicon Mac): the test passed,
   every silver, quarantine and gold table the same. The bulk build took 32 s and the 95 daily
   runs (2025-01-01 to 2025-04-05) 1,535 s: 9.7 s on the first day, 13.7 s on 2025-01-31, 19.1 s
