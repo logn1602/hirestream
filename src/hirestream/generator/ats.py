@@ -642,7 +642,11 @@ class ATS:
         return next(t for t in self._wf.world.teams if t.name == team).manager_id is None
 
     def _at(self, day: date, app: Application) -> int:
-        return self._at_city(day, self._rq.reqs[app.req_id].location_city)
+        """When a decision on `app` is made on `day`: a moment in business hours in its req's
+        city, but never before the application's last change (ADR-0051). A late-night
+        submission in Seattle can be hours past the next day's business hours in Bengaluru in
+        UTC. The draw happens either way, so the random stream doesn't move."""
+        return max(self._at_city(day, self._rq.reqs[app.req_id].location_city), app.updated_ms)
 
     def _at_city(self, day: date, city: str) -> int:
         """A moment in business hours on `day`, local to `city`, as epoch milliseconds."""

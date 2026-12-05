@@ -2,8 +2,9 @@ import itertools
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
@@ -20,7 +21,7 @@ from hirestream.generator.ats import (
     ht4_bucket,
 )
 from hirestream.generator.calendar import build_calendar
-from hirestream.generator.candidates import CandidateRegistry
+from hirestream.generator.candidates import CandidateRegistry, Submission
 from hirestream.generator.config import GeneratorConfig, load_config
 from hirestream.generator.events import CountingSink
 from hirestream.generator.jobboard import JobBoard
@@ -107,6 +108,53 @@ def test_stage_changes_follow_the_state_machine(run: Run) -> None:
             status, stage = change.to_status, change.to_stage
         app = run.ats.applications[app_id]
         assert (app.status, app.stage) == (status, stage)
+
+
+def test_an_applications_changes_run_forward_in_time(run: Run) -> None:
+    """ADR-0051: no change comes before the one it follows, and `updated_at` is the newest."""
+    for app_id, changes in _history(run.ats).items():
+        times = [c.changed_ms for c in changes]
+        assert times == sorted(times), app_id
+        assert run.ats.applications[app_id].updated_ms == times[-1], app_id
+
+
+def test_a_decision_never_comes_before_the_application(
+    base_config_path: Path, tmp_path: Path
+) -> None:
+    """ADR-0051. At 23:30 in Seattle it is already 07:30 UTC the next day. With business hours
+    of 9 to 10 in Bengaluru, a recruiter there decides the next day between 03:30 and 04:30 UTC:
+    before the submission, unless the decision waits for it. Every first screen rejects after
+    exactly one day here, so the old generator fails this every time."""
+    raw = yaml.safe_load(base_config_path.read_text())
+    raw["scheduling"]["business_hours_local"] = [9, 10]
+    raw["ats"]["external"]["p_advance"]["applied"] = 0.0
+    raw["ats"]["external"]["p_withdraw"]["applied"] = 0.0
+    raw["ats"]["stage_delay_days"]["applied"] = {"median": 1.0, "sigma": 0.0}
+    raw["ats"]["rejection_delay_multiplier"] = 1.0
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    cfg = load_config(path, "tiny")
+    plan = SeedPlan(1602)
+    cal = build_calendar(cfg)
+    wf = Workforce(build_world(cfg, plan), cfg, plan.rng("workforce"), cal["workforce.reorg"].start)
+    rq = Requisitions(cfg, plan.rng("requisitions"), wf)
+    registry = CandidateRegistry(cfg.ats.reapply_probability)
+    ats = ATS(cfg, plan.rng("ats"), plan.faker_seed("ats"), wf, rq, registry)
+    day = cfg.window.sim_start
+    req = rq.active_reqs()[0]
+    req.location_city = "Bengaluru"
+    late = datetime(day.year, day.month, day.day, 23, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    submitted = int(late.timestamp() * 1000)
+    candidate = registry.external(np.random.default_rng(0), 1, "Seattle", day)
+    app_id = registry.new_application_id()
+    ats.step(day, [Submission(app_id, candidate, req.req_id, "career_site", submitted)], {}, [], [])
+    ats.step(day + timedelta(days=1), [], {}, [], [])
+
+    app = ats.applications[app_id]
+    assert (app.status, app.status_reason) == ("rejected", "not_selected")
+    opened, rejected = _history(ats)[app_id]
+    assert opened.changed_ms == submitted
+    assert rejected.changed_ms == submitted == app.updated_ms  # it waited for the submission
 
 
 def test_offers_match_their_applications(run: Run) -> None:
