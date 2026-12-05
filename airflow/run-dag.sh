@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Triggers a DAG through the scheduler, as the UI's Trigger button does, and waits for the run:
-# `make airflow-check` and `make airflow-daily` (ADR-0044, ADR-0046). Runs inside the
-# scheduler's container, fed on stdin:
+# `make airflow-check`, `make airflow-daily` and `make airflow-backfill` (ADR-0044, ADR-0046,
+# ADR-0049). Runs inside the scheduler's container, fed on stdin:
 #   docker compose ... exec -T airflow-scheduler bash -s <dag_id> [options] < airflow/run-dag.sh
 # Options:
-#   --date D      the run's logical date, D 00:00 UTC (hirestream_daily's simulated day)
-#   --conf JSON   the run's params, such as {"mode": "bulk"}
+#   --date D      the run's logical date, D 00:00 UTC (the simulated day of hirestream_daily
+#                 and hirestream_backfill)
+#   --conf JSON   the run's params, as JSON
 #   --clear       instead of a new run, clear the run for --date and wait for it to run again
 #   --timeout S   how long to wait, in seconds (default 900)
 # Prints each task's state, and the logs of any that did not succeed. Exits 1 unless the run
