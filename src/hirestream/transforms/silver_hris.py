@@ -30,7 +30,11 @@ The table, quarantine and records are versioned together (`versions`, ADR-0024).
 2. Check the salt, then choose the version to write: a new one, named after the run, for bulk
    or before the first publish; the live one otherwise. A new version is emptied first.
 3. List all of bronze/hris (a few hundred files at most) and stop if a file a record lists has
-   changed in place. New files are those no record lists; their dates are the touched dates.
+   changed in place. New files are those no record lists; their dates are the touched dates. An
+   incremental run takes only the dates before its as-of: a snapshot is taken at the end of its
+   day, so a file for a later date can't have landed yet. A backfilled lake holds every date of
+   its window, and a run for its first day would otherwise read them all (ADR-0049). A bulk run
+   reads every date, as a stream's bulk run reads every hour.
 4. For each touched date, read only its latest revision, and rebuild that date's partitions of
    the table and quarantine from it.
 5. Write the record (files, superseded files, counts, headers) into the version; publish a new
@@ -48,7 +52,7 @@ import re
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from functools import reduce
 from typing import Any, Final
 
@@ -256,7 +260,8 @@ def run(
             f"{len(changed)} processed HRIS file(s) changed in place, e.g. {changed[0]!r}: "
             "bronze is append-only, and a correction is a new revision; rebuild with --mode bulk"
         )
-    new = [f for f in files if f.info.key not in seen]
+    due = as_of.astimezone(UTC).date()  # an incremental run's dates end before it (ADR-0049)
+    new = [f for f in files if f.info.key not in seen and (mode == "bulk" or f.day < due)]
     touched = sorted({f.day for f in new})
     latest = {f.day: f for f in sorted(files, key=lambda f: f.revision) if f.day in touched}
     read = [latest[day] for day in touched]

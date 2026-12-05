@@ -6,7 +6,7 @@ file changed in place."""
 
 import shutil
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -387,6 +387,22 @@ def test_a_run_with_nothing_new_writes_nothing(lake: Lake) -> None:
     assert quiet.record.touched == () and quiet.record.objects == ()
     assert quiet.record.counts == {"files": 0, "files_read": 0, "lines": 0, "written": 0,
                                    "collapsed": 0, "quarantined": {}}  # fmt: skip
+
+
+def test_an_incremental_run_takes_only_the_dates_before_its_as_of(lake: Lake) -> None:
+    # A backfilled lake holds every date of its window; the run for D1 must not read D2 (ADR-0049).
+    put_snapshot(lake, D1, [employee(D1, "E1")])
+    put_snapshot(lake, D2, [employee(D2, "E1", team="Data")])
+
+    def day(run_id: str, as_of: datetime, mode: Mode = "incremental") -> HrisSilverRun:
+        return silver_hris.run(lake, TEST_KEY, RunContext(run_id, STARTED), mode=mode, as_of=as_of)
+
+    end_of_d1 = datetime(2025, 3, 4, tzinfo=UTC)  # D2 begins: D1's snapshot has landed
+    assert day("t1", end_of_d1 - timedelta(hours=1)).record.touched == ()
+    first = day("t2", end_of_d1)
+    assert first.record.touched == (D1,) and first.record.counts["files"] == 1
+    assert day("t3", end_of_d1 + timedelta(days=1)).record.touched == (D2,)
+    assert day("t4", end_of_d1, mode="bulk").record.touched == (D1, D2)  # bulk reads every date
 
 
 def test_an_unknown_mode_is_refused(lake: Lake) -> None:
