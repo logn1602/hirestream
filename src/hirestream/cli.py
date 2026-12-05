@@ -214,13 +214,27 @@ def backfill(
 
 @generate_app.command("live-tail")
 def live_tail(
-    days: Annotated[int, typer.Option(min=1, help="Simulated days to land.")],
+    days: Annotated[int | None, typer.Option(min=1, help="Simulated days to land.")] = None,
+    through: Annotated[
+        str | None,
+        typer.Option(
+            help="Land the days up to this one, YYYY-MM-DD, instead of a number of days; "
+            "nothing if they have landed (ADR-0053)."
+        ),
+    ] = None,
     seconds_per_day: Annotated[
         float | None,
         typer.Option(
             min=0,
             help="Wall-clock seconds per simulated day. Default: the config's "
             "live_tail.sim_days_per_wall_minute (one a minute); 0 lands them back to back.",
+        ),
+    ] = None,
+    trigger_dag: Annotated[
+        str | None,
+        typer.Option(
+            help="Trigger a run of this Airflow DAG for each landed day, through Airflow's REST "
+            "API (HIRESTREAM_AIRFLOW_URL, AIRFLOW_ADMIN_USER, AIRFLOW_ADMIN_PASSWORD; ADR-0053).",
         ),
     ] = None,
     config: Annotated[
@@ -232,14 +246,24 @@ def live_tail(
 ) -> None:
     """Land the next days of the lake's run as they happen: a backfill made with
     --hold-back-days, continued (ADR-0052). Streams into bronze, the HRIS snapshot, the ATS's
-    changes into the ats-db, a day at a time; the ground truth once the window is complete."""
+    changes into the ats-db, a day at a time; the ground truth once the window is complete. With
+    --trigger-dag, each landed day triggers that DAG's run for it, and the window's last day one
+    for each later day its late lines arrive on (ADR-0053)."""
+    from hirestream import airflow_api
     from hirestream.generator.errors import LiveTailError
     from hirestream.generator.live_tail import LandedDay, exit_on_sigterm, run_live_tail, the_run
 
+    if (days is None) == (through is None):
+        raise typer.BadParameter("give --days or --through, one of them", param_hint="--days")
+    try:
+        target = None if through is None else date.fromisoformat(through)
+    except ValueError as exc:
+        bad = f"not a YYYY-MM-DD date: {through!r}"
+        raise typer.BadParameter(bad, param_hint="--through") from exc
     root = resolve_lake_root(lake_root)
     try:
-        preset = the_run(root)[1].preset
-        resolved = load_config(config, preset)
+        run = the_run(root)[1]
+        resolved = load_config(config, run.preset)
     except LiveTailError as exc:
         raise typer.BadParameter(str(exc), param_hint="--lake-root") from exc
     pace = (
@@ -247,6 +271,15 @@ def live_tail(
         if seconds_per_day is None
         else seconds_per_day
     )
+    airflow = None
+    if trigger_dag is not None:
+        try:  # before anything lands: a paused DAG or a wrong password stops the tail here
+            airflow = airflow_api.Airflow(airflow_api.Settings.from_env())
+            airflow.check_runnable(trigger_dag)
+            airflow_api.run_id(run.window.sim_end, run.run_id)
+        except airflow_api.AirflowError as exc:
+            typer.echo(f"live tail: {exc}", err=True)
+            raise typer.Exit(1) from exc
 
     def landed(day: LandedDay) -> None:
         hris = "no hris file" if day.hris_rows is None else f"hris {day.hris_rows:,} rows"
@@ -254,16 +287,29 @@ def live_tail(
             f"landed {day.day}: {day.stream_lines:,} stream lines in {day.stream_files:,} "
             f"files, {hris}, ats {day.ats_rows:,} rows ({day.seconds:.1f} s)"
         )
+        if airflow is None or trigger_dag is None:
+            return
+        note = f"Triggered by the live tail of generator run {run.run_id}, landing {day.day}"
+        for each in day.arrival_days:
+            done = airflow.trigger(trigger_dag, each, airflow_api.run_id(each, run.run_id), note)
+            how = "triggered" if done.created else "already triggered"
+            typer.echo(f"{how} {trigger_dag} for {each}: {done.run_id}")
 
     try:
         with exit_on_sigterm():
             result = run_live_tail(
-                resolved, root, days, ats_dsn=resolve_ats_dsn(), seconds_per_day=pace,
-                on_landed=landed,
+                resolved, root, days, through=target, ats_dsn=resolve_ats_dsn(),
+                seconds_per_day=pace, on_landed=landed,
             )  # fmt: skip
-    except (LiveTailError, AtsDbError) as exc:
+    except (LiveTailError, AtsDbError, airflow_api.AirflowError) as exc:
         typer.echo(f"live tail: {exc}", err=True)
         raise typer.Exit(1) from exc
+    if not result.landed:
+        typer.echo(
+            f"run_id={result.run_id}: landed through {result.landed_through} already, so "
+            "nothing to land"
+        )
+        return
     typer.echo(
         f"run_id={result.run_id}: replayed in {result.replay_s:.1f} s, landed "
         f"{len(result.landed)} days through {result.landed_through}"
