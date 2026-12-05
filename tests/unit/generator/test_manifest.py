@@ -8,12 +8,15 @@ import pytest
 
 from hirestream.generator.calendar import CalendarEvent
 from hirestream.generator.config import Window
+from hirestream.generator.errors import ReplayMismatchError
 from hirestream.generator.manifest import (
     MANIFEST_NAME,
+    FileEntry,
     RunManifest,
     file_entry,
     git_state,
     read_manifest,
+    replayed_entry,
     write_manifest,
 )
 
@@ -78,6 +81,27 @@ def test_deterministic_view_ignores_identity_fields() -> None:
     )
     assert a.deterministic_view() == b.deterministic_view()
     assert a.deterministic_view() != _manifest(seed=7).deterministic_view()
+
+
+def test_a_manifest_knows_how_far_its_run_has_landed(tmp_path: Path) -> None:
+    """ADR-0052: a backfill that holds days back records the last day it landed; a manifest
+    from before the live tail has no such field and is complete."""
+    old = _manifest()
+    assert old.landed_through is None and old.last_landed == date(2025, 3, 31) and old.complete
+    held = _manifest(landed_through=date(2025, 3, 26))
+    assert held.last_landed == date(2025, 3, 26) and not held.complete
+    assert read_manifest(write_manifest(held, tmp_path)) == held
+    assert _manifest(landed_through=date(2025, 3, 31)).complete
+
+
+def test_a_replay_takes_the_runs_own_entry_or_refuses() -> None:
+    entry = FileEntry(path="bronze/hris/x.csv.gz", sha256="0" * 64, bytes=10, records=3)
+    existing = {entry.path: entry}
+    assert replayed_entry(existing, entry.path, 3) is entry
+    with pytest.raises(ReplayMismatchError, match="has 3 records in it"):
+        replayed_entry(existing, entry.path, 4)
+    with pytest.raises(ReplayMismatchError, match="has no such file"):
+        replayed_entry(existing, "bronze/hris/y.csv.gz", 3)
 
 
 def test_unknown_manifest_field_is_rejected(tmp_path: Path) -> None:
