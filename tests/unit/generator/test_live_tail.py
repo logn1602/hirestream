@@ -1,10 +1,16 @@
 """The live tail (ADR-0052): a backfill that holds days back, continued day by day, ends as the
 lake a full backfill writes, and every simulated day's ATS rows stay well inside the extract's
-overlap. The ats-db side is in tests/integration/test_live_tail.py."""
+overlap. Through Airflow (ADR-0053): a target day holds across tries, a day is heard before it is
+recorded, and the last day names the days its late lines arrive on. The ats-db side is in
+tests/integration/test_live_tail.py."""
 
 import filecmp
+import os
 import shutil
 import signal
+import socket
+import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from itertools import pairwise
@@ -43,6 +49,7 @@ from hirestream.generator.run import (
 )
 from hirestream.generator.seeds import SeedPlan
 from hirestream.generator.simulation import Simulation
+from hirestream.generator.sinks import arrival_day
 from hirestream.generator.world import build_world
 from hirestream.transforms.common.ats import OVERLAP_HOURS
 
@@ -287,3 +294,116 @@ def test_sigterm_ends_the_tail_as_ctrl_c_does() -> None:
             handler(signal.SIGTERM, None)
         assert stopped.value.code == 143
     assert signal.getsignal(signal.SIGTERM) is before
+
+
+def _through(
+    cfg: GeneratorConfig, lake: Path, day: date, heard: list[LandedDay]
+) -> list[LandedDay]:
+    found = run_live_tail(
+        cfg, lake, through=day, ats_dsn=None, seconds_per_day=0, on_landed=heard.append
+    )
+    return found.landed
+
+
+def test_a_tail_lands_through_a_day_and_a_second_try_lands_nothing(
+    tiny: GeneratorConfig, tmp_path: Path
+) -> None:
+    """ADR-0053: Airflow retries a task with the same arguments, so the tail takes the day to
+    land through, the run's logical date, and a try after the first finds nothing to land."""
+    hold_back_backfill(tiny, tmp_path, 4, run_id="r")
+    heard: list[LandedDay] = []
+    assert [d.day for d in _through(tiny, tmp_path, date(2025, 3, 29), heard)] == [
+        date(2025, 3, 28), date(2025, 3, 29)
+    ]  # fmt: skip
+    again = run_live_tail(
+        tiny, tmp_path, through=date(2025, 3, 29), ats_dsn=None, seconds_per_day=0
+    )
+    assert (again.landed, again.landed_through, again.replay_s) == ([], date(2025, 3, 29), 0.0)
+    assert not again.complete
+    past_the_end = r"window ends on 2025-03-31: .* not through 2025-04-01"
+    with pytest.raises(LiveTailError, match=past_the_end):
+        _through(tiny, tmp_path, date(2025, 4, 1), heard)
+    with pytest.raises(ValueError, match="not both"):
+        run_live_tail(tiny, tmp_path, 1, through=date(2025, 3, 30), ats_dsn=None, seconds_per_day=0)
+    with pytest.raises(ValueError, match="not both"):
+        run_live_tail(tiny, tmp_path, ats_dsn=None, seconds_per_day=0)
+    assert len(heard) == 2
+
+
+def test_a_day_is_heard_before_it_is_recorded_and_again_after_a_stop(
+    tiny: GeneratorConfig, tmp_path: Path
+) -> None:
+    """The tail triggers a day's run before the manifest records the day, so a tail that stops
+    in between lands the day again and triggers it again: no landed day goes without a run."""
+    full, lake = tmp_path / "full", tmp_path / "held"
+    run_backfill(tiny, full, run_id="r")
+    hold_back_backfill(tiny, lake, 2, run_id="r")
+    path = _manifest_path(lake)
+    recorded: list[tuple[date, date]] = []
+
+    def airflow_down_on_the_last(day: LandedDay) -> None:
+        recorded.append((day.day, read_manifest(path).last_landed))
+        if day.day == date(2025, 3, 31):
+            raise RuntimeError("Airflow is down")
+
+    with pytest.raises(RuntimeError, match="Airflow is down"):
+        run_live_tail(
+            tiny, lake, through=date(2025, 3, 31), ats_dsn=None, seconds_per_day=0,
+            on_landed=airflow_down_on_the_last,
+        )  # fmt: skip
+    assert recorded == [
+        (date(2025, 3, 30), date(2025, 3, 29)), (date(2025, 3, 31), date(2025, 3, 30))
+    ]  # fmt: skip
+    assert read_manifest(path).last_landed == date(2025, 3, 30)
+    assert not (path.parent / "ground_truth.json").exists()
+    assert not (path.parent / LOCK_NAME).exists()
+
+    heard: list[LandedDay] = []
+    assert [d.day for d in _through(tiny, lake, date(2025, 3, 31), heard)] == [date(2025, 3, 31)]
+    a, b = read_manifest(_manifest_path(full)), read_manifest(path)
+    assert b.complete and a.deterministic_view() == b.deterministic_view()
+
+
+def test_the_last_day_names_every_day_its_late_lines_arrive_on(
+    tiny: GeneratorConfig, tmp_path: Path
+) -> None:
+    """A day's lines arrive on that day, but the window's last day writes the lag tail too: the
+    lines that arrive in the days after the window. A daily run for each sees every line, as the
+    ground truth's job board count needs (ADR-0053)."""
+    hold_back_backfill(tiny, tmp_path, 2, run_id="r")
+    before, last = _tail(tiny, tmp_path, 2)
+    assert before.arrival_days == (date(2025, 3, 30),)
+    parts = [p.relative_to(tmp_path).as_posix() for p in (tmp_path / "bronze").rglob("*.jsonl.gz")]
+    latest = max(arrival_day(p) for p in parts)
+    assert latest > tiny.window.sim_end
+    assert last.arrival_days[0] == tiny.window.sim_end and last.arrival_days[-1] == latest
+    assert all((b - a).days == 1 for a, b in pairwise(last.arrival_days))
+
+
+def _ended_pid() -> int:
+    done = subprocess.run(
+        [sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, check=True
+    )
+    return int(done.stdout)
+
+
+def test_a_lock_left_by_a_killed_tail_on_this_host_is_taken_over(
+    tiny: GeneratorConfig, tmp_path: Path
+) -> None:
+    """ADR-0053: a tail killed outright (an OOM kill, a restarted container) leaves its lock, and
+    Airflow's retry runs on the same host: its process is gone, so the lock is taken over. A
+    live process's lock, or another host's, which can't be judged from here, is refused."""
+    hold_back_backfill(tiny, tmp_path, 3, run_id="r")
+    lock = tmp_path / RUNS_DIR / "r" / LOCK_NAME
+    host = socket.gethostname()
+    lock.write_text(f"{_ended_pid()} {host}\n")
+    assert [d.day for d in _tail(tiny, tmp_path, 1)] == [date(2025, 3, 29)]
+    assert not lock.exists()
+
+    lock.write_text(f"{os.getpid()} {host}\n")
+    with pytest.raises(LiveTailError, match=rf"held by process {os.getpid()} on {host}"):
+        _tail(tiny, tmp_path, 1)
+    lock.write_text(f"{_ended_pid()} a-recreated-container\n")
+    with pytest.raises(LiveTailError, match="on a-recreated-container: another live tail"):
+        _tail(tiny, tmp_path, 1)
+    assert read_manifest(_manifest_path(tmp_path)).last_landed == date(2025, 3, 29)
