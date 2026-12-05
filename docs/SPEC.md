@@ -167,9 +167,9 @@ Local database passwords live in `.env` (gitignored). `.env.example` documents e
 
 ### 5.3 CLI surface (Typer)
 ```
-hirestream generate backfill --preset {tiny,dev,full} [--seed N] [--incident NAME ...]
+hirestream generate backfill --preset {tiny,dev,full} [--seed N] [--incident NAME ...] [--hold-back-days N]   # ADR-0052: land through sim_end - N
 hirestream generate calibrate --preset {tiny,dev,full} [--seed N ...]   # ADR-0016: calibration over seeds
-hirestream generate live-tail --days N [--sink kinesis]
+hirestream generate live-tail --days N [--seconds-per-day S]   # ADR-0052: land a held-back run's next days; --sink kinesis in Phase 4
 hirestream ingest ats
 hirestream ingest hris --date YYYY-MM-DD
 hirestream run silver --source {scheduling,jobboard,ats,hris} [--mode {incremental,bulk}]
@@ -229,7 +229,7 @@ Parameters: `config/generator/base.yaml`. Code never hard-codes a rate or distri
 - Time in `applied` and `recruiter_screen`: lognormal `stage_delay_days` (rejections × `rejection_delay_multiplier`). Time in `phone_screen` and `onsite` is **emergent**: scheduling lead time + reschedules + the wait for all feedback (capped at `feedback_wait_cap_days`) + `interview_stage_decision_delay_days`. Slow feedback therefore slows hiring, on purpose.
 - The gate decision is sampled first; interview recommendations are then sampled consistent with it (`recommendation_given_decision`).
 - Offers: accept probability = base − `per_day` × max(0, days_to_offer − `threshold_days`), floored at `accept_probability_floor` (HT4). Accepted offers get a start date. `no_start_probability` of accepted offers flip to `no_start` 1 to 10 days after the start date: a late correction the accumulating snapshot must absorb.
-- Writes go to the ATS schema in §7.4. Backfill mode bulk-loads the final state plus the full `application_stage_changes` history with `COPY`; live-tail mode applies daily inserts and updates.
+- Writes go to the ATS schema in §7.4. Backfill mode bulk-loads the final state plus the full `application_stage_changes` history with `COPY`; the live tail commits each simulated day's inserts and updates in one transaction, with their true times (ADR-0052).
 - Interview-stage stand-in until T1.7, offers and seats, how hires join the workforce, no-starts, and the ATS go-live ramp: **ADR-0008**.
 
 ### 6.7 Scheduling service
@@ -265,6 +265,7 @@ Under `<lake>/_runs/<run_id>/`:
 - `manifest.json` holds the preset, seed, config hash, git commit, the resolved special-event calendar, and per-file sha256 and counts.
 - `ground_truth.json` holds realized facts before chaos: hires and offers by month × channel × internal; transfers and promotions by month; feedback latency quantiles overall and by overload flag; realized HT1 to HT4 effect sizes; injected duplicates, malformed, and unresolvable counts by source and kind; expected quarantine counts by reason.
 - `generation_report.md` holds counts per source and event type, calibration results against `calibration_targets` (pass/warn), runtime, and peak RSS.
+- A backfill with `--hold-back-days N` stops N days before `sim_end`: the manifest records `landed_through`, and the ground truth and the report are written when the live tail lands the window's last day. Hold-back plus live tail writes what a full backfill writes (**ADR-0052**).
 
 What each count and calibration target means, UTC months, expected quarantine, and which file is hashed: **ADR-0015**.
 
@@ -343,7 +344,7 @@ bronze/
 ```
 - Bronze is append-only; nothing in it is ever rewritten. In S3 it expires after 30 days.
 - **Don't trust hour prefixes to be complete.** Firehose can deliver an object into an hour prefix after that hour has passed. Silver tracks processed objects in `state/bronze_manifest/<source>/` (key, size, mtime/etag, run_id); each run processes unseen objects from a trailing listing window (default 48 h of prefixes; full listing in bulk mode).
-- ATS extract (`hirestream ingest ats`): mutable tables are pulled incrementally with `updated_at > watermark − 1 h overlap` (catches in-flight transactions; the resulting duplicates are resolved in silver). `application_stage_changes` is pulled with `change_id > last_max_change_id`. Watermarks advance only after the extract is durably written: one write-once record per extract under `state/ats_watermarks/` (ADR-0021 replaced the single `state/ats_watermarks.json`). Known limitation: hard deletes are invisible to watermark extraction (CDC is a stretch goal, §23). One snapshot for all tables, COPY → Parquet, the watermark records, reloaded sources, and the `change_id` limitation: **ADR-0021**.
+- ATS extract (`hirestream ingest ats`): mutable tables are pulled incrementally with `updated_at > watermark − 24 h overlap` (catches in-flight transactions, and the live tail's simulated days, whose ATS rows span about 37 hours of UTC: **ADR-0052**; the resulting duplicates are resolved in silver). `application_stage_changes` is pulled with `change_id > last_max_change_id`. Watermarks advance only after the extract is durably written: one write-once record per extract under `state/ats_watermarks/` (ADR-0021 replaced the single `state/ats_watermarks.json`). Known limitation: hard deletes are invisible to watermark extraction (CDC is a stretch goal, §23). One snapshot for all tables, COPY → Parquet, the watermark records, reloaded sources, and the `change_id` limitation: **ADR-0021**.
 - HRIS landing checks that the file exists, is non-empty, and has a header, then copies it unchanged. The file is already in bronze in both environments, so nothing is copied; a day with no file passes for S-HR-01 to warn about, and the check reads the latest revision as silver does (`hirestream ingest hris --date D`; **ADR-0047**).
 
 ## 9. Silver: cleaned and conformed

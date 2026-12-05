@@ -153,6 +153,9 @@ aren't needed.
 - **An overlap on `change_id`.** Deferred (§7).
 
 ## Consequences
+- **Amended by ADR-0052 (2026-12-05):** the overlap is 24 h. The live tail commits a simulated
+  day at a time, and one day's rows span about 37 hours of UTC, so a row can commit up to 13.5 h
+  older than the newest already extracted.
 - **Silver must be idempotent under overlap:** the same row arrives in several extracts. T2.4b
   merges by primary key, latest `updated_at`, then latest `extract_ts`.
 - **Bronze grows on every run:** overlap rows land again each run, and a crashed extract leaves
