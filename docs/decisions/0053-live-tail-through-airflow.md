@@ -108,6 +108,22 @@
   different chain from the one the 14 days check.
 
 ## Consequences
+- **Phase 3's exit, at dev through the local scheduler,** with no manual step: RUNBOOK's four
+  commands, against throwaway databases, `make airflow-live-tail DATE=2025-12-31` at the default
+  pace.
+  - **Before the tail:** the generator held the last 14 days back (31 s), and the backfill to
+    2025-12-17 took 298 s.
+  - **The tail:** it replayed the run in 13.1 s, then landed a day a minute, 14 days in 800 s, and
+    triggered 21 daily runs: the 14 days, and the 7 after the window that its late lines arrive
+    on.
+  - **The daily runs:** every one succeeded with 12 of 12 steps, in 132 to 188 s. The four that
+    ran beside the tail, one task at a time, took 178 to 188 s. The last ended 52 min 39 s after
+    the tail started, 58 min after the generator did.
+  - **The ground truth check:** 10 of 10. The job board's 1,630,695 events are exact, and HT3 is
+    3.142.
+  - **Memory:** Docker's containers peaked at 5.90 GiB of 7.75, during the bulk backfill (the
+    scheduler at 3.78 GiB). The scheduler peaked at 3.04 GiB while the tail ran, and 2.96 GiB
+    after.
 - **At tiny, through the local scheduler** (the CI job's flow):
   - the backfill to 2025-03-29 took 94 s;
   - the tail replayed in 1.0 s and landed both days in 7 s;
@@ -116,12 +132,23 @@
     a full bulk build's (17,984 and 8,276 employee-days), and the job board's 175,202 events are
     exact;
   - all eight runs' summaries show 12 of 12 steps.
-- **The days after the window run the gates on almost no data:** S-JB-06's volume check (an
-  error, not blocking) finds no events dated after `sim_end`, and S-HR-01 warns that no HRIS
-  snapshot came. Neither stops the run.
+- **CI's `airflow` job takes 47 min, up from 12 to 16:** on the runner, the tail's seven daily
+  runs took 28 min 42 s, about 4 min each. The job's timeout goes from 40 to 75 min, and the
+  tail's wait gets 50, since the same work takes up to half as long again on a slower runner
+  (ADR-0050). The job still stops after its first step when nothing it covers changed.
+- **The days after the window run the gates on almost no data:** at dev, 969 job board lines
+  arrive on the first and 53 down to 1 on the others; 11 scheduling lines, then 3 or fewer. No
+  run stops, but every warning and failure alerts:
+  - S-HR-01 warns on each of them: no HRIS snapshot comes;
+  - S-JB-06's volume check (an error, not blocking) finds no events dated after `sim_end`: it
+    failed on 6 of the 7 and warned on the other;
+  - S-SCH-05 warned on 3, when no scheduling line had arrived for over 26 h;
+  - S-JB-07 failed once, when 4 of 36 job board lines were copies.
+- **X-03 warns on every day at dev,** the backfill included: A000015091, E001278's internal hire
+  of 2025-07-08, whose move the ground truth lists among those the HRIS may not show
+  (`late_export`, ADR-0041). It isn't the tail's doing.
 - **A tail killed in a container that is then recreated** (`make airflow-up` rebuilding it
   mid-tail) leaves its lock for a person (RUNBOOK "The live tail through Airflow").
-- **The daily runs fall behind the tail** at one a minute and catch up after it, one at a time.
 
 ## References
 - `docs/SPEC.md` §5.3, §15

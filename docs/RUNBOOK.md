@@ -407,6 +407,8 @@ and triggers `hirestream_daily` for each day it lands. Phase 3's exit runs it fo
   ```
 
   The first command replaces the lake's source data and the ats-db, as `make generate` does.
+  It takes about an hour: the backfill 5 min, the tail 14 min, then the 21 daily runs at 2 to 3
+  min each, the last ending about 53 min after the tail starts (T3.4c's run).
 - **What it does:** the DAG's one task, `land`, runs `hirestream generate live-tail --through
   <logical date> --trigger-dag hirestream_daily` in the scheduler. Each landed day triggers that
   day's daily run, named `live_tail__<day>__<generator run>`. The window's last day also lands
@@ -434,8 +436,13 @@ and triggers `hirestream_daily` for each day it lands. Phase 3's exit runs it fo
 - **Symptom:** `Airflow at … refused admin's sign-in: HTTP 401`. **Cause:** the admin's password
   in Airflow isn't `.env`'s `AIRFLOW_ADMIN_PASSWORD` (`airflow-init` creates the admin only when
   it is missing). **Fix:** reset it (Airflow, above).
+- **Alerts on the days after the window:** those days carry only late lines, so their gates warn
+  or fail without blocking, and each result alerts (to Slack too, with a webhook): S-HR-01 (no
+  HRIS snapshot), S-JB-06 (no job board events dated that day), S-SCH-05 (no scheduling line for
+  over 26 h), at times S-JB-07 (a few copies among a few dozen lines). Expected; nothing to fix.
 - **Memory and slots:** the tail holds one of the scheduler's two task slots while it runs, so
-  daily runs go one task at a time until it ends.
+  daily runs go one task at a time until it ends. At dev the scheduler peaked at 3.0 GiB then,
+  and the bulk backfill before it at 3.8 GiB.
 
 ### A failed run
 Every run ends by publishing its summary into the warehouse (T3.2d; ADR-0048):
