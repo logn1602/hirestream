@@ -98,6 +98,65 @@ jobs:
       - run: uv sync --locked
       - run: make e2e PRESET=tiny
 
+  # SPEC §15 and §20: tiny built in bulk, as hirestream_backfill builds it, must equal tiny built
+  # one simulated day at a time, as hirestream_daily would, table for table (ADR-0049). About 96
+  # incremental runs, so it runs only when what builds the lake changed, and always reports.
+  equality-tiny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    services:
+      postgres:
+        image: postgres:16.15
+        env:
+          POSTGRES_USER: hirestream
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hirestream_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U hirestream -d hirestream_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      HIRESTREAM_TEST_ATS_DSN: postgresql://hirestream:postgres@localhost:5432/hirestream_test
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the first step compares with the PR's base, or the push's last commit
+      - name: Anything to check?
+        id: changed
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # What writes the lake's tables, and what it reads: the generator, the contracts and
+          # the pipeline's settings. The gates, the warehouse and the dashboards write none.
+          paths=(src/hirestream/transforms/ src/hirestream/ingest/ src/hirestream/generator/
+            src/hirestream/cli.py src/hirestream/config.py src/hirestream/pipeline.py
+            src/hirestream/resources.py contracts/ config/generator/ config/pipeline/
+            tests/e2e/test_equality.py pyproject.toml uv.lock Makefile .github/workflows/ci.yml)
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "No commit to compare with: checking the equality."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif changed=$(git diff --name-only "$BASE" HEAD -- "${paths[@]}") && [[ -n "$changed" ]]; then
+            printf 'Changed since %s:\n%s\n' "${BASE:0:7}" "$changed"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Nothing in ${paths[*]} changed since ${BASE:0:7}: the tables can't differ."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-java@v6
+        if: steps.changed.outputs.run == 'true'
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: astral-sh/setup-uv@v10.2.0
+        if: steps.changed.outputs.run == 'true'
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+        if: steps.changed.outputs.run == 'true'
+      - run: make equality
+        if: steps.changed.outputs.run == 'true'
+
   # Boots the local stack (docker/docker-compose.yml) and requires every healthcheck to pass.
   stack:
     runs-on: ubuntu-latest
@@ -119,9 +178,9 @@ jobs:
         if: always()
 
   # The Airflow image (ADR-0044): builds it, runs the DAG and image tests inside it, then starts
-  # the stack with Airflow and runs hirestream_check through the scheduler, then hirestream_daily
-  # on a tiny lake, twice (ADR-0046), then a day that fails, checking each run's summary
-  # (ADR-0048). The job always runs, so it can be a required check that
+  # the stack with Airflow and runs hirestream_check through the scheduler, then
+  # hirestream_backfill on a tiny lake, twice (ADR-0046, ADR-0049), then a hirestream_daily day
+  # that fails, checking each run's summary (ADR-0048). The job always runs, so it can be a required check that
   # never leaves a PR waiting, and stops after its first step when nothing it covers has changed.
   airflow:
     runs-on: ubuntu-latest
@@ -177,9 +236,9 @@ jobs:
       - name: Generate a tiny lake
         if: steps.changed.outputs.run == 'true'
         run: make airflow-cli ARGS="generate backfill --preset tiny"
-      - name: Run hirestream_daily for tiny's last day, in bulk
+      - name: Run hirestream_backfill up to tiny's last day
         if: steps.changed.outputs.run == 'true'
-        run: make airflow-daily DATE=2025-03-31 MODE=bulk
+        run: make airflow-backfill DATE=2025-03-31
       - name: Check the warehouse against the ground truth
         if: steps.changed.outputs.run == 'true'
         run: make airflow-cli ARGS="metrics check-ground-truth"
@@ -196,7 +255,7 @@ jobs:
       # finished, the gates check again, and the load replaces the warehouse's tables.
       - name: Clear that run and wait for it to run again
         if: steps.changed.outputs.run == 'true'
-        run: make airflow-daily DATE=2025-03-31 CLEAR=1
+        run: make airflow-backfill DATE=2025-03-31 CLEAR=1
       - name: Check the ground truth again
         if: steps.changed.outputs.run == 'true'
         run: make airflow-cli ARGS="metrics check-ground-truth"
