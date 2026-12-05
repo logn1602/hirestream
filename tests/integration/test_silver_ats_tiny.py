@@ -175,7 +175,7 @@ def test_silver_follows_the_source_through_an_incremental_extract(tiny: Tiny) ->
     assert tiny.silver["s2"] == tiny.source["s2"] != tiny.source["s1"]
     record = tiny.runs["s2"].record
     assert record.rebuilt and len(record.new_extracts) == 1 and not record.baseline_changed
-    # The overlap re-read rows from the hour before each watermark: superseded, not duplicated.
+    # The overlap re-read rows from the day before each watermark: superseded, not duplicated.
     assert sum(c["superseded"] for c in record.counts.values()) > 0
     changes = (len(tiny.source[m]["ats_stage_changes"]) for m in ("s1", "s2"))
     assert next(changes) + 1 == next(changes)

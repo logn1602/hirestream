@@ -97,9 +97,10 @@ def test_effective_mode() -> None:
     assert _effective_mode("full", previous, reloaded, later) == "full"
 
 
-def test_filter_overlaps_updated_at_by_an_hour_and_sends_naive_utc() -> None:
+def test_filter_overlaps_updated_at_by_a_day_and_sends_naive_utc() -> None:
     _, params = _filter(TABLES_BY_NAME["offers"], T0)
-    assert params == (datetime(2026, 11, 3, 13, 25, 1, 123456),)  # naive: a `timestamp`
+    # 24 h before the watermark (SPEC §8, ADR-0052), naive: a `timestamp`
+    assert params == (datetime(2026, 11, 2, 14, 25, 1, 123456),)
     _, params = _filter(TABLES_BY_NAME["application_stage_changes"], 41)
     assert params == (41,)  # change_id: no overlap (SPEC §8)
     assert _filter(TABLES_BY_NAME["offers"], None)[1] == ()

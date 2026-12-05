@@ -110,8 +110,8 @@ def test_incremental_extracts_follow_the_watermarks(source: str, lake: Lake) -> 
     _next_second()
     quiet = extract(lake, source, "run-2").record
     assert quiet.mode == "incremental"
-    # Rows updated within the hour before each watermark are read again (the overlap); silver
-    # drops them as duplicates. Stage changes use change_id, so nothing repeats there.
+    # Rows updated in the 24 hours before each watermark are read again (the overlap, ADR-0052);
+    # silver drops them as duplicates. Stage changes use change_id, so nothing repeats there.
     assert {n: e.rows for n, e in quiet.tables.items()} == {
         "candidates": 1, "requisitions": 1, "applications": 1, "offers": 1,
         "application_stage_changes": 0,

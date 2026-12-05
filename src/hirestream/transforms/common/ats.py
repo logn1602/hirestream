@@ -33,7 +33,11 @@ from hirestream.transforms.common.lake import Lake
 ExtractMode = Literal["full", "incremental"]
 EXTRACT_MODES: Final = ("full", "incremental")
 EXTRACT_TS_FORMAT: Final = "%Y%m%dT%H%M%SZ"
-OVERLAP_HOURS: Final = 1  # SPEC §8: updated_at > watermark - 1 h catches in-flight transactions
+# SPEC §8, ADR-0052: an extract re-reads `updated_at > watermark - 24 h`. It covers a transaction
+# still in flight at the last extract, and the live tail, which commits a simulated day at a
+# time: one day's rows span about 37 hours, so a row can commit up to 13.5 h older than the
+# newest already extracted.
+OVERLAP_HOURS: Final = 24
 RECORD_VERSION: Final = 1
 
 
