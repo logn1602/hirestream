@@ -39,9 +39,9 @@ the services, and `make down` stops them, keeping their data volumes.
 joins the stack's compose project, so its scheduler reaches the databases by service name. The UI
 is at `http://localhost:8080` (`AIRFLOW_PORT`); sign in as `AIRFLOW_ADMIN_USER`. `make
 airflow-check` runs the `hirestream_check` DAG through the scheduler and waits for it. `make
-airflow-daily DATE=D` runs `hirestream_daily` for a simulated day (Pipeline runs, "A day through
-Airflow"). `make airflow-down` stops Airflow and leaves the stack up; `make down` stops both
-(ADR-0044).
+airflow-backfill DATE=D` builds the lake in bulk up to a simulated day, and `make airflow-daily
+DATE=D` runs one day incrementally (Pipeline runs: "Backfill", "A day through Airflow"). `make
+airflow-down` stops Airflow and leaves the stack up; `make down` stops both (ADR-0044).
 
 | Service | Port | Does |
 |---|---|---|
@@ -216,7 +216,41 @@ in T4.1) follows the same path and needs Shubh's approval. A required job must r
 pull request: a job skipped by a workflow-level `paths` filter never does, and blocks the merge.
 
 ## Pipeline runs
-<!-- Backfill (T3.3). -->
+
+### Backfill (T3.3; ADR-0049)
+`hirestream_backfill` runs the daily chain in bulk for the simulated day of its logical date: a
+new ATS baseline, every silver source rebuilt from all of its bronze, gold in full, and every
+warehouse table replaced, then the gates for that day and the run's summary. It is how a freshly
+generated lake is built; `hirestream_daily` carries on from the next day, incrementally.
+
+- **From nothing, at dev** (`make airflow-up` done, `.env` holding the `AIRFLOW_*` keys):
+
+  ```bash
+  make generate PRESET=dev                # replaces data/lake and the ats-db
+  make airflow-backfill DATE=2025-12-31   # the window's last day
+  uv run --env-file .env hirestream metrics check-ground-truth
+  ```
+
+  Without Airflow, `uv run --env-file .env hirestream run pipeline --mode bulk` does the same
+  (The whole pipeline, below).
+- **The range:** a bulk run reads everything bronze holds, so it covers the lake from its first
+  day, whatever the logical date. The date is the day the gates judge: give the window's last
+  day, the generator's `sim_end`.
+- **Run it again:** `make airflow-backfill DATE=D CLEAR=1` reruns the run under its run id,
+  `backfill-<day>-<8 hex>`: silver and gold find their runs finished, the gates check again, and
+  the load replaces the warehouse's tables. To rebuild from bronze again (after a fix to a
+  transform), delete the old run in the UI first, since Airflow allows one run per logical date,
+  then trigger it again: the new run gets a new run id, so every step runs.
+- **It equals the daily runs.** Built day by day from the lake's first day to the last day bronze
+  holds (late deliveries land up to a week after `sim_end`), `hirestream_daily` gives the same
+  silver, quarantine and gold tables. `make equality` checks that at tiny, in about 26
+  minutes on a laptop (43 in CI) (`HIRESTREAM_TEST_ATS_DSN`, as for `make e2e`); CI's `equality-tiny` runs it when what
+  builds the lake changed.
+- **`make equality` fails with tables listed:** those tables differ between the two builds. Rerun
+  the test with a breakpoint after the builds (`tmp_path` keeps both lakes) and compare the
+  tables' rows; a difference is an incremental path that misses a change (a touched partition
+  not recorded, a trailing window too short) or a bulk path that keeps something the daily runs
+  drop. Fix the transform, never the comparison.
 
 ### The whole pipeline (T2.15; ADR-0037)
 One command runs the daily chain for a day, each step in a process of its own and all under one
@@ -261,22 +295,23 @@ of the run's logical date. It has no schedule: trigger it for a day. The four si
 side by side (two tasks at a time), the ATS's after its extract and the HRIS's after its landing
 check, and a gate that fails stops every task after it.
 
-- **From nothing, at dev** (`make airflow-up` done, `.env` holding the `AIRFLOW_*` keys):
+- **After a backfill** (above), the next simulated day, once its data has landed (T3.4's live
+  tail will trigger these):
 
   ```bash
-  make generate PRESET=dev                       # replaces data/lake and the ats-db
-  make airflow-daily DATE=2025-12-31 MODE=bulk   # the first run on a fresh lake: bulk
-  uv run --env-file .env hirestream metrics check-ground-truth
+  make airflow-daily DATE=2026-01-01
   ```
 
   `make airflow-daily` triggers the run through the scheduler, waits for it, and prints each
-  task's state and the logs of any that failed. After a bulk run, later days run in the daily
-  mode: `make airflow-daily DATE=...` (`MODE=incremental` is the default).
-- **From the UI:** Trigger DAG, set the logical date to the day at 00:00 UTC, and `mode` if
-  bulk. A run triggered without a logical date fails at once: "trigger it with a logical date".
+  task's state and the logs of any that failed. The run is incremental: each silver source takes
+  what is new since its last run (a stream the 48 hours before the run, HRIS the snapshot dates up
+  to the day), and gold what silver touched. A daily run can also start on an empty lake, from its
+  generator's first day: the first extract is a full one.
+- **From the UI:** Trigger DAG, and set the logical date to the day at 00:00 UTC. A run triggered
+  without a logical date fails at once: "trigger it with a logical date".
 - **One run per day:** Airflow refuses a second run with the same logical date. To run a day
   again, clear its run: `make airflow-daily DATE=D CLEAR=1`, or Clear in the UI. The cleared run
-  keeps its mode and its run id, `daily-<day>-<8 hex>`, so silver and gold find their runs
+  keeps its run id, `daily-<day>-<8 hex>`, so silver and gold find their runs
   finished and skip, each gate checks again under a new attempt, and the load and the metrics
   views run again. The tables come out the same.
 - **A run id** is the same for every task of a DAG run, retries and clears included: the gates

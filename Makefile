@@ -1,10 +1,10 @@
 # HireStream's task runner. Targets are filled in by the tasks noted below (docs/PROGRESS.md).
 .DEFAULT_GOAL := help
 .PHONY: help setup fmt lint test e2e smoke up down ps generate calibrate pipeline dashboards \
-	airflow-build airflow-test airflow-up airflow-check airflow-daily airflow-cli airflow-down
+	airflow-build airflow-test airflow-up airflow-check airflow-daily airflow-backfill airflow-cli \
+	airflow-down equality
 
 PRESET ?= tiny
-MODE ?= incremental
 # Test processes (pytest-xdist): each starts its own Spark session. 0 runs in one process.
 WORKERS ?= 4
 COMPOSE := docker compose -f docker/docker-compose.yml --env-file .env
@@ -39,7 +39,13 @@ test: ## Run fast tests on WORKERS processes, with coverage (fails under 85%)
 # e2e-tiny job sets it). PRESET=dev runs the slow dev variant.
 e2e: ## The whole pipeline through the CLI at PRESET in throwaway databases (HIRESTREAM_TEST_ATS_DSN)
 	@test -n "$$HIRESTREAM_TEST_ATS_DSN" || { echo "make e2e needs HIRESTREAM_TEST_ATS_DSN, a Postgres it can create throwaway databases on (RUNBOOK: End to end)" >&2; exit 1; }
-	uv run pytest tests/e2e -m e2e -k $(PRESET) -p no:cacheprovider
+	uv run pytest tests/e2e -m "e2e and not equality" -k $(PRESET) -p no:cacheprovider
+
+# Tiny built in bulk, as hirestream_backfill builds it, against tiny built day by day, as
+# hirestream_daily would (ADR-0049): every table must match. About 20 minutes on a laptop.
+equality: ## Bulk against day by day at tiny: the same tables (HIRESTREAM_TEST_ATS_DSN)
+	@test -n "$$HIRESTREAM_TEST_ATS_DSN" || { echo "make equality needs HIRESTREAM_TEST_ATS_DSN, a Postgres it can create throwaway databases on (RUNBOOK: End to end)" >&2; exit 1; }
+	uv run pytest tests/e2e -m equality -s -p no:cacheprovider
 
 # Metabase is the slow starter: ~1 min on a CI runner, ~4 min on a 4 GB WSL VM.
 up: .env ## Start the local stack and wait until every service is healthy
@@ -86,12 +92,18 @@ airflow-up: .env ## Start the stack and Airflow (localhost:8080) and wait until 
 airflow-check: ## Run hirestream_check through the scheduler and wait for it (needs make airflow-up)
 	$(AIRFLOW) exec -T airflow-scheduler bash -s hirestream_check < airflow/run-dag.sh
 
-# A simulated day, as hirestream_daily's logical date (ADR-0046). The first run on a freshly
-# generated lake takes MODE=bulk; CLEAR=1 clears that day's run and waits for it to run again.
-airflow-daily: ## Run hirestream_daily for DATE (MODE=incremental|bulk, CLEAR=1 to rerun it)
+# A simulated day, as the DAG run's logical date (ADR-0046, ADR-0049): hirestream_daily runs it
+# incrementally; hirestream_backfill rebuilds the lake in bulk up to it, as a freshly generated
+# lake's first run. CLEAR=1 clears that day's run and waits for it to run again.
+airflow-daily: ## Run hirestream_daily for DATE, incrementally (CLEAR=1 to rerun it)
 	@test -n "$(DATE)" || { echo "make airflow-daily needs DATE=YYYY-MM-DD, a simulated day" >&2; exit 1; }
 	$(AIRFLOW) exec -T airflow-scheduler bash -s hirestream_daily --date $(DATE) --timeout 3600 \
-		$(if $(CLEAR),--clear,--conf '{"mode": "$(MODE)"}') < airflow/run-dag.sh
+		$(if $(CLEAR),--clear) < airflow/run-dag.sh
+
+airflow-backfill: ## Run hirestream_backfill: the lake in bulk up to DATE (CLEAR=1 to rerun it)
+	@test -n "$(DATE)" || { echo "make airflow-backfill needs DATE=YYYY-MM-DD, a simulated day" >&2; exit 1; }
+	$(AIRFLOW) exec -T airflow-scheduler bash -s hirestream_backfill --date $(DATE) --timeout 3600 \
+		$(if $(CLEAR),--clear) < airflow/run-dag.sh
 
 airflow-cli: ## Run hirestream ARGS inside the scheduler, as a task does (needs make airflow-up)
 	$(AIRFLOW) exec -T -w /opt/hirestream airflow-scheduler hirestream $(ARGS)

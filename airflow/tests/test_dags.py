@@ -20,7 +20,7 @@ from typing import Any
 
 from airflow.dag_processing.dagbag import BundleDagBag
 from airflow.providers.standard.operators.bash import BashOperator
-from airflow.sdk.exceptions import AirflowFailException, ParamValidationError
+from airflow.sdk.exceptions import AirflowFailException
 
 DAGS = Path(os.environ.get("AIRFLOW__CORE__DAGS_FOLDER", "/opt/airflow/dags"))
 HOME = Path(os.environ["HIRESTREAM_HOME"])
@@ -55,7 +55,8 @@ class Dags(unittest.TestCase):
         self.assertEqual(self.bag.import_errors, {})
 
     def test_the_dags(self) -> None:
-        self.assertEqual(sorted(self.bag.dag_ids), ["hirestream_check", "hirestream_daily"])
+        expected = ["hirestream_backfill", "hirestream_check", "hirestream_daily"]
+        self.assertEqual(sorted(self.bag.dag_ids), expected)
 
     def test_a_dag_runs_one_run_at_a_time(self) -> None:
         for dag in self.bag.dags.values():
@@ -83,26 +84,34 @@ class Dags(unittest.TestCase):
 
 SUMMARY = "publish_run_summary"
 AIRFLOW_RUN = "manual__2026-12-03T23:30:00.123456+00:00"
-OURS = "daily-20250331-" + hashlib.sha256(AIRFLOW_RUN.encode()).hexdigest()[:8]
+AIRFLOW_HASH = hashlib.sha256(AIRFLOW_RUN.encode()).hexdigest()[:8]
 
 
-class Daily(unittest.TestCase):
-    """hirestream_daily (ADR-0046): the package's chain for one simulated day, a task per step,
-    and the run's summary as its teardown (ADR-0048)."""
+class DayChain:
+    """What hirestream_daily and hirestream_backfill share (ADR-0046, ADR-0049): the package's
+    chain for one simulated day in the DAG's mode, a task per step, and the run's summary as its
+    teardown (ADR-0048). A mixin, so unittest collects only the two DAGs' classes."""
 
+    DAG_ID: str
+    KIND: str  # the run id's prefix
+    MODE: str
     dag: Any
     chain: list[str]  # the step names of `hirestream run pipeline`, in its order
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.dag = dag_bag().dags["hirestream_daily"]
+        cls.dag = dag_bag().dags[cls.DAG_ID]
         done = venv_python(
             "import json; from datetime import date; from hirestream import pipeline; "
-            "chain = pipeline.steps(date(2025, 3, 31), 'incremental', 'r'); "
+            f"chain = pipeline.steps(date(2025, 3, 31), {cls.MODE!r}, 'r'); "
             "print(json.dumps([step.name for step in chain]))"
         )
         assert done.returncode == 0, done.stderr
         cls.chain = json.loads(done.stdout)
+
+    @property
+    def ours(self) -> str:
+        return f"{self.KIND}-20250331-{AIRFLOW_HASH}"
 
     def task(self, step: str) -> Any:
         return self.dag.get_task(step.replace("-", "_"))
@@ -111,7 +120,6 @@ class Daily(unittest.TestCase):
         self,
         step: str,
         run_id: str,
-        mode: str = "bulk",
         logical_date: datetime | None = datetime(2025, 3, 31, tzinfo=UTC),
         ti: Any = None,
         started: datetime | None = None,
@@ -120,7 +128,7 @@ class Daily(unittest.TestCase):
             "dag": self.dag,
             "dag_run": SimpleNamespace(logical_date=logical_date, start_date=started),
             "run_id": run_id,
-            "params": {"mode": mode},
+            "params": {},
             "ti": ti,
         }
         template = self.dag.get_template_env().from_string(self.task(step).bash_command)
@@ -139,8 +147,8 @@ class Daily(unittest.TestCase):
             with self.subTest(step=step):
                 self.assertEqual(
                     self.render(step, AIRFLOW_RUN),
-                    ["hirestream", "run", "pipeline", "--date", "2025-03-31", "--mode", "bulk",
-                     "--run-id", OURS, "--step", step],
+                    ["hirestream", "run", "pipeline", "--date", "2025-03-31", "--mode", self.MODE,
+                     "--run-id", self.ours, "--step", step],
                 )  # fmt: skip
 
     def test_the_summary_waits_for_every_step_and_runs_whatever_happened(self) -> None:
@@ -169,7 +177,7 @@ class Daily(unittest.TestCase):
         }  # fmt: skip
 
         def get_task_states(dag_id: str, run_ids: list[str]) -> dict[str, Any]:
-            self.assertEqual((dag_id, run_ids), ("hirestream_daily", [AIRFLOW_RUN]))
+            self.assertEqual((dag_id, run_ids), (self.DAG_ID, [AIRFLOW_RUN]))
             return found
 
         ti = SimpleNamespace(task_id=SUMMARY, get_task_states=get_task_states)
@@ -184,7 +192,7 @@ class Daily(unittest.TestCase):
         # The same command as the package's own summary step, but for the states' order.
         done = venv_python(
             "import json; from datetime import date, datetime; from hirestream import pipeline; "
-            f"step = pipeline.summary(date(2025, 3, 31), 'bulk', {OURS!r}, {{}}, "
+            f"step = pipeline.summary(date(2025, 3, 31), {self.MODE!r}, {self.ours!r}, {{}}, "
             f"datetime.fromisoformat({started.isoformat()!r})); print(json.dumps(step.args))"
         )
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -202,7 +210,8 @@ class Daily(unittest.TestCase):
         late = datetime(2025, 3, 31, 21, tzinfo=timezone(timedelta(hours=-5)))  # 02:00 UTC
         command = self.render("gold", "r", logical_date=late)
         self.assertEqual(command[command.index("--date") + 1], "2025-04-01")
-        self.assertTrue(command[command.index("--run-id") + 1].startswith("daily-20250401-"))
+        run_id = command[command.index("--run-id") + 1]
+        self.assertTrue(run_id.startswith(f"{self.KIND}-20250401-"), run_id)
 
     def test_a_run_keeps_its_id_and_two_runs_differ(self) -> None:
         first = self.render("gold", "manual__2026-12-03T23:30:00+00:00")
@@ -212,12 +221,15 @@ class Daily(unittest.TestCase):
         self.assertEqual(first[run_id], again[run_id])
         self.assertNotEqual(first[run_id], other[run_id])
 
-    def test_the_mode_is_incremental_unless_bulk_is_asked_for(self) -> None:
-        self.assertEqual(self.dag.params["mode"], "incremental")
-        command = self.render("load", "r", mode="incremental")
-        self.assertEqual(command[command.index("--mode") + 1], "incremental")
-        with self.assertRaises(ParamValidationError):
-            self.dag.params.get_param("mode").resolve("weekly")
+    def test_every_task_runs_in_the_dags_mode_which_no_param_changes(self) -> None:
+        self.assertEqual(len(self.dag.params), 0)
+        for step in [*self.chain, SUMMARY]:
+            with self.subTest(step=step):
+                command = self.render(step, "r", ti=self.no_states(), started=datetime.now(UTC))
+                self.assertEqual(command[command.index("--mode") + 1], self.MODE)
+
+    def no_states(self) -> Any:
+        return SimpleNamespace(task_id=SUMMARY, get_task_states=lambda dag_id, run_ids: {})
 
     def test_silver_runs_side_by_side_the_ats_and_hris_after_their_landing(self) -> None:
         silver = [step for step in self.chain if step.startswith("silver-")]
@@ -244,6 +256,27 @@ class Daily(unittest.TestCase):
             with self.subTest(task=task.task_id):
                 if task.task_id != SUMMARY:
                     self.assertEqual(task.trigger_rule, "all_success")
+
+
+class Daily(DayChain, unittest.TestCase):
+    """hirestream_daily (ADR-0046): a simulated day, incrementally."""
+
+    DAG_ID, KIND, MODE = "hirestream_daily", "daily", "incremental"
+
+
+class Backfill(DayChain, unittest.TestCase):
+    """hirestream_backfill (ADR-0049): the lake rebuilt in bulk up to a simulated day."""
+
+    DAG_ID, KIND, MODE = "hirestream_backfill", "backfill", "bulk"
+
+    def test_the_two_dags_run_the_same_chain(self) -> None:
+        daily = dag_bag().dags["hirestream_daily"]
+        self.assertEqual(sorted(self.dag.task_ids), sorted(daily.task_ids))
+        for task in self.dag.tasks:
+            with self.subTest(task=task.task_id):
+                twin = daily.get_task(task.task_id)
+                self.assertEqual(task.upstream_task_ids, twin.upstream_task_ids)
+                self.assertEqual(task.execution_timeout, twin.execution_timeout)
 
 
 class Image(unittest.TestCase):

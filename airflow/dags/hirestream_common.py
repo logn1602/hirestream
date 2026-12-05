@@ -4,6 +4,10 @@ A task runs one `hirestream` command: the CLI from the image's own virtualenv, i
 `HIRESTREAM_HOME`. Airflow's Python never imports the package, so the DAGs hold no pipeline
 logic. Each task retries twice with exponential backoff and has a timeout of its own, and a DAG
 runs one run at a time.
+
+`day_chain` builds the tasks of `hirestream_daily` (incremental) and `hirestream_backfill`
+(bulk): a task per step of `hirestream run pipeline` for the day of the run's logical date, and
+the run's summary as its teardown (ADR-0046, ADR-0048, ADR-0049).
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from airflow.providers.standard.operators.bash import BashOperator
+from airflow.sdk import chain
 from airflow.sdk.exceptions import AirflowFailException
 
 HOME = os.environ.get("HIRESTREAM_HOME", "/opt/hirestream")
@@ -54,7 +59,8 @@ def simulated_day(logical_date: datetime | None, form: str = "%Y-%m-%d") -> str:
     if logical_date is None:
         raise AirflowFailException(
             "this DAG runs for a simulated day: trigger it with a logical date, such as "
-            "2025-03-31T00:00:00+00:00 (make airflow-daily DATE=2025-03-31)"
+            "2025-03-31T00:00:00+00:00 (make airflow-daily DATE=2025-03-31, or "
+            "make airflow-backfill DATE=2025-03-31)"
         )
     return logical_date.astimezone(UTC).strftime(form)
 
@@ -93,3 +99,67 @@ def hirestream(task_id: str, *args: str, timeout: timedelta, **kwargs: Any) -> B
         skip_on_exit_code=None,  # exit 99 would skip the task: any failure is a failure here
         **kwargs,
     )
+
+
+# ------------------------------------------------------------------ the daily chain
+
+DAY = "{{ dag_run.logical_date | simulated_day }}"
+# Every task's state in this run, read when the summary renders, after the others have ended.
+STATES = (
+    "{{ ti.get_task_states(dag_id=dag.dag_id, run_ids=[run_id])"
+    " | step_states(run_id, ti.task_id) }}"
+)
+SILVER_SOURCES = ("scheduling", "jobboard", "ats", "hris")  # hirestream.pipeline's
+# About five times each step's longest bulk run at full (ADR-0039): silver-jobboard took 5 min
+# 22 s, the load 5 min 20 s, gold's tables 3 min 30 s together, the silver gate 63 s.
+TIMEOUT_MINUTES = {"ingest": 15, "silver": 30, "dq": 15, "gold": 30, "load": 30, "metrics": 5}
+SUMMARY = "publish_run_summary"
+SUMMARY_TIMEOUT = timedelta(minutes=5)
+
+
+def run_id_template(kind: str) -> str:
+    """The hirestream run id every task of a DAG run renders: `<kind>-<day>-<8 hex of Airflow's
+    run id>`, such as `daily-20250331-1a2b3c4d` (ADR-0046)."""
+    day = '{{ dag_run.logical_date | simulated_day("%Y%m%d") }}'
+    return f"{kind}-{day}-{{{{ run_id | run_hash }}}}"
+
+
+def day_chain(kind: str, mode: str) -> list[BashOperator]:
+    """The package's chain for the day of the run's logical date, inside a DAG's context: a task
+    per step, each running `hirestream run pipeline --step <step>` in `mode`, called after its
+    step with underscores (`silver_ats` runs `silver-ats`), and `publish_run_summary` as the
+    run's teardown. Returns the steps' tasks, in the chain's order.
+
+    The four silver sources run side by side, the ATS's after its extract and the HRIS's after its
+    landing check (ADR-0047). Each gate is upstream of every step after it, so a blocking failure
+    stops the run there (SPEC §12.1). The summary waits for every step and runs whatever happened
+    to them; a teardown doesn't decide the run's state, so `metrics`, the chain's last step,
+    still does. (`on_failure_fail_dagrun` would make the teardown the run's only leaf, and its
+    success would mark a failed run successful: ADR-0048.)
+    """
+    run_id = run_id_template(kind)
+
+    def step(name: str) -> BashOperator:
+        return hirestream(
+            name.replace("-", "_"),
+            "run", "pipeline", "--date", DAY, "--mode", mode, "--run-id", run_id, "--step", name,
+            timeout=timedelta(minutes=TIMEOUT_MINUTES[name.split("-")[0]]),
+        )  # fmt: skip
+
+    ingest_ats, ingest_hris = step("ingest-ats"), step("ingest-hris")
+    silver = [step(f"silver-{source}") for source in SILVER_SOURCES]
+    ingest_ats >> silver[SILVER_SOURCES.index("ats")]
+    ingest_hris >> silver[SILVER_SOURCES.index("hris")]
+    dq_silver = step("dq-silver")
+    silver >> dq_silver
+    after = [step(name) for name in ("gold", "dq-gold", "load", "dq-warehouse", "metrics")]
+    chain(dq_silver, *after)
+    steps = [ingest_ats, ingest_hris, *silver, dq_silver, *after]
+    summary = hirestream(
+        SUMMARY,
+        "run", "summary", "--date", DAY, "--mode", mode, "--run-id", run_id,
+        "--states", STATES, "--started-at", "{{ dag_run.start_date | utc }}",
+        timeout=SUMMARY_TIMEOUT,
+    )  # fmt: skip
+    steps >> summary.as_teardown()
+    return steps

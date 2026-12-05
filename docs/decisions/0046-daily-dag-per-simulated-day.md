@@ -113,6 +113,8 @@
   source file, which says where it was read from, not what it holds.
 
 ## Consequences
+- **Amended by ADR-0049 (2026-12-04):** decision 5's `mode` param is gone. `hirestream_daily` is
+  incremental only, and `hirestream_backfill` runs the same chain in bulk.
 - **Triggering a day is still a manual step** until T3.4's live tail triggers one per simulated
   day. Phase 3's exit, 14 consecutive simulated days with no manual step, waits for T3.4.
 - **Clearing a bulk run takes a new ATS baseline that silver doesn't build,** because silver

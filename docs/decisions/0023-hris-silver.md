@@ -222,6 +222,9 @@ included.
 - **Amended by ADR-0024 (2026-11-30):** a bulk run no longer deletes the table, quarantine and
   records first. It fills a new version and publishes it when it finishes, so a failed run
   leaves the old version live.
+- **Amended by ADR-0049 (2026-12-04):** an incremental run takes only the snapshot dates before
+  its as-of, so a daily run on a backfilled lake reads its own day, not the whole window. A bulk
+  run still reads every date.
 - **T2.7 (SCD2):** reads one row per (date, employee) and `touched_partitions/<run>/hris.json`.
   A correction rewrites a date that may be weeks old, so the incremental SCD2 build must re-process
   from the earliest touched date, which §10.3 step 8's "re-process the last N days" has to cover.
