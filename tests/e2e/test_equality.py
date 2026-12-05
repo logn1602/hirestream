@@ -10,7 +10,7 @@ quarantine and gold table must hold the same rows.
 Each run takes the steps of `pipeline.steps()` that write the lake: the ATS extract, the HRIS
 landing check, silver for each source and gold. The gates and the load write no table (the e2e
 test runs them). The steps run their own CLI commands, but in this process, through Typer's
-runner, so about 96 runs share one Spark session: through `hirestream run pipeline`, seven JVMs
+runner, so the 95 runs share one Spark session: through `hirestream run pipeline`, six JVMs
 would start for each day.
 
 `make equality` runs it; CI's `equality-tiny` job, when the code it covers changed.

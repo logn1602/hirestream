@@ -99,7 +99,7 @@ jobs:
       - run: make e2e PRESET=tiny
 
   # SPEC §15 and §20: tiny built in bulk, as hirestream_backfill builds it, must equal tiny built
-  # one simulated day at a time, as hirestream_daily would, table for table (ADR-0049). About 96
+  # one simulated day at a time, as hirestream_daily would, table for table (ADR-0049). 95
   # incremental runs, so it runs only when what builds the lake changed, and always reports.
   equality-tiny:
     runs-on: ubuntu-latest

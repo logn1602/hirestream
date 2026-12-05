@@ -28,8 +28,9 @@ Then `make dashboards` builds the WBR and Pipeline Health dashboards at `http://
 `PRESET=tiny` takes a couple of minutes; `full` simulates 18 months. The RUNBOOK's
 [Pipeline runs](docs/RUNBOOK.md#pipeline-runs) explains each step and what to do when one fails.
 `make airflow-up` starts Airflow beside the stack at `http://localhost:8080` (it needs the
-`AIRFLOW_*` keys in `.env`), `make airflow-check` runs its check DAG, and `make airflow-daily
-DATE=2025-12-31 MODE=bulk` runs a simulated day through the daily DAG
+`AIRFLOW_*` keys in `.env`), `make airflow-check` runs its check DAG, `make airflow-backfill
+DATE=2025-12-31` builds the lake in bulk through the backfill DAG, and `make airflow-daily DATE=D`
+runs one simulated day incrementally through the daily DAG
 ([RUNBOOK: Airflow](docs/RUNBOOK.md#airflow)).
 
 ## The generator at full scale
