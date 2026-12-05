@@ -140,11 +140,13 @@ def test_a_step_is_this_interpreters_cli() -> None:
     assert step.shown() == "hirestream metrics refresh"
 
 
-def manifest(lake: Path, run: str, sim_end: str) -> None:
+def manifest(lake: Path, run: str, sim_end: str, landed_through: str | None = None) -> None:
     folder = lake / "_runs" / run
     folder.mkdir(parents=True)
     window = {"sim_start": "2025-01-01", "sim_end": sim_end}
-    (folder / "manifest.json").write_text(json.dumps({"window": window}))
+    (folder / "manifest.json").write_text(
+        json.dumps({"window": window, "landed_through": landed_through})
+    )
 
 
 def test_the_default_day_is_the_generator_runs_last(tmp_path: Path) -> None:
@@ -155,6 +157,12 @@ def test_the_default_day_is_the_generator_runs_last(tmp_path: Path) -> None:
     manifest(tmp_path, "b", "2025-12-31")
     with pytest.raises(pipeline.PipelineError, match="holds a, b"):
         pipeline.window_end(tmp_path)
+
+
+def test_the_default_day_is_the_last_landed_one(tmp_path: Path) -> None:
+    """ADR-0052: a backfill holding days back stops early, and the live tail moves it on."""
+    manifest(tmp_path, "a", "2025-03-31", landed_through="2025-03-17")
+    assert pipeline.window_end(tmp_path) == date(2025, 3, 17)
 
 
 class Fake:

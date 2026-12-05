@@ -65,76 +65,137 @@ def simulate(
     lake_root: Path,
 ) -> SimulationResult:
     """Run the whole window. `world` is advanced in place and ends in its final state."""
-    workforce = Workforce(world, config, plan.rng("workforce"), calendar["workforce.reorg"].start)
-    requisitions = Requisitions(config, plan.rng("requisitions"), workforce)
-    candidates = CandidateRegistry(config.ats.reapply_probability)
-    jobboard = JobBoard(config, calendar, plan.rng("jobboard"), workforce, requisitions, candidates)
-    scheduler = Scheduler(
-        config,
-        calendar,
-        plan.rng("scheduling"),
-        plan.rng("scheduling_chaos"),
-        workforce,
-        requisitions,
-    )
-    ats = ATS(
-        config,
-        plan.rng("ats"),
-        plan.faker_seed("ats"),
-        workforce,
-        requisitions,
-        candidates,
-        scheduler=scheduler,
-    )
-    stream_files = FileSink(lake_root, config.output.stream_file_max_events, plan.seed)
-    queue = DeliveryQueue(stream_files)
-    stream_sink = ChaosLayer(config, calendar, plan.rng("chaos"), queue)
-    hris = HrisExport(config, calendar, lake_root, plan.rng("hris_chaos"), workforce)
-    headcount_start = _employed(world)
-    day = config.window.sim_start
-    while day <= config.window.sim_end:
-        changes = workforce.step(day)
-        req_events = requisitions.step(day, changes)
-        submissions = jobboard.step(day, stream_sink)
-        mark = len(workforce.events)
-        ats.step(day, submissions, jobboard.expected_views, changes, req_events)
-        scheduler.step(day, stream_sink)
-        starts = workforce.events[mark:]  # today's hires and transfers
-        requisitions.follow(day, starts)
-        hris.publish(day, [*changes, *starts])
+    sim = Simulation(config, plan, calendar, world, lake_root)
+    while sim.day <= config.window.sim_end:
+        sim.step()
+    sim.finish()
+    return sim.result()
+
+
+class Simulation:
+    """The day loop, one day at a time: every subsystem, its sinks and the delivery queue.
+
+    A backfill steps through the window and finishes; a backfill that holds days back stops
+    early, and the live tail continues it (ADR-0052). Given the files a run already wrote
+    (`existing`), the sinks replay: they check that each file they would write is there, with
+    the same rows, and write nothing until `go_live`.
+    """
+
+    def __init__(
+        self,
+        config: GeneratorConfig,
+        plan: SeedPlan,
+        calendar: Mapping[str, CalendarEvent],
+        world: World,
+        lake_root: Path,
+        *,
+        existing: Mapping[str, FileEntry] | None = None,
+    ) -> None:
+        self._config = config
+        self._world = world
+        self.workforce = Workforce(
+            world, config, plan.rng("workforce"), calendar["workforce.reorg"].start
+        )
+        self.requisitions = Requisitions(config, plan.rng("requisitions"), self.workforce)
+        self.candidates = CandidateRegistry(config.ats.reapply_probability)
+        self.jobboard = JobBoard(
+            config, calendar, plan.rng("jobboard"), self.workforce, self.requisitions,
+            self.candidates,
+        )  # fmt: skip
+        self.scheduler = Scheduler(
+            config,
+            calendar,
+            plan.rng("scheduling"),
+            plan.rng("scheduling_chaos"),
+            self.workforce,
+            self.requisitions,
+        )
+        self.ats = ATS(
+            config,
+            plan.rng("ats"),
+            plan.faker_seed("ats"),
+            self.workforce,
+            self.requisitions,
+            self.candidates,
+            scheduler=self.scheduler,
+        )
+        self.stream_files = FileSink(
+            lake_root, config.output.stream_file_max_events, plan.seed, existing=existing
+        )
+        self.queue = DeliveryQueue(self.stream_files)
+        self.chaos = ChaosLayer(config, calendar, plan.rng("chaos"), self.queue)
+        self.hris = HrisExport(
+            config, calendar, lake_root, plan.rng("hris_chaos"), self.workforce, existing=existing
+        )
+        self.day = config.window.sim_start  # the next day to simulate
+        self.finished = False
+        self._headcount_start = _employed(world)
+
+    def step(self) -> date:
+        """Simulate the next day and write what it produced; return that day."""
+        day = self.day
+        if day > self._config.window.sim_end or self.finished:
+            raise ValueError(f"the window ends on {self._config.window.sim_end}")
+        changes = self.workforce.step(day)
+        req_events = self.requisitions.step(day, changes)
+        submissions = self.jobboard.step(day, self.chaos)
+        mark = len(self.workforce.events)
+        self.ats.step(day, submissions, self.jobboard.expected_views, changes, req_events)
+        self.scheduler.step(day, self.chaos)
+        starts = self.workforce.events[mark:]  # today's hires and transfers
+        self.requisitions.follow(day, starts)
+        self.hris.publish(day, [*changes, *starts])
         # One day behind: a later day's events can be stamped hours before its UTC midnight
         # (Bengaluru browses from 18:30 UTC the evening before), never a whole day before.
-        queue.flush_until(_midnight_ms(day))
-        day += ONE_DAY
-    hris.finish()
-    queue.close()
-    return SimulationResult(
-        events=workforce.events,
-        event_counts=workforce.event_counts(),
-        files=hris.files,
-        stream_files=stream_files.files,
-        req_events=requisitions.events,
-        req_summary=requisitions.summary(),
-        jobboard_summary=jobboard.truth.summary(),
-        ats_summary=ats.truth.summary(),
-        scheduling_summary=scheduler.summary(),
-        chaos_summary=stream_sink.truth.summary(),
-        jobboard_truth=jobboard.truth,
-        ats_truth=ats.truth,
-        scheduling_truth=scheduler.truth,
-        feedback_latencies=scheduler.latencies(),
-        chaos_truth=stream_sink.truth,
-        hris_truth=hris.truth,
-        growth_plans=requisitions.plans,
-        headcount=(headcount_start, _employed(world)),
-        ats_snapshot=AtsSnapshot(
-            candidates=list(candidates.candidates.values()),
-            requisitions=list(requisitions.reqs.values()),
-            applications=list(ats.applications.values()),
-            offers=list(ats.offers.values()),
-            changes=ats.changes,
-        ),
-    )
+        self.queue.flush_until(_midnight_ms(day))
+        self.day = day + ONE_DAY
+        return day
+
+    def go_live(self) -> None:
+        """Stop replaying: from now on the sinks write what the steps produce."""
+        self.stream_files.replaying = False
+        self.hris.replaying = False
+
+    def finish(self) -> None:
+        """After the last day: what the HRIS never exported, and the stream's lag tail."""
+        if self.day <= self._config.window.sim_end:
+            raise ValueError(f"{self.day} and later are still to simulate")
+        self.hris.finish()
+        self.queue.close()
+        self.finished = True
+
+    def result(self) -> SimulationResult:
+        """Everything simulated so far, for the manifest, the ATS sink and the ground truth."""
+        workforce, requisitions, scheduler, ats = (
+            self.workforce, self.requisitions, self.scheduler, self.ats
+        )  # fmt: skip
+        return SimulationResult(
+            events=workforce.events,
+            event_counts=workforce.event_counts(),
+            files=self.hris.files,
+            stream_files=self.stream_files.files,
+            req_events=requisitions.events,
+            req_summary=requisitions.summary(),
+            jobboard_summary=self.jobboard.truth.summary(),
+            ats_summary=ats.truth.summary(),
+            scheduling_summary=scheduler.summary(),
+            chaos_summary=self.chaos.truth.summary(),
+            jobboard_truth=self.jobboard.truth,
+            ats_truth=ats.truth,
+            scheduling_truth=scheduler.truth,
+            feedback_latencies=scheduler.latencies(),
+            chaos_truth=self.chaos.truth,
+            hris_truth=self.hris.truth,
+            growth_plans=requisitions.plans,
+            headcount=(self._headcount_start, _employed(self._world)),
+            ats_snapshot=AtsSnapshot(
+                candidates=list(self.candidates.candidates.values()),
+                requisitions=list(requisitions.reqs.values()),
+                applications=list(ats.applications.values()),
+                offers=list(ats.offers.values()),
+                changes=ats.changes,
+            ),
+        )
 
 
 def _employed(world: World) -> int:

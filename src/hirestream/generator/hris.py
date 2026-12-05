@@ -30,7 +30,7 @@ import numpy as np
 
 from hirestream.generator.calendar import CalendarEvent
 from hirestream.generator.config import GeneratorConfig
-from hirestream.generator.manifest import FileEntry, file_entry
+from hirestream.generator.manifest import FileEntry, file_entry, replayed_entry
 from hirestream.generator.workforce import Workforce, WorkforceEvent
 from hirestream.generator.world import Employee
 
@@ -95,9 +95,14 @@ class HrisExport:
         lake_root: Path,
         rng: np.random.Generator,
         workforce: Workforce,
+        *,
+        existing: Mapping[str, FileEntry] | None = None,
     ) -> None:
         self.files: list[FileEntry] = []
         self.truth = HrisTruth()
+        # Replaying a run (ADR-0052): each file must already be in the lake, with the same rows.
+        self._existing = existing or {}
+        self.replaying = existing is not None
         self._lake_root = lake_root
         self._rng = rng
         self._workforce = workforce
@@ -232,8 +237,13 @@ class HrisExport:
         renamed = self._rename.start <= day <= self._rename.end
         if renamed:
             self.truth.renamed_days.append(day)
-        content = (self._renamed_header if renamed else self._header) + "".join(rows)
         path = snapshot_path(self._lake_root, day)
+        if self.replaying:
+            relative = path.relative_to(self._lake_root).as_posix()
+            entry = replayed_entry(self._existing, relative, len(rows))
+            self.files.append(entry)
+            return entry
+        content = (self._renamed_header if renamed else self._header) + "".join(rows)
         _write_gzip(path, content.encode("utf-8"))
         entry = file_entry(path, self._lake_root, records=len(rows))
         self.files.append(entry)

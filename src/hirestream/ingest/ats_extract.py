@@ -7,9 +7,10 @@ the table's fixed schema and writes to `bronze/ats/<table>/extract_ts=…/` as P
 record `state/ats_watermarks/<extract_ts>.json` is written last; only then does the watermark
 move.
 
-- Mutable tables: `updated_at > watermark - 1 h`. The overlap re-reads rows a transaction still
-  in flight at the last extract may have committed with an earlier `updated_at`; silver resolves
-  the duplicates it causes.
+- Mutable tables: `updated_at > watermark - 24 h`. The overlap re-reads rows a transaction still
+  in flight at the last extract may have committed with an earlier `updated_at`, and the rows
+  the live tail commits a simulated day at a time, up to 13.5 h older than the newest it had
+  committed (ADR-0052); silver resolves the duplicates it causes.
 - `application_stage_changes`: `change_id > last max`, as the spec says. A `bigserial` id can
   commit out of order, so a strict cursor can miss a row; ADR-0021 records the limitation.
 - A watermark is the largest value seen in the data, never the clock, and never moves back.

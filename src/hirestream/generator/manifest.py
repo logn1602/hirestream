@@ -12,7 +12,8 @@ import hashlib
 import os
 import subprocess
 import tempfile
-from datetime import datetime
+from collections.abc import Mapping
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from hirestream.generator.calendar import CalendarEvent
 from hirestream.generator.config import Window
+from hirestream.generator.errors import ReplayMismatchError
 
 MANIFEST_NAME = "manifest.json"
 _IDENTITY_FIELDS = {"run_id", "created_at", "git_commit", "git_dirty"}
@@ -61,6 +63,18 @@ class RunManifest(BaseModel):
     files: list[FileEntry] = Field(default_factory=list)
     ats_tables: dict[str, TableEntry] = Field(default_factory=dict)  # empty with --skip-ats-db
     ground_truth_sha256: str | None = None  # _runs/<run_id>/ground_truth.json (ADR-0015)
+    # The last day whose data has all landed (ADR-0052): sim_end once the run is complete. A
+    # backfill holding days back stops earlier and the live tail moves it on. Manifests from
+    # before the live tail don't have it; they are complete.
+    landed_through: date | None = None
+
+    @property
+    def last_landed(self) -> date:
+        return self.landed_through or self.window.sim_end
+
+    @property
+    def complete(self) -> bool:
+        return self.last_landed == self.window.sim_end
 
     def deterministic_view(self) -> dict[str, Any]:
         return self.model_dump(mode="json", exclude=_IDENTITY_FIELDS)
@@ -77,6 +91,19 @@ def file_entry(path: Path, lake_root: Path, records: int | None = None) -> FileE
         bytes=path.stat().st_size,
         records=records,
     )
+
+
+def replayed_entry(existing: Mapping[str, FileEntry], path: str, records: int) -> FileEntry:
+    """The run's own entry for a file a replay would write (ADR-0052), if the run has that file
+    with the same number of records; a replay that disagrees means someone else wrote the lake."""
+    entry = existing.get(path)
+    if entry is None or entry.records != records:
+        found = "has no such file" if entry is None else f"has {entry.records} records in it"
+        raise ReplayMismatchError(
+            f"replaying the run gives {path} with {records} records, but the run's manifest "
+            f"{found}: another config, seed or generator version wrote this lake"
+        )
+    return entry
 
 
 def git_state(cwd: Path | None = None) -> tuple[str | None, bool | None]:

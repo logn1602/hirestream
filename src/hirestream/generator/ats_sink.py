@@ -13,21 +13,27 @@ import io
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
+from itertools import islice
 from zoneinfo import ZoneInfo
 
 import psycopg
 
 from hirestream import resources
-from hirestream.generator.ats import Application, Offer, StageChange
+from hirestream.generator.ats import ATS, Application, Offer, StageChange
 from hirestream.generator.ats_db import AtsDbError, describe
-from hirestream.generator.candidates import Candidate
-from hirestream.generator.errors import OutputExistsError
+from hirestream.generator.candidates import Candidate, CandidateRegistry
+from hirestream.generator.errors import OutputExistsError, OverlapError
 from hirestream.generator.events import iso_utc_ms
 from hirestream.generator.manifest import TableEntry
-from hirestream.generator.requisitions import Requisition
+from hirestream.generator.requisitions import Requisition, Requisitions
 
 DDL = resources.home() / "sql" / "ats_source" / "001_schema.sql"
 CHUNK_ROWS = 20_000
+# The change_id sequence moves past the largest id, so an insert without an id continues it.
+_SETVAL = (
+    "SELECT setval(pg_get_serial_sequence('application_stage_changes', 'change_id'),"
+    " COALESCE(max(change_id), 1), max(change_id) IS NOT NULL) FROM application_stage_changes"
+)
 
 Row = Sequence[str | None]
 
@@ -55,6 +61,9 @@ COLUMNS: dict[str, tuple[str, ...]] = {
         "reason", "changed_at", "changed_by",
     ),
 }  # fmt: skip
+CHANGES = "application_stage_changes"  # append-only: the extract follows change_id, not time
+TIMED = ("candidates", "requisitions", "applications", "offers")  # followed by updated_at
+HOUR_MS = 3_600_000
 
 
 @dataclass(frozen=True)
@@ -105,48 +114,150 @@ def _bool(value: bool) -> str:
     return "true" if value else "false"
 
 
+def candidate_row(c: Candidate) -> Row:
+    return (c.candidate_id, c.first_name, c.last_name, c.email, c.phone, c.location_city,
+            c.location_country, _bool(c.is_internal), c.employee_id, pg_ts(c.created_ms),
+            pg_ts(c.created_ms))  # fmt: skip
+
+
+def requisition_row(r: Requisition, clock: RequisitionClock) -> Row:
+    opened, closed, updated = clock.times(r)
+    return (r.req_id, r.title, r.role_family, r.job_level, r.org, r.team, r.location_city,
+            str(r.headcount), r.hiring_manager_id, r.recruiter_id, r.status,
+            _bool(r.is_evergreen), _bool(r.is_internal_only), pg_ts(opened), pg_ts(closed),
+            pg_ts(opened), pg_ts(updated))  # fmt: skip
+
+
+def application_row(a: Application) -> Row:
+    return (a.application_id, a.candidate_id, a.req_id, a.channel, pg_ts(a.applied_ms),
+            a.stage, a.status, a.status_reason, pg_ts(a.updated_ms))  # fmt: skip
+
+
+def offer_row(o: Offer) -> Row:
+    return (o.offer_id, o.application_id, pg_ts(o.extended_ms), o.status, pg_ts(o.decided_ms),
+            o.start_date.isoformat() if o.start_date else None, pg_ts(o.updated_ms))  # fmt: skip
+
+
+def change_row(s: StageChange) -> Row:
+    return (str(s.change_id), s.application_id, s.from_stage, s.to_stage, s.from_status,
+            s.to_status, s.reason, pg_ts(s.changed_ms), s.changed_by)  # fmt: skip
+
+
 def table_rows(
     snapshot: AtsSnapshot, clock: RequisitionClock
 ) -> dict[str, Callable[[], Iterator[Row]]]:
     """Each table's rows, in load order, as lazy generators (memory stays flat at full)."""
-
-    def candidates() -> Iterator[Row]:
-        for c in snapshot.candidates:
-            yield (c.candidate_id, c.first_name, c.last_name, c.email, c.phone, c.location_city,
-                   c.location_country, _bool(c.is_internal), c.employee_id, pg_ts(c.created_ms),
-                   pg_ts(c.created_ms))  # fmt: skip
-
-    def requisitions() -> Iterator[Row]:
-        for r in snapshot.requisitions:
-            opened, closed, updated = clock.times(r)
-            yield (r.req_id, r.title, r.role_family, r.job_level, r.org, r.team, r.location_city,
-                   str(r.headcount), r.hiring_manager_id, r.recruiter_id, r.status,
-                   _bool(r.is_evergreen), _bool(r.is_internal_only), pg_ts(opened), pg_ts(closed),
-                   pg_ts(opened), pg_ts(updated))  # fmt: skip
-
-    def applications() -> Iterator[Row]:
-        for a in snapshot.applications:
-            yield (a.application_id, a.candidate_id, a.req_id, a.channel, pg_ts(a.applied_ms),
-                   a.stage, a.status, a.status_reason, pg_ts(a.updated_ms))  # fmt: skip
-
-    def offers() -> Iterator[Row]:
-        for o in snapshot.offers:
-            yield (o.offer_id, o.application_id, pg_ts(o.extended_ms), o.status,
-                   pg_ts(o.decided_ms), o.start_date.isoformat() if o.start_date else None,
-                   pg_ts(o.updated_ms))  # fmt: skip
-
-    def changes() -> Iterator[Row]:
-        for s in snapshot.changes:
-            yield (str(s.change_id), s.application_id, s.from_stage, s.to_stage, s.from_status,
-                   s.to_status, s.reason, pg_ts(s.changed_ms), s.changed_by)  # fmt: skip
-
     return {
-        "candidates": candidates,
-        "requisitions": requisitions,
-        "applications": applications,
-        "offers": offers,
-        "application_stage_changes": changes,
+        "candidates": lambda: map(candidate_row, snapshot.candidates),
+        "requisitions": lambda: (requisition_row(r, clock) for r in snapshot.requisitions),
+        "applications": lambda: map(application_row, snapshot.applications),
+        "offers": lambda: map(offer_row, snapshot.offers),
+        "application_stage_changes": lambda: map(change_row, snapshot.changes),
     }
+
+
+@dataclass(frozen=True)
+class AtsDay:
+    """What one simulated day changed in the ATS, as the live tail commits it (ADR-0052)."""
+
+    rows: dict[str, list[Row]]  # per table, in load order: new rows and the new state of others
+    # Per table followed by time: how far its oldest new `updated_at` is behind the newest one
+    # the table already held, in ms (negative when it is ahead). The extract re-reads its
+    # overlap below its watermark, so a lateness of the overlap or more could be skipped.
+    lateness_ms: dict[str, int]
+    counts_before: dict[str, int]  # rows per table before the day
+    counts: dict[str, int]  # and once it is committed
+
+    @property
+    def total(self) -> int:
+        return sum(len(rows) for rows in self.rows.values())
+
+
+class AtsTracker:
+    """Finds what each simulated day changed in the ATS (ADR-0052).
+
+    Stage changes and candidates only grow: the day's are those past the last count.
+    Applications change only through a stage change, so the day's changes name them. Offers and
+    requisitions are few, and are compared row by row with the day before.
+    """
+
+    def __init__(
+        self,
+        ats: ATS,
+        candidates: CandidateRegistry,
+        requisitions: Requisitions,
+        clock: RequisitionClock,
+    ) -> None:
+        self._ats, self._registry, self._rq, self._clock = ats, candidates, requisitions, clock
+        self._changes = len(ats.changes)
+        self._candidates = len(candidates.candidates)
+        self._offers = {o.offer_id: offer_row(o) for o in ats.offers.values()}
+        self._reqs = {r.req_id: requisition_row(r, clock) for r in requisitions.reqs.values()}
+        self._counts = self.counts()
+        self.newest_ms = {
+            "candidates": max((c.created_ms for c in candidates.candidates.values()), default=0),
+            "requisitions": max((clock.times(r)[2] for r in requisitions.reqs.values()), default=0),
+            "applications": max((a.updated_ms for a in ats.applications.values()), default=0),
+            "offers": max((o.updated_ms for o in ats.offers.values()), default=0),
+        }
+
+    def counts(self) -> dict[str, int]:
+        """Rows per table as the ATS stands: what the ats-db holds once it is caught up."""
+        return {
+            "candidates": len(self._registry.candidates),
+            "requisitions": len(self._rq.reqs),
+            "applications": len(self._ats.applications),
+            "offers": len(self._ats.offers),
+            CHANGES: len(self._ats.changes),
+        }
+
+    def day(self) -> AtsDay:
+        """Everything that changed since the last call (or since the tracker was made)."""
+        ats, clock = self._ats, self._clock
+        changes = ats.changes[self._changes :]
+        candidates = list(islice(self._registry.candidates.values(), self._candidates, None))
+        apps = [ats.applications[i] for i in sorted({c.application_id for c in changes})]
+        offers = [o for o in ats.offers.values() if self._offers.get(o.offer_id) != offer_row(o)]
+        reqs = [
+            r
+            for r in self._rq.reqs.values()
+            if self._reqs.get(r.req_id) != requisition_row(r, clock)
+        ]
+        times = {
+            "candidates": [c.created_ms for c in candidates],
+            "requisitions": [clock.times(r)[2] for r in reqs],
+            "applications": [a.updated_ms for a in apps],
+            "offers": [o.updated_ms for o in offers],
+        }
+        lateness = {t: self.newest_ms[t] - min(ms) for t, ms in times.items() if ms}
+        for table, ms in times.items():
+            if ms:
+                self.newest_ms[table] = max(self.newest_ms[table], *ms)
+        self._changes = len(ats.changes)
+        self._candidates = len(self._registry.candidates)
+        self._offers.update((o.offer_id, offer_row(o)) for o in offers)
+        self._reqs.update((r.req_id, requisition_row(r, clock)) for r in reqs)
+        rows = {
+            "candidates": [candidate_row(c) for c in candidates],
+            "requisitions": [self._reqs[r.req_id] for r in reqs],
+            "applications": [application_row(a) for a in apps],
+            "offers": [self._offers[o.offer_id] for o in offers],
+            CHANGES: [change_row(c) for c in changes],
+        }
+        before, self._counts = self._counts, self.counts()
+        return AtsDay(rows, lateness, before, self._counts)
+
+
+def check_overlap(day: AtsDay, overlap_hours: int) -> None:
+    """Refuse a day the extract could skip: a row whose `updated_at` is the overlap or more
+    behind its table's newest is below `watermark - overlap` once that row is the watermark
+    (SPEC §8, ADR-0052)."""
+    for table, late_ms in day.lateness_ms.items():
+        if late_ms >= overlap_hours * HOUR_MS:
+            raise OverlapError(
+                f"a row of {table} is {late_ms / HOUR_MS:.1f} h older than the newest already "
+                f"committed, and the extract's overlap is {overlap_hours} h: it could be skipped"
+            )
 
 
 def csv_chunks(rows: Iterable[Row]) -> Iterator[tuple[bytes, int]]:
@@ -221,12 +332,46 @@ class PostgresSink:
                         digest.update(chunk)
                         total += count
                 stats[table] = TableEntry(rows=total, sha256=digest.hexdigest())
-            cur.execute(
-                "SELECT setval(pg_get_serial_sequence('application_stage_changes', 'change_id'),"
-                " COALESCE(max(change_id), 1), max(change_id) IS NOT NULL)"
-                " FROM application_stage_changes"
-            )
+            cur.execute(_SETVAL)
         return stats
+
+    def counts(self) -> dict[str, int]:
+        """Rows per table in the ats-db, and the largest change_id as `max_change_id`."""
+        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+            found = {}
+            for table in COLUMNS:
+                row = cur.execute(f"SELECT count(*) FROM {table}").fetchone()
+                found[table] = int(row[0]) if row else 0
+            row = cur.execute(f"SELECT COALESCE(max(change_id), 0) FROM {CHANGES}").fetchone()
+            found["max_change_id"] = int(row[0]) if row else 0
+        return found
+
+    def commit_day(self, day: AtsDay) -> None:
+        """One simulated day's changes in one transaction (ADR-0052): new rows inserted, changed
+        ones updated in place with the generator's values, stage changes appended with their
+        ids, in load order so every foreign key holds, and the change_id sequence moved past."""
+        with psycopg.connect(self._dsn) as conn, conn.cursor() as cur:
+            for table, columns in COLUMNS.items():
+                rows = day.rows[table]
+                if not rows:
+                    continue
+                names = ", ".join(columns)
+                target = table
+                if table != CHANGES:  # stage, then upsert by primary key
+                    target = f"live_{table}"
+                    cur.execute(f"CREATE TEMP TABLE {target} (LIKE {table}) ON COMMIT DROP")
+                with cur.copy(f"COPY {target} ({names}) FROM STDIN WITH (FORMAT csv)") as copy:
+                    for chunk, _ in csv_chunks(rows):
+                        copy.write(chunk)
+                if table != CHANGES:
+                    key, *rest = columns
+                    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in rest)
+                    cur.execute(
+                        f"INSERT INTO {table} ({names}) SELECT {names} FROM {target} "
+                        f"ON CONFLICT ({key}) DO UPDATE SET {updates}"
+                    )
+            if day.rows[CHANGES]:
+                cur.execute(_SETVAL)
 
     def _occupied(self) -> str:
         return f"the ats-db at {describe(self._dsn)} already holds generated data; pass --overwrite"

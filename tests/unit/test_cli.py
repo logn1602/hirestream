@@ -209,10 +209,35 @@ def test_lake_root_defaults_to_env_var(
     assert (tmp_path / "lake" / "_runs" / "e" / "manifest.json").exists()
 
 
-def test_live_tail_is_not_implemented_yet() -> None:
-    result = runner.invoke(app, ["generate", "live-tail"])
-    assert result.exit_code == 1
-    assert "T3.4" in result.output
+def test_hold_back_then_live_tail_to_the_end(tmp_path: Path, quiet_config: Path) -> None:
+    """ADR-0052: the backfill stops early, and the live tail lands the rest, then the truth."""
+    code, out = _backfill(
+        tmp_path, "--preset", "tiny", "--run-id", "h", "--hold-back-days", "3", config=quiet_config
+    )
+    assert code == 0, out
+    assert "held back: landed through 2025-03-28" in plain(out)
+    assert "ground_truth=" not in out
+    tail = ["generate", "live-tail", "--config", str(quiet_config), "--lake-root", str(tmp_path)]
+    tail += ["--seconds-per-day", "0"]
+    refused = runner.invoke(app, [*tail, "--days", "4"])
+    assert refused.exit_code == 1
+    assert "1 to 3 days are left to land, not 4" in plain(refused.output)
+    result = runner.invoke(app, [*tail, "--days", "3"])
+    assert result.exit_code == 0, result.output
+    out = plain(result.output)
+    assert re.search(r"landed 2025-03-29: [\d,]+ stream lines in [\d,]+ files, hris", out)
+    assert "landed 2025-03-31" in out and "no hris file" in out  # the window's end: lag tail
+    assert "landed 3 days through 2025-03-31" in out and "complete: ground_truth=" in out
+    again = runner.invoke(app, [*tail, "--days", "1"])
+    assert again.exit_code == 1 and "has landed its whole window" in plain(again.output)
+
+
+def test_a_hold_back_leaves_a_day_on_each_side(tmp_path: Path, quiet_config: Path) -> None:
+    code, out = _backfill(
+        tmp_path, "--preset", "tiny", "--hold-back-days", "90", config=quiet_config
+    )
+    assert code == 2 and "hold back 1 to 89 days of the 90-day window" in plain(out)
+    assert not (tmp_path / "_runs").exists()  # refused before anything was written
 
 
 def test_make_run_id() -> None:
@@ -743,4 +768,15 @@ def test_check_ground_truth_needs_one_run_and_a_warehouse(
     refresh = runner.invoke(app, ["metrics", "refresh"])
     assert refresh.exit_code == 1 and "metrics refresh: no warehouse configured" in plain(
         refresh.output
+    )
+
+
+def test_check_ground_truth_explains_a_held_back_run(silver_lake: Lake) -> None:
+    window = {"sim_start": "2025-01-01", "sim_end": "2025-03-31"}
+    manifest = {"window": window, "landed_through": "2025-03-26"}
+    silver_lake.write_new_json("_runs/h1/manifest.json", manifest)
+    held = runner.invoke(app, ["metrics", "check-ground-truth"])
+    assert held.exit_code == 1
+    assert "run h1 has landed through 2025-03-26 of a window that ends 2025-03-31" in plain(
+        held.output
     )

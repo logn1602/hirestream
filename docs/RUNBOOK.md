@@ -194,6 +194,47 @@ After a full backfill, run `HIRESTREAM_FULL_LAKE=<lake root> uv run pytest -m fu
 - **Expect HT4 to warn on some dev seeds.** Dev has too few offers to resolve the first bucket gap
   (ADR-0016 §4). Any other warn is a real miss.
 
+### Holding days back and the live tail (T3.4b; ADR-0052)
+A backfill can stop short of the window's end, and the live tail lands the rest a simulated day
+at a time, as if it were happening. Together they write what a full backfill writes: the same
+files, the same ats-db rows, the same ground truth.
+
+- **Hold days back:** `make generate PRESET=tiny HOLD_BACK=14` lands through `sim_end` minus
+  14 days and prints `held back: landed through …`. No ground truth or report yet: they describe
+  the whole window.
+- **Land them:** `make live-tail DAYS=3`, which runs
+  `uv run --env-file .env hirestream generate live-tail --days 3`. One simulated day a minute by
+  default; `PACE=0` (`--seconds-per-day 0`) lands them back to back. It takes the preset from the
+  run's manifest. Each day prints `landed D: … stream lines in … files, hris … rows, ats … rows`,
+  and landing the window's last day prints `complete: ground_truth=…`.
+- **What landing day D writes:** D's stream lines into bronze, D+1's HRIS file, and D+1's ATS
+  changes into the ats-db in one transaction. The HRIS and the ATS run a day ahead of the
+  streams, as they do in a backfill.
+- **The pipeline on a held-back lake:** `run pipeline` without `--date` takes the last landed day
+  (the manifest's `landed_through`). `metrics check-ground-truth` exits 1 until the window is
+  complete, saying how far the run has landed.
+- **Starting takes a while:** before landing anything, the tail replays the run from `sim_start`
+  without writing: about 1 s at tiny, 10 s at dev and 3 min at full. A landed day then takes
+  under a second.
+- **Stopped halfway (Ctrl-C, SIGTERM, a crash):** run it again. A day whose ATS changes were
+  committed but not yet recorded in the manifest isn't committed twice, and its files are written
+  again with the same bytes.
+- **Symptom:** `… live-tail.lock exists`. **Cause:** a tail is running on this run, or one was
+  killed outright (SIGKILL, a crash). **Fix:** if no `hirestream generate live-tail` process is
+  running, remove the file.
+- **Symptom:** `replaying run … reproduced …`, or `… another config, seed or generator version`.
+  **Cause:** this checkout's generator or config isn't the one that wrote the lake. **Fix:**
+  regenerate with `make generate HOLD_BACK=N`.
+- **Symptom:** `the ats-db holds {…}, but the replayed run has {…}`. **Cause:** the ats-db was
+  replaced since the backfill (another `make generate`). **Fix:** regenerate both with
+  `make generate HOLD_BACK=N`.
+- **Symptom:** `a row of applications is … h older than the newest already committed, and the
+  extract's overlap is 24 h`. **Cause:** a day's ATS rows reach further back than the extract
+  re-reads, so it could skip them; the day wasn't committed. A change to the locations or to how
+  the ATS stamps times does this. **Fix:** not a bigger overlap without an ADR (ADR-0052 §4).
+- **Symptom:** `run … has landed its whole window`. **Fix:** nothing is left to land. To tail
+  again, regenerate with `HOLD_BACK`.
+
 ## Branch protection
 `main` is protected by the repository ruleset `protect-main`, versioned in
 `.github/rulesets/main.json`: pull request required (0 approvals, merge commits only), required
@@ -525,7 +566,7 @@ Needs the ats-db (`make up`) and `.env`.
 
   It reads all five tables in one snapshot and lands each table's new rows in
   `bronze/ats/<table>/extract_ts=YYYYMMDDTHHMMSSZ/`. Each line it prints shows a table's rows, what
-  they were pulled after (`updated_at` minus the 1 h overlap, or `change_id`), and the new
+  they were pulled after (`updated_at` minus the 24 h overlap, or `change_id`), and the new
   watermark. The first extract into an empty lake pulls everything (`mode=full`).
 - **After `make generate`:** an incremental extract refuses with "the ats-db tables were recreated
   … run `hirestream ingest ats --full`". The generator replaced the database, so the old
@@ -537,8 +578,10 @@ Needs the ats-db (`make up`) and `.env`.
 
   That starts a new baseline. Earlier extracts stay in bronze, which is append-only, and ATS silver
   (T2.4b) ignores everything before the latest full extract.
-- **The rows repeat on every run:** that is the overlap. Rows updated in the hour before each
-  watermark are pulled again on purpose, and silver drops the duplicates.
+- **The rows repeat on every run:** that is the overlap. Rows updated in the 24 hours before
+  each watermark are pulled again on purpose, and silver drops the duplicates. A day the live tail
+  commits holds rows up to about 13.5 h older than rows already extracted, which is why it is 24 h
+  (ADR-0052).
 - **"extracts are at least a second apart":** two extracts started in the same second. Run it
   again.
 - **A crash mid-extract:** nothing moved. The watermark record is written last, so a retry pulls

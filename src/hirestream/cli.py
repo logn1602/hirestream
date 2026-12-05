@@ -15,7 +15,15 @@ from hirestream.generator import calibration, report
 from hirestream.generator.ats_db import AtsDbError, describe, resolve_ats_dsn
 from hirestream.generator.config import INCIDENT_NAMES, load_config, preset_names
 from hirestream.generator.errors import OutputExistsError
-from hirestream.generator.run import SeedChecks, run_backfill, run_calibration
+from hirestream.generator.run import (
+    BackfillResult,
+    GeneratedRun,
+    SeedChecks,
+    held_back_until,
+    hold_back_backfill,
+    run_backfill,
+    run_calibration,
+)
 from hirestream.generator.workforce import EventKind
 from hirestream.generator.world import WorldBuildError
 
@@ -82,8 +90,16 @@ def backfill(
     skip_ats_db: Annotated[
         bool, typer.Option("--skip-ats-db", help="Don't load the ATS into Postgres (ats-db).")
     ] = False,
+    hold_back_days: Annotated[
+        int,
+        typer.Option(
+            min=0,
+            help="Land the window only up to this many days before its end, for "
+            "`generate live-tail` to land the rest (ADR-0052).",
+        ),
+    ] = 0,
 ) -> None:
-    """Generate the whole simulation window in one pass."""
+    """Generate the whole simulation window in one pass (or all but its last days)."""
     if preset not in (names := preset_names(config)):
         raise typer.BadParameter(f"choose from {names}", param_hint="--preset")
     incidents = incident or []
@@ -99,16 +115,25 @@ def backfill(
             " or pass --skip-ats-db",
             param_hint="--skip-ats-db",
         )
+    resolved = load_config(config, preset)
+    if hold_back_days:
+        try:
+            held_back_until(resolved, hold_back_days)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--hold-back-days") from exc
+    root = resolve_lake_root(lake_root)
     try:
-        result = run_backfill(
-            load_config(config, preset),
-            resolve_lake_root(lake_root),
-            seed=seed,
-            incidents=incidents,
-            run_id=run_id,
-            overwrite=overwrite,
-            ats_dsn=ats_dsn,
-        )
+        result: GeneratedRun
+        if hold_back_days:
+            result = hold_back_backfill(
+                resolved, root, hold_back_days, seed=seed, incidents=incidents, run_id=run_id,
+                overwrite=overwrite, ats_dsn=ats_dsn,
+            )  # fmt: skip
+        else:
+            result = run_backfill(
+                resolved, root, seed=seed, incidents=incidents, run_id=run_id,
+                overwrite=overwrite, ats_dsn=ats_dsn,
+            )  # fmt: skip
     except WorldBuildError as exc:
         raise typer.BadParameter(str(exc), param_hint="--config") from exc
     except OutputExistsError as exc:
@@ -173,10 +198,78 @@ def backfill(
             f"{t['offers']:,} offers, {t['application_stage_changes']:,} stage changes)"
         )
     typer.echo(f"hris: {len(sim.files)} files, {rows:,} rows")
+    if not isinstance(result, BackfillResult):
+        typer.echo(
+            f"held back: landed through {manifest.last_landed}; `hirestream generate live-tail` "
+            f"lands the {hold_back_days} days to {manifest.window.sim_end}, then writes the "
+            "ground truth and the report"
+        )
+        typer.echo(f"manifest={result.manifest_path}")
+        return
     typer.echo(f"calibration: {calibration.summary(result.checks)}")
     typer.echo(f"manifest={result.manifest_path}")
     typer.echo(f"ground_truth={result.ground_truth_path}")
     typer.echo(f"report={result.report_path}")
+
+
+@generate_app.command("live-tail")
+def live_tail(
+    days: Annotated[int, typer.Option(min=1, help="Simulated days to land.")],
+    seconds_per_day: Annotated[
+        float | None,
+        typer.Option(
+            min=0,
+            help="Wall-clock seconds per simulated day. Default: the config's "
+            "live_tail.sim_days_per_wall_minute (one a minute); 0 lands them back to back.",
+        ),
+    ] = None,
+    config: Annotated[
+        Path, typer.Option(exists=True, dir_okay=False, help="Generator config.")
+    ] = DEFAULT_CONFIG,
+    lake_root: Annotated[
+        Path | None, typer.Option(help="Defaults to $HIRESTREAM_LAKE_ROOT, then ./data/lake.")
+    ] = None,
+) -> None:
+    """Land the next days of the lake's run as they happen: a backfill made with
+    --hold-back-days, continued (ADR-0052). Streams into bronze, the HRIS snapshot, the ATS's
+    changes into the ats-db, a day at a time; the ground truth once the window is complete."""
+    from hirestream.generator.errors import LiveTailError
+    from hirestream.generator.live_tail import LandedDay, exit_on_sigterm, run_live_tail, the_run
+
+    root = resolve_lake_root(lake_root)
+    try:
+        preset = the_run(root)[1].preset
+        resolved = load_config(config, preset)
+    except LiveTailError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--lake-root") from exc
+    pace = (
+        60.0 / resolved.live_tail.sim_days_per_wall_minute
+        if seconds_per_day is None
+        else seconds_per_day
+    )
+
+    def landed(day: LandedDay) -> None:
+        hris = "no hris file" if day.hris_rows is None else f"hris {day.hris_rows:,} rows"
+        typer.echo(
+            f"landed {day.day}: {day.stream_lines:,} stream lines in {day.stream_files:,} "
+            f"files, {hris}, ats {day.ats_rows:,} rows ({day.seconds:.1f} s)"
+        )
+
+    try:
+        with exit_on_sigterm():
+            result = run_live_tail(
+                resolved, root, days, ats_dsn=resolve_ats_dsn(), seconds_per_day=pace,
+                on_landed=landed,
+            )  # fmt: skip
+    except (LiveTailError, AtsDbError) as exc:
+        typer.echo(f"live tail: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(
+        f"run_id={result.run_id}: replayed in {result.replay_s:.1f} s, landed "
+        f"{len(result.landed)} days through {result.landed_through}"
+    )
+    if result.complete:
+        typer.echo(f"complete: ground_truth={result.ground_truth_path}")
 
 
 SWEEP_SEEDS = 5  # ADR-0016: meta.seed and the next four, unless --seed is given
@@ -221,13 +314,6 @@ def _counts(counts: Mapping[EventKind, int]) -> str:
     """{"leave_start": 2, "promotion": 1} -> "2 leave starts, 1 promotion"."""
     parts = [f"{n} {kind.replace('_', ' ')}{'' if n == 1 else 's'}" for kind, n in counts.items()]
     return ", ".join(parts) or "no changes"
-
-
-@generate_app.command("live-tail")
-def live_tail() -> None:
-    """Advance the simulation in real time (T3.4)."""
-    typer.echo("generate live-tail: not implemented yet (T3.4)", err=True)
-    raise typer.Exit(code=1)
 
 
 @ingest_app.command("ats")
@@ -967,6 +1053,20 @@ def metrics_check_ground_truth(
         raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
     runs = lake.path("_runs")
     found = sorted(p.parent.name for p in runs.glob("*/ground_truth.json")) if runs.is_dir() else []
+    for held in sorted(runs.glob("*/manifest.json")) if runs.is_dir() else []:
+        name = held.parent.name
+        if name in found or run_id not in (None, name):
+            continue
+        manifest = json.loads(held.read_text(encoding="utf-8"))
+        landed, end = manifest.get("landed_through"), manifest.get("window", {}).get("sim_end")
+        if landed and end and landed < end:  # ISO dates: text order is date order
+            typer.echo(
+                f"metrics check-ground-truth: run {name} has landed through {landed} "
+                f"of a window that ends {end}; `hirestream generate live-tail` writes its ground "
+                "truth when it lands the last day (ADR-0052)",
+                err=True,
+            )
+            raise typer.Exit(code=1)
     if run_id is None:
         if len(found) != 1:
             typer.echo(

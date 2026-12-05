@@ -1,8 +1,8 @@
 # HireStream's task runner. Targets are filled in by the tasks noted below (docs/PROGRESS.md).
 .DEFAULT_GOAL := help
-.PHONY: help setup fmt lint test e2e smoke up down ps generate calibrate pipeline dashboards \
-	airflow-build airflow-test airflow-up airflow-check airflow-daily airflow-backfill airflow-cli \
-	airflow-down equality
+.PHONY: help setup fmt lint test e2e smoke up down ps generate live-tail calibrate pipeline \
+	dashboards airflow-build airflow-test airflow-up airflow-check airflow-daily airflow-backfill \
+	airflow-cli airflow-down equality
 
 PRESET ?= tiny
 # Test processes (pytest-xdist): each starts its own Spark session. 0 runs in one process.
@@ -62,8 +62,13 @@ ps: ## Show local stack status
 	@echo "Missing .env. Run: cp .env.example .env  (then replace the change-me values)" >&2
 	@exit 1
 
-generate: .env ## Regenerate source data (replaces it; needs make up): make generate PRESET=tiny|dev|full [SEED=N]
-	uv run --env-file .env hirestream generate backfill --preset $(PRESET) --overwrite $(if $(SEED),--seed $(SEED))
+generate: .env ## Regenerate source data (replaces it; needs make up): make generate PRESET=tiny|dev|full [SEED=N] [HOLD_BACK=N]
+	uv run --env-file .env hirestream generate backfill --preset $(PRESET) --overwrite $(if $(SEED),--seed $(SEED)) $(if $(HOLD_BACK),--hold-back-days $(HOLD_BACK))
+
+# Continues a `make generate HOLD_BACK=N` run: one simulated day every PACE seconds (ADR-0052).
+live-tail: .env ## Land the lake's next held-back days (needs make up): make live-tail DAYS=N [PACE=seconds]
+	@test -n "$(DAYS)" || { echo "usage: make live-tail DAYS=N [PACE=seconds]" >&2; exit 2; }
+	uv run --env-file .env hirestream generate live-tail --days $(DAYS) $(if $(PACE),--seconds-per-day $(PACE))
 
 calibrate: ## Calibration over five seeds in throwaway lakes: make calibrate PRESET=dev [SEEDS="1 2"]
 	uv run hirestream generate calibrate --preset $(PRESET) $(foreach s,$(SEEDS),--seed $(s))

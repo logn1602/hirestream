@@ -12,6 +12,7 @@ import pytest
 
 from hirestream.generator.chaos import HOUR_MS, Delivery
 from hirestream.generator.config import load_config
+from hirestream.generator.errors import ReplayMismatchError
 from hirestream.generator.run import BackfillResult, run_backfill
 from hirestream.generator.sinks import FileSink
 
@@ -61,6 +62,27 @@ def test_names_bytes_and_mtimes_are_deterministic(tmp_path: Path) -> None:
     path = tmp_path / "a" / a.files[0].path
     assert path.parent.as_posix().endswith("bronze/scheduling/yyyy=2025/mm=02/dd=03/hh=09")
     assert os.stat(path).st_mtime_ns == (T0 + 9) * 1_000_000  # the latest arrival
+
+
+def test_a_replaying_sink_checks_each_part_and_writes_nothing(tmp_path: Path) -> None:
+    """ADR-0052: given a run's files, the sink checks each part it would write against them and
+    takes the run's entry, writing nothing, until it goes live."""
+    batch = [_d(T0 + i * 60_000, i) for i in range(5)]
+    run = FileSink(tmp_path / "run", max_events=3, seed=1602)
+    run.write(batch)
+    existing = {f.path: f for f in run.files}
+    replay = FileSink(tmp_path / "replay", max_events=3, seed=1602, existing=existing)
+    replay.write(batch)
+    assert replay.files == run.files and not (tmp_path / "replay").exists()
+    replay.replaying = False  # live: the parts count on from the replayed ones
+    replay.write([_d(T0 + 5 * 60_000, 5)])
+    assert Path(replay.files[-1].path).name.startswith("part-00002")
+    assert (tmp_path / "replay" / replay.files[-1].path).exists()
+    # A replay that writes other parts than the run did: another config, seed or generator.
+    with pytest.raises(ReplayMismatchError, match="has 2 records in it"):
+        FileSink(tmp_path / "x", 3, 1602, existing=existing).write(batch[:4])
+    with pytest.raises(ReplayMismatchError, match="has no such file"):
+        FileSink(tmp_path / "x", 3, 7, existing=existing).write(batch)
 
 
 @pytest.fixture(scope="module")

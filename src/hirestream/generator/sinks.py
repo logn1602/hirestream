@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from hirestream.generator.chaos import HOUR_MS, Delivery
 from hirestream.generator.errors import StreamDeliveryError
-from hirestream.generator.manifest import FileEntry
+from hirestream.generator.manifest import FileEntry, replayed_entry
 
 if TYPE_CHECKING:  # boto3-stubs is a dev dependency
     from mypy_boto3_kinesis.type_defs import (
@@ -40,12 +40,22 @@ GZIP_LEVEL = 1  # 2.5x faster than level 6 for files ~20% larger; streams are mo
 
 
 class FileSink:
-    def __init__(self, lake_root: Path, max_events: int, seed: int) -> None:
+    def __init__(
+        self,
+        lake_root: Path,
+        max_events: int,
+        seed: int,
+        *,
+        existing: Mapping[str, FileEntry] | None = None,
+    ) -> None:
         self.files: list[FileEntry] = []
         self._root = lake_root
         self._max = max_events
         self._seed = seed
         self._parts: Counter[tuple[str, int]] = Counter()  # (source, hour) -> parts written
+        # Replaying a run (ADR-0052): each part must already be in the lake, with the same lines.
+        self._existing = existing or {}
+        self.replaying = existing is not None
 
     def write(self, deliveries: Sequence[Delivery]) -> None:
         """Write lines, already in arrival order, into their arrival hours' folders."""
@@ -68,6 +78,9 @@ class FileSink:
             BRONZE / SOURCE_DIRS[source]
             / f"yyyy={at:%Y}" / f"mm={at:%m}" / f"dd={at:%d}" / f"hh={at:%H}" / name
         )  # fmt: skip
+        if self.replaying:
+            self.files.append(replayed_entry(self._existing, relative.as_posix(), len(items)))
+            return
         data = gzip.compress(
             b"\n".join(d.line for d in items) + b"\n", compresslevel=GZIP_LEVEL, mtime=0
         )
