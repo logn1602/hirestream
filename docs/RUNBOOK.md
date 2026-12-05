@@ -244,7 +244,7 @@ generated lake is built; `hirestream_daily` carries on from the next day, increm
 - **It equals the daily runs.** Built day by day from the lake's first day to the last day bronze
   holds (late deliveries land up to a week after `sim_end`), `hirestream_daily` gives the same
   silver, quarantine and gold tables. `make equality` checks that at tiny, in about 26
-  minutes (`HIRESTREAM_TEST_ATS_DSN`, as for `make e2e`); CI's `equality-tiny` runs it when what
+  minutes on a laptop (43 in CI) (`HIRESTREAM_TEST_ATS_DSN`, as for `make e2e`); CI's `equality-tiny` runs it when what
   builds the lake changed.
 - **`make equality` fails with tables listed:** those tables differ between the two builds. Rerun
   the test with a breakpoint after the builds (`tmp_path` keeps both lakes) and compare the

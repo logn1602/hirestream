@@ -108,7 +108,10 @@
   the job board fact 3.4 s, `dim_employee` 1.9 s, and four reads of `state/touched_partitions`
   (one per source) about 0.85 s each, which grow with every run. Reading that folder once per
   run is left for later (PROGRESS).
-- **Measured in CI:** <!-- results -->
+- **Measured in CI** (`equality-tiny`, ubuntu-latest, this PR): the bulk build took 76 s and the
+  95 daily runs 2,450 s, 17.7 s on the first day and 35.7 s on 2025-03-31; the test passed in 42
+  min 18 s and the job took 43 min. Its timeout is 60 minutes, about 40% above that, as the test
+  job's 25 sits above its 10 to 15.
 - **What the replay found:** the HRIS bound of decision 4. Before it, a prototype of the same
   replay already found the tables equal, but only because the first daily run had read every
   snapshot; with it, `dim_employee` is folded one day at a time and the tables are still equal.
