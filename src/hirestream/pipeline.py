@@ -130,8 +130,10 @@ def select(chain: Sequence[Step], name: str) -> Step:
 
 
 def window_end(lake_root: Path) -> date:
-    """The last simulated day of the lake's generator run: the day a backfilled lake's data
-    ends, so the default day to run the pipeline for. The lake must hold exactly one run."""
+    """The last landed day of the lake's generator run: the day a backfilled lake's data ends,
+    so the default day to run the pipeline for. That is `sim_end`, or the day a backfill that
+    held days back stopped at, as the live tail moves it on (ADR-0052). The lake must hold
+    exactly one run."""
     runs = lake_root / RUNS
     found = sorted(runs.glob("*/manifest.json")) if runs.is_dir() else []
     if len(found) != 1:
@@ -140,8 +142,9 @@ def window_end(lake_root: Path) -> date:
             f"pass --date: the default is the last day of the lake's generator run, but "
             f"{runs} holds {held}"
         )
-    window = json.loads(found[0].read_text(encoding="utf-8"))["window"]
-    return date.fromisoformat(window["sim_end"])
+    manifest = json.loads(found[0].read_text(encoding="utf-8"))
+    landed = manifest.get("landed_through") or manifest["window"]["sim_end"]
+    return date.fromisoformat(landed)
 
 
 # ------------------------------------------------------------------ running and measuring

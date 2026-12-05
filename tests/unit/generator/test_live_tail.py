@@ -1,0 +1,289 @@
+"""The live tail (ADR-0052): a backfill that holds days back, continued day by day, ends as the
+lake a full backfill writes, and every simulated day's ATS rows stay well inside the extract's
+overlap. The ats-db side is in tests/integration/test_live_tail.py."""
+
+import filecmp
+import shutil
+import signal
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from itertools import pairwise
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from hirestream.generator.ats_sink import (
+    CHANGES,
+    HOUR_MS,
+    TIMED,
+    AtsDay,
+    AtsTracker,
+    RequisitionClock,
+    Row,
+    check_overlap,
+    table_rows,
+)
+from hirestream.generator.calendar import build_calendar
+from hirestream.generator.config import GeneratorConfig, load_config
+from hirestream.generator.errors import LiveTailError, OverlapError, ReplayMismatchError
+from hirestream.generator.live_tail import (
+    LOCK_NAME,
+    LandedDay,
+    exit_on_sigterm,
+    run_live_tail,
+    the_run,
+)
+from hirestream.generator.manifest import TableEntry, read_manifest, write_manifest
+from hirestream.generator.run import (
+    RUNS_DIR,
+    hold_back_backfill,
+    requisition_clock,
+    run_backfill,
+)
+from hirestream.generator.seeds import SeedPlan
+from hirestream.generator.simulation import Simulation
+from hirestream.generator.world import build_world
+from hirestream.transforms.common.ats import OVERLAP_HOURS
+
+MARGIN_HOURS = 4  # ADR-0052: the worst day stays a few hours inside the extract's overlap
+
+
+@pytest.fixture(scope="module")
+def tiny(base_config_path: Path) -> GeneratorConfig:
+    return load_config(base_config_path, "tiny")
+
+
+def _manifest_path(lake: Path, run_id: str = "r") -> Path:
+    return lake / RUNS_DIR / run_id / "manifest.json"
+
+
+def _tail(cfg: GeneratorConfig, lake: Path, days: int) -> list[LandedDay]:
+    landed: list[LandedDay] = []
+    run_live_tail(cfg, lake, days, ats_dsn=None, seconds_per_day=0, on_landed=landed.append)
+    return landed
+
+
+def _files(root: Path) -> dict[str, Path]:
+    """Every file the generator wrote but the report, which records runtime and memory."""
+    return {
+        p.relative_to(root).as_posix(): p
+        for p in root.rglob("*")
+        if p.is_file() and p.name != "generation_report.md"
+    }
+
+
+def test_hold_back_and_live_tail_write_the_full_backfills_lake(
+    tiny: GeneratorConfig, tmp_path: Path
+) -> None:
+    full, held = tmp_path / "full", tmp_path / "held"
+    run_backfill(tiny, full, run_id="r")
+    backfill = hold_back_backfill(tiny, held, 5, run_id="r")
+
+    # Held back: landed through sim_end - 5; no truth yet; no stream line from a later day.
+    landed = date(2025, 3, 26)
+    assert backfill.manifest.landed_through == landed and not backfill.manifest.complete
+    run_dir = held / RUNS_DIR / "r"
+    assert not (run_dir / "ground_truth.json").exists()
+    assert not (run_dir / "generation_report.md").exists()
+    end_of_landed = datetime(2025, 3, 27, tzinfo=ZoneInfo("UTC")).timestamp()
+    parts = list((held / "bronze").rglob("*.jsonl.gz"))
+    assert parts and max(p.stat().st_mtime for p in parts) < end_of_landed
+    hris_days = sorted(p.parent.name for p in (held / "bronze" / "hris").rglob("*.csv.gz"))
+    assert hris_days[-1] == "snapshot_date=2025-03-27"  # the HRIS runs a day ahead
+
+    # Two tails, so the second replays what the first wrote.
+    first = _tail(tiny, held, 2)
+    assert [d.day for d in first] == [date(2025, 3, 27), date(2025, 3, 28)]
+    assert read_manifest(_manifest_path(held)).landed_through == date(2025, 3, 28)
+    second = _tail(tiny, held, 3)
+    assert [d.day for d in second] == [date(2025, 3, 29), date(2025, 3, 30), date(2025, 3, 31)]
+    assert all(d.stream_lines > 0 and d.ats_rows > 0 for d in [*first, *second][:-1])
+    assert second[-1].hris_rows is None and second[-1].ats_rows == 0  # only the lag tail is left
+
+    # The same lake as the full backfill: manifest, truth and every file, mtimes included.
+    a, b = read_manifest(_manifest_path(full)), read_manifest(_manifest_path(held))
+    assert b.complete and a.deterministic_view() == b.deterministic_view()
+    fa, fb = _files(full), _files(held)
+    assert fa.keys() == fb.keys()
+    different = [k for k in fa if k != "_runs/r/manifest.json" and not filecmp.cmp(fa[k], fb[k])]
+    assert different == []
+    assert all(fa[k].stat().st_mtime_ns == fb[k].stat().st_mtime_ns for k in fa if "/hh=" in k)
+    assert not (held / RUNS_DIR / "r" / LOCK_NAME).exists()
+
+
+def test_the_live_tail_refuses_what_it_cant_continue(
+    tiny: GeneratorConfig, base_config_path: Path, tmp_path: Path
+) -> None:
+    lake = tmp_path / "lake"
+    hold_back_backfill(tiny, lake, 3, run_id="r")
+    with pytest.raises(LiveTailError, match="1 to 3 days are left to land, not 4"):
+        _tail(tiny, lake, 4)
+    dev = load_config(base_config_path, "dev")
+    with pytest.raises(LiveTailError, match="generated from preset tiny"):
+        _tail(dev, lake, 1)
+
+    (lake / RUNS_DIR / "r" / LOCK_NAME).write_text("1\n")
+    with pytest.raises(LiveTailError, match="another live tail is running"):
+        _tail(tiny, lake, 1)
+    (lake / RUNS_DIR / "r" / LOCK_NAME).unlink()
+
+    # A file the replay reproduces with other contents: someone else wrote this lake.
+    path = _manifest_path(lake)
+    manifest = read_manifest(path)
+    tampered = [
+        f.model_copy(update={"records": (f.records or 0) + 1}) if i == 7 else f
+        for i, f in enumerate(manifest.files)
+    ]
+    write_manifest(manifest.model_copy(update={"files": tampered}), path.parent)
+    with pytest.raises(ReplayMismatchError, match="another config, seed or generator version"):
+        _tail(tiny, lake, 1)
+    write_manifest(manifest, path.parent)
+
+    # A run that loaded the ats-db continues there: without one, it would fall behind the lake.
+    loaded = {"candidates": TableEntry(rows=1, sha256="0" * 64)}
+    write_manifest(manifest.model_copy(update={"ats_tables": loaded}), path.parent)
+    with pytest.raises(LiveTailError, match="loaded the ats-db"):
+        _tail(tiny, lake, 1)
+    write_manifest(manifest, path.parent)
+
+    _tail(tiny, lake, 3)
+    with pytest.raises(LiveTailError, match="has landed its whole window"):
+        _tail(tiny, lake, 1)
+
+
+def test_the_live_tail_continues_the_lakes_one_run(tiny: GeneratorConfig, tmp_path: Path) -> None:
+    with pytest.raises(LiveTailError, match="holds none"):
+        the_run(tmp_path)
+    hold_back_backfill(tiny, tmp_path, 3, run_id="r")
+    shutil.copytree(tmp_path / RUNS_DIR / "r", tmp_path / RUNS_DIR / "s")
+    with pytest.raises(LiveTailError, match="holds r, s"):
+        _tail(tiny, tmp_path, 1)
+
+
+@dataclass
+class Day:
+    day: date
+    tracked: AtsDay
+    changed: dict[str, list[Row]]  # each table's rows that differ from the day before
+    sizes: dict[str, int]  # each table's rows once the day is done
+
+
+@pytest.fixture(scope="module")
+def days(tiny: GeneratorConfig, tmp_path_factory: pytest.TempPathFactory) -> list[Day]:
+    """The whole tiny window, day by day, with the tracker's view of each day and the rows that
+    really changed, found by comparing every row with the day before."""
+    plan = SeedPlan(tiny.meta.seed)
+    lake = tmp_path_factory.mktemp("lake")
+    sim = Simulation(tiny, plan, build_calendar(tiny), build_world(tiny, plan), lake)
+    clock = requisition_clock(tiny, tiny.meta.seed)
+    tracker = AtsTracker(sim.ats, sim.candidates, sim.requisitions, clock)
+    before = _rows(sim, clock)
+    out = []
+    while sim.day <= tiny.window.sim_end:
+        day = sim.step()
+        now = _rows(sim, clock)
+        changed = {
+            table: [row for key, row in rows.items() if before[table].get(key) != row]
+            for table, rows in now.items()
+        }
+        sizes = {table: len(rows) for table, rows in now.items()}
+        out.append(Day(day, tracker.day(), changed, sizes))
+        before = now
+    return out
+
+
+def _rows(sim: Simulation, clock: RequisitionClock) -> dict[str, dict[str, Row]]:
+    """Every ATS row, per table, by primary key (each row's first column)."""
+    snapshot = sim.result().ats_snapshot
+    return {
+        table: {_key(row): row for row in rows()}
+        for table, rows in table_rows(snapshot, clock).items()
+    }
+
+
+def _key(row: Row) -> str:
+    return row[0] or ""
+
+
+def test_the_tracker_finds_every_row_a_day_changes(days: list[Day]) -> None:
+    """Applications change only through a stage change, candidates never after their first day,
+    and the rest are compared: the tracker's rows are exactly the rows that differ."""
+    assert sum(d.tracked.total for d in days) > 10_000
+    for d in days:
+        for table, rows in d.changed.items():
+            assert sorted(d.tracked.rows[table], key=_key) == sorted(rows, key=_key), (d.day, table)
+        # What the tail checks a crashed tail's ats-db against: the tables' sizes, before the
+        # day and after it.
+        assert d.tracked.counts == d.sizes, d.day
+    assert all(a.tracked.counts == b.tracked.counts_before for a, b in pairwise(days))
+    assert days[-1].sizes[CHANGES] == sum(len(d.tracked.rows[CHANGES]) for d in days)
+
+
+def test_a_days_ats_rows_stay_well_inside_the_extracts_overlap(days: list[Day]) -> None:
+    """ADR-0052: measured over the tiny window, no day's rows may come within a few hours of
+    the overlap. The worst is 12.23 h at tiny, 13.42 h at dev and 13.46 h at full."""
+    assert OVERLAP_HOURS == 24
+    worst = {t: max(d.tracked.lateness_ms.get(t, -(10**12)) for d in days) / HOUR_MS for t in TIMED}
+    assert worst["applications"] > 6  # the day's span: a later day's rows really can be late
+    assert max(worst.values()) <= OVERLAP_HOURS - MARGIN_HOURS, worst
+
+
+@pytest.mark.parametrize("preset", ["tiny", "dev", "full"])
+def test_the_locations_keep_a_days_lateness_inside_the_overlap(
+    base_config_path: Path, preset: str
+) -> None:
+    """Every preset: a simulated day's rows fall within that day in each location's own time,
+    give or take a session past midnight, so a later day's rows can be late by at most the
+    spread of the locations' UTC offsets (13.5 h: Bengaluru +5:30, Seattle -8:00). With an hour
+    for sessions, it must stay a few hours inside the overlap. Adding a location further east
+    or west would fail here before the live tail's guard refuses a day."""
+    cfg = load_config(base_config_path, preset)
+    zones = {ZoneInfo(loc.tz) for loc in cfg.org_model.locations}
+    worst = 0.0
+    day = cfg.window.sim_start
+    while day <= cfg.window.sim_end:
+        noon = datetime(day.year, day.month, day.day, 12)
+        offsets = [noon.replace(tzinfo=z).utcoffset() or timedelta() for z in zones]
+        worst = max(worst, (max(offsets) - min(offsets)).total_seconds() / 3600)
+        day += timedelta(days=7)
+    assert worst + 1 <= OVERLAP_HOURS - MARGIN_HOURS, worst
+
+
+def test_the_guard_refuses_a_day_the_extract_could_skip() -> None:
+    def day(late_hours: float) -> AtsDay:
+        late = {"applications": int(late_hours * HOUR_MS)}
+        return AtsDay({}, late, {}, {})
+
+    check_overlap(day(23.99), 24)
+    with pytest.raises(OverlapError, match=r"applications is 24\.0 h older"):
+        check_overlap(day(24), 24)  # equal is lost: the extract keeps updated_at > wm - 24 h
+
+
+def test_the_live_tail_lands_one_day_every_so_often(tiny: GeneratorConfig, tmp_path: Path) -> None:
+    hold_back_backfill(tiny, tmp_path, 4, run_id="r")
+    now = [0.0]
+    slept: list[float] = []
+
+    def clock() -> float:
+        now[0] += 1.0  # every call: a second passes
+        return now[0]
+
+    run_live_tail(
+        tiny, tmp_path, 3, ats_dsn=None, seconds_per_day=60, sleep=slept.append, clock=clock
+    )
+    assert len(slept) == 2 and all(50 < s < 60 for s in slept)  # none after the last day
+    assert read_manifest(_manifest_path(tmp_path)).landed_through == date(2025, 3, 30)
+
+
+def test_sigterm_ends_the_tail_as_ctrl_c_does() -> None:
+    """Airflow stops a task with SIGTERM: the tail exits through its `with` blocks, so the lock
+    file goes and an open transaction rolls back, instead of dying where it stands."""
+    before = signal.getsignal(signal.SIGTERM)
+    with exit_on_sigterm():
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
+        with pytest.raises(SystemExit) as stopped:
+            handler(signal.SIGTERM, None)
+        assert stopped.value.code == 143
+    assert signal.getsignal(signal.SIGTERM) is before
