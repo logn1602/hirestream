@@ -2,7 +2,7 @@
 .DEFAULT_GOAL := help
 .PHONY: help setup fmt lint test e2e smoke up down ps generate calibrate pipeline dashboards \
 	airflow-build airflow-test airflow-up airflow-check airflow-daily airflow-backfill airflow-cli \
-	airflow-down
+	airflow-down equality
 
 PRESET ?= tiny
 # Test processes (pytest-xdist): each starts its own Spark session. 0 runs in one process.
@@ -39,7 +39,13 @@ test: ## Run fast tests on WORKERS processes, with coverage (fails under 85%)
 # e2e-tiny job sets it). PRESET=dev runs the slow dev variant.
 e2e: ## The whole pipeline through the CLI at PRESET in throwaway databases (HIRESTREAM_TEST_ATS_DSN)
 	@test -n "$$HIRESTREAM_TEST_ATS_DSN" || { echo "make e2e needs HIRESTREAM_TEST_ATS_DSN, a Postgres it can create throwaway databases on (RUNBOOK: End to end)" >&2; exit 1; }
-	uv run pytest tests/e2e -m e2e -k $(PRESET) -p no:cacheprovider
+	uv run pytest tests/e2e -m "e2e and not equality" -k $(PRESET) -p no:cacheprovider
+
+# Tiny built in bulk, as hirestream_backfill builds it, against tiny built day by day, as
+# hirestream_daily would (ADR-0049): every table must match. About 20 minutes on a laptop.
+equality: ## Bulk against day by day at tiny: the same tables (HIRESTREAM_TEST_ATS_DSN)
+	@test -n "$$HIRESTREAM_TEST_ATS_DSN" || { echo "make equality needs HIRESTREAM_TEST_ATS_DSN, a Postgres it can create throwaway databases on (RUNBOOK: End to end)" >&2; exit 1; }
+	uv run pytest tests/e2e -m equality -s -p no:cacheprovider
 
 # Metabase is the slow starter: ~1 min on a CI runner, ~4 min on a 4 GB WSL VM.
 up: .env ## Start the local stack and wait until every service is healthy
