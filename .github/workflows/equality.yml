@@ -57,9 +57,12 @@ concurrency:
 jobs:
   equality-tiny:
     runs-on: ubuntu-latest
-    # The test took 42 minutes on its first runs in CI (2026-12-05): 60 leaves room without
-    # hiding a hang for long.
-    timeout-minutes: 60
+    # The test took 42 and 43 minutes on PR #63, and about 62 on a slower runner, where the 95
+    # daily runs took 57 minutes instead of 41 and the job's old 60 cut it off before the
+    # comparison (main, 2026-12-05). GitHub reports a job past timeout-minutes as cancelled, not
+    # failed, so the step stops itself first, as a failure, after 90 minutes; the job's 100 is a
+    # backstop.
+    timeout-minutes: 100
     services:
       postgres:
         image: postgres:16.15
@@ -84,4 +87,13 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --locked
-      - run: make equality
+      # timeout signals make's whole process group (pytest and the JVM with it), then kills
+      # what's left two minutes later.
+      - name: make equality, stopped as a failure after 90 minutes
+        run: |
+          rc=0
+          timeout --kill-after=2m 90m make equality || rc=$?
+          if [[ $rc -eq 124 || $rc -eq 137 ]]; then
+            echo "::error::make equality ran past 90 minutes and was stopped"
+          fi
+          exit "$rc"
