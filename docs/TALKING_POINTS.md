@@ -990,8 +990,10 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
   logical date. Every task of a DAG run gets one id, `daily-<day>-<8 hex of Airflow's run id>`,
   kept by retries and clears. Silver and gold find their records under it and skip, a gate checks
   again under a new attempt, and the load skips files it loaded. T3.6's drill found the edges: a
-  clear reads no bronze that landed after its silver ran, and once a later day's run has rebuilt
-  ATS silver, a whole-run clear of an earlier day fails there.
+  clear reads no bronze that landed after its silver ran, and once a later day's run had rebuilt
+  ATS silver, a whole-run clear of an earlier day failed there, after publishing. Both are closed
+  below: the chain refuses that clear before it writes (T3.7), and a day runs again under a new
+  run id (T3.8).
 - **Rejected alternative:** a new id per try. A retried gate would judge the silver runs of
   another id, which hold nothing.
 - **Interview question:** "How do you make a task safe to retry?"
@@ -1086,14 +1088,15 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
   equal to the lake where nothing was late. Until the arrival day only the scheduling tables
   differ; from it every table matches, lake and warehouse. Silver lists bronze by arrival,
   stores by event date and records the dates it touched, and gold recomputes what was touched.
-  No gate noticed the burst.
+  No gate noticed the burst, which led to S-SCH-06 (T3.9, below).
 - **Rejected alternative:** asserting specific rows, which breaks with any change to the
   generator and checks only the cases someone thought of.
 - **Interview question:** "Monday's data arrives on Thursday. What happens?"
   - **Strong answer:** Thursday's run reads it, since ingestion is keyed on arrival, writes it
     into Monday's partition, and recomputes only the records with events that day. Monday's
-    numbers are wrong until Thursday and nothing alerts: a freshness gap, closed by a lateness
-    check per source, not by a bigger window.
+    numbers are wrong until Thursday, and Thursday's silver gate warns that a window of sends
+    arrived together, a day late (S-SCH-06), so readers know the numbers moved. Lateness is
+    closed by detection per source, not by a bigger window.
 
 ### A circuit breaker, and how to reset it (T3.6)
 - **Concept:** an HRIS file with 60% of its rows fails S-HR-02 (rows against yesterday) and
@@ -1110,6 +1113,68 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
     publishes, and the alerts name the checks and the runbook. Ask for a corrected revision and
     never overwrite bronze; the next run reads it and publishes everything held back. The
     trade-off is that one source's bad file holds every source's day.
+
+### Refusing a rerun before it writes (T3.7, ADR-0054)
+- **Concept:** T3.6's drill found that a clear of an earlier day, once a later day's run had
+  rebuilt ATS silver, published a rebuild under the earlier run's name and only then failed. The
+  chain now keeps a run register in the lake, per generator run: a registered run may run again
+  only while no run has registered after it, a new run only for the latest day or a later one,
+  and a run id names one day. Every step checks it before its process starts, so a refused run
+  writes nothing, and its summary publishes nothing and alerts once.
+- **Rejected alternative:** teaching ATS silver to recognise a finished run by its touched file.
+  That mends the one step that failed and leaves every other step free to publish an earlier day
+  after a later one.
+- **Interview question:** "Someone reruns Tuesday after Wednesday's run. What stops it from
+  overwriting Wednesday?"
+  - **Strong answer:** order is a property of the whole pipeline, so check it once, when the run
+    is admitted, before any step writes: only the latest run may run again, and a new run can't
+    go back in time. Keep that state beside the data it protects, write it atomically, and make
+    the refusal loud once: one alert, nothing published.
+
+### Running a day again without losing the first run (T3.8, ADR-0055)
+- **Concept:** Airflow keeps one run per DAG and logical date, and a clear keeps the run's id, so
+  it reads nothing that landed since. A rerun is a run of the same DAG later on the same day:
+  another logical date to Airflow, the same simulated day to the DAG, which takes the logical
+  date's UTC date, and a run id of its own. It reads what has landed, publishes with a summary
+  of its own, and still waits behind the daily runs.
+- **Rejected alternative:** a separate rerun DAG with a day parameter. Concurrency limits are per
+  DAG, so it could run beside a daily run, and the register could only refuse one of them after
+  it had started.
+- **Interview question:** "Airflow allows one run per logical date. How do you reprocess a day
+  and keep the original run?"
+  - **Strong answer:** separate the business date from the run's identity. Take the day from the
+    logical date's date, trigger the same DAG later that day, and derive the pipeline's run id
+    from the DAG run id. The first run's history stays, and the new run queues with the others.
+
+### Telling a burst from ordinary lateness by its shape (T3.9, ADR-0056)
+- **Concept:** about 2% of scheduling lines arrive over a day late in normal operation, each with
+  its own lag, so late lines scatter. A burst is every line sent in a few hours arriving
+  together. S-SCH-06 takes each 6-hour window of sends and the share of it that arrived a day
+  late on the logical date: ordinary days reach 0.058 at dev, a burst is 1.0. It warns and never
+  blocks, since late lines are correct and the run already rebuilds their days.
+- **Rejected alternative:** a threshold or robust z-score on the day's count of late lines. The
+  count grows with volume (dev's ordinary days have more late lines than tiny's burst), and with
+  a median of 1 to 3 a day the z-score makes an ordinary day a 5-sigma event.
+- **Interview question:** "How would you detect a delayed batch in a stream that's always a
+  little late?"
+  - **Strong answer:** measure what makes the incident different, not how big it is. Ordinary
+    lateness is independent per event; a delayed batch is correlated in send time. Compare each
+    window of sends with itself, set the threshold from clean data at more than one volume, and
+    show it fires on an injected incident and nowhere else.
+
+### Slow tests after the merge, and someone to answer them (T3.10, ADR-0057)
+- **Concept:** the drills take about 9 minutes at tiny on a laptop, too long for `e2e-tiny`'s 10
+  minutes on a runner, so like the equality test they run after the merge, nightly and on
+  demand, never on a pull request, and aren't required checks. A failed run on main that PROGRESS doesn't name is the next task, so a
+  red run can't sit unnoticed.
+- **Rejected alternative:** a second job in the equality workflow. A workflow has one paths
+  filter, and the two depend on different code: the drills judge the gates and compare the
+  warehouses, which the equality test never reads.
+- **Interview question:** "Your test suite is too slow for pull requests. What do you do?"
+  - **Strong answer:** keep the fast, high-signal tests on the PR and move the slow ones after
+    the merge, but only with a rule that makes their failures someone's next task, a paths filter
+    so each run means something, and a nightly for what the filter misses. Without the rule,
+    post-merge tests turn into a dashboard nobody reads.
 
 ## Phase 4: AWS
 
