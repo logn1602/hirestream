@@ -380,12 +380,21 @@ check, and a gate that fails stops every task after it.
   again, clear its run: `make airflow-daily DATE=D CLEAR=1`, or Clear in the UI. The cleared run
   keeps its run id, `daily-<day>-<8 hex>`, so silver and gold find their runs
   finished and skip, each gate checks again under a new attempt, and the load and the metrics
-  views run again. The tables come out the same.
+  views run again. The tables come out the same. Two limits (T3.6's drill):
+  - a clear reads no new data: a corrected file that lands after the run's silver tasks is read
+    by the next run, which has a run id of its own (Drills, `hris_partial_file`);
+  - clear a whole run only while it is the latest. Once a later day's run has rebuilt ATS
+    silver, a whole-run clear of an earlier day fails at `silver_ats`, with a `FileExistsError`
+    on that run's touched file, after publishing a rebuild of ATS silver under the earlier
+    run's name. Clearing a failed task with its downstream tasks never reruns a silver task
+    that finished, so it is safe.
 - **A run id** is the same for every task of a DAG run, retries and clears included: the gates
   judge the silver runs that share it. Find it in any task's log, on the line `run_id=daily-...`.
 - **A task fails:** it retries twice, after 1 and then 2 minutes. A gate that fails on the data
   fails each try, each attempt recorded; the alerts are in its log and in Slack. Fix the cause,
   then clear the failed task (Clear, "downstream" on) so it and everything after it run again.
+  When the fix is new source data, such as a corrected HRIS file, the clear won't read it: the
+  next run does (Drills, `hris_partial_file`).
 - **`publish_run_summary`** runs last in every run, after a failure too: it is the run's
   teardown (ADR-0048). It doesn't decide the run's state: a failed run stays failed, and a
   summary that can't publish shows as a failed task in a run that kept the chain's state. Its
@@ -426,7 +435,9 @@ and triggers `hirestream_daily` for each day it lands. Phase 3's exit runs it fo
   recorded is landed again with the same files, and its daily run is the one already triggered.
 - **A daily run failed:** the tail goes on landing, as a source would, and later runs still run,
   one at a time. Fix the cause and clear the failed run's failed task, downstream on (A failed
-  run, below).
+  run, below), not its whole run (A day through Airflow, above). A gate that failed on a source
+  file's data waits for a corrected file instead, which the next run reads (Drills,
+  `hris_partial_file`).
 - **Symptom:** `hirestream_daily is paused`. **Fix:** `make airflow-live-tail` unpauses it; from
   the UI, unpause it, then clear the tail.
 - **Symptom:** `hirestream_daily already has a run for D that isn't live_tail__…`. **Cause:** a
@@ -466,7 +477,13 @@ RUN FAILED daily-20250330-1a2b3c4d for 2025-03-30 (incremental): ingest-hris fai
   `pipeline_run_silver` and `pipeline_run_quarantine` hold what each silver run of the run read,
   wrote and quarantined, by reason.
 - **Do:** fix the cause, then clear the failed task with its downstream tasks (Airflow), or run
-  `run pipeline` again with the same `--run-id`. The summary publishes again over the run's rows.
+  `run pipeline` again with the same `--run-id` while no later day has run (A day through
+  Airflow, above). The summary publishes again over the run's rows.
+- **The cause is a source file silver has read** (a gate failed on its data): a rerun under the
+  same run id finds silver finished and won't read a correction. Land the corrected revision;
+  the next run reads it and publishes what the failed runs held back. To publish sooner, run
+  the latest day again under a new run id (`run pipeline --date D` without `--run-id`) while no
+  daily run is going (Drills, `hris_partial_file`).
 - **"the run's summary wasn't published"** (`run pipeline`), or `publish_run_summary` failed:
   the warehouse was unreachable, or its DDL couldn't be applied. Bring the warehouse back and
   clear `publish_run_summary` alone, or publish by hand:
@@ -1201,7 +1218,9 @@ The logical date's snapshot has within 10% of the rows of the latest snapshot be
 - **Usual causes:** a partial file (the `hris_partial_file` drill), a file of malformed rows, or
   an export run twice.
 - **Do:** compare the file's lines with the previous day's; ask for a corrected revision,
-  `employees_YYYYMMDD_r2.csv.gz`, which silver rebuilds the date from.
+  `employees_YYYYMMDD_r2.csv.gz`, which the next run's silver rebuilds the date from. Clearing
+  the failed run doesn't read it (Drills, `hris_partial_file`). Until the revision lands, the
+  next day's run fails here too, as it is compared with the bad day.
 
 ### S-HR-04
 At most 0.5% of the previous snapshot's active employees are missing from the logical date's
@@ -1209,7 +1228,8 @@ At most 0.5% of the previous snapshot's active employees are missing from the lo
 - **Means:** the sample holds the missing count and the active count. At dev no active employee
   ever vanished; terminations stay in the export for 90 days.
 - **Usual causes:** a partial file, or employees left out of the export.
-- **Do:** as S-HR-02.
+- **Do:** as S-HR-02. After a partial file, the next day passes this check, since nobody active
+  in the partial file is missing from the next one, and fails S-HR-02.
 
 ### S-HR-05
 Every file the run read has the expected columns after the alias map, and no others (a warning).
@@ -1410,6 +1430,110 @@ events arrive, with nothing for anyone to do.
   arrival day: 3 min at tiny, 17 min at dev (beside another run).
 
 ### `hris_partial_file` (T3.6)
+One day's HRIS export holds only its first 60% of rows (SPEC §6.8, ADR-0005). SPEC §19 promises
+that S-HR-02 and S-HR-04 trip the circuit breaker and nothing is published: gold and the
+warehouse keep the day before, and so does everyone who reads them (SPEC §12.1).
+
+- **The day, at seed 1602:**
+  - **tiny:** Sunday 2025-03-23, 181 of 302 rows;
+  - **dev:** Monday 2025-12-01, 1,902 of 3,171 rows.
+
+  The file keeps its first rows, in employee id order, so the day's hires, whose ids are the
+  newest, are all left out (four at dev).
+- **Run it through Airflow** (`make airflow-up` done). The first command replaces the lake's
+  source data and the ats-db, as `make generate` does:
+
+  ```bash
+  make airflow-cli ARGS="generate backfill --preset tiny --incident hris_partial_file --hold-back-days 9 --overwrite"
+  make airflow-backfill DATE=2025-03-22           # the day before the partial file
+  make airflow-live-tail DATE=2025-03-23 PACE=0   # its day: the run fails, and so does make
+  ```
+
+- **What it shows** (T3.6's run through the local scheduler):
+  - `dq_silver` fails on each of its three tries, about 6 minutes in all with the backoff, and
+    logs (and sends to Slack, with a webhook):
+
+    ```
+    DQ FAIL (blocking) S-HR-02 silver.hris_snapshots: observed 0.4007 vs threshold 0.1; ... · run daily-20250323-3e5def28 · docs/RUNBOOK.md#s-hr-02
+    DQ FAIL (blocking) S-HR-04 silver.hris_snapshots: observed 0.4069 vs threshold 0.005; ... · run daily-20250323-3e5def28 · docs/RUNBOOK.md#s-hr-04
+    ```
+
+  - gold, `dq_gold`, `load_warehouse`, `dq_warehouse` and `refresh_metrics` don't run, and
+    `publish_run_summary` sends one alert: `RUN FAILED daily-20250323-3e5def28 for 2025-03-23
+    (incremental): dq-silver failed; not run: gold, dq-gold, load, dq-warehouse, metrics; 2 DQ
+    failures`;
+  - the warehouse is as the backfill left it: its newest job board day is still 2025-03-22.
+    The breaker holds back every source's day, not only the HRIS's: the job board and
+    scheduling events of the 23rd wait too.
+- **The query** (warehouse-db): the runs, and the newest day of job board events in gold.
+
+  ```sql
+  SELECT logical_date, status, failed_step FROM ops.pipeline_runs ORDER BY finished_at;
+  SELECT max(event_date_key) FROM gold.fct_jobboard_event;
+  ```
+
+- **Do: land the corrected file.** Ask the HRIS for the day's full export and land it beside the
+  partial one as `employees_YYYYMMDD_r2.csv.gz`; never rewrite a file in place (ADR-0023). In
+  the drill, the full file is the one the same seed writes without the incident:
+
+  ```bash
+  uv run hirestream generate backfill --preset tiny --skip-ats-db --hold-back-days 8 --lake-root /tmp/hris-resend
+  cp /tmp/hris-resend/bronze/hris/snapshot_date=2025-03-23/employees_20250323.csv.gz \
+    data/lake/bronze/hris/snapshot_date=2025-03-23/employees_20250323_r2.csv.gz
+  ```
+
+  Then the next run reads it:
+
+  ```bash
+  make airflow-live-tail DATE=2025-03-24 PACE=0
+  ```
+
+  Its `silver_hris` rebuilt both days (`files: 2 new, 2 read, 1 superseded · lines: 605`), the
+  gates passed with no warning, and the warehouse's newest job board day moved from the 22nd to
+  the 24th, in 139 s. **To publish before the next day's run,** run the day again under a new
+  run id while no daily run is going: `make airflow-cli ARGS="run pipeline --date 2025-03-23"`.
+  The test does this.
+
+  Last, the rest of the window and its late days, and the ground truth:
+
+  ```bash
+  make airflow-live-tail DATE=2025-03-31 PACE=0
+  make airflow-cli ARGS="metrics check-ground-truth"
+  ```
+
+  At the end, `ops.pipeline_runs` held 15 runs (the backfill and 14 daily runs), each 12 of 12
+  steps but the 23rd's, which stays `failed` at `dq-silver`, since the 24th's run published its
+  day. The ground truth passed 9 of 10 with HT3's usual warning at tiny. The drill took 54
+  minutes, 22 of them the clear below.
+- **Clearing the failed run doesn't help.** A cleared run keeps its run id, so `silver_hris` and
+  `silver_ats` find the run finished ("already finished: nothing to do"), the gate checks the
+  same partial snapshot, and the run fails again. It took 22 minutes: Airflow numbers a cleared
+  task's tries after its earlier ones, and the backoff doubles with the try number, so each
+  retry waits the cap of 10 minutes. Once a later day's run has run, a whole-run clear of the
+  earlier day fails sooner, at `silver_ats` (A day through Airflow, above).
+- **If the revision comes after the next day's run,** that run stops too, on S-HR-02 alone: the
+  24th has 67% more rows than the partial 23rd. S-HR-04 passes, since nobody active on the 23rd
+  is missing on the 24th. The first run after the revision lands publishes both days.
+- **If no revision comes,** the third day's gate compares it with the second and passes, and
+  gold builds over the partial snapshot. Gold comes out as the full file would have made it but
+  for `_first_seen_date` on the versions the file left out: at tiny one `dim_employee` row (a
+  termination of the 23rd), at dev five (four hires and a termination of 12-01), each first
+  seen the next day. Absence never closes a version, and every change carries its effective
+  date (SPEC §10.3), so the versions, movements and facts are the same. `silver.hris_snapshots`
+  keeps the short day.
+- **The test** (`make drills`): two lakes from the same seed, one with the incident, both
+  holding back the days from the partial day on, each built in bulk for the day before and then
+  day by day through every step of the chain, gates and summary included. In the partial lake:
+  - the partial day's run stops at `dq-silver` with exactly S-HR-02 and S-HR-04 failing, and the
+    next day's with S-HR-02 alone; gold and the warehouse are unchanged by either, and their
+    summaries say `failed` at `dq-silver`;
+  - the revision lands, and a clear of the latest run fails the same way, its HRIS silver
+    finished;
+  - that day run again under a new run id passes, after which both lakes match, every silver,
+    quarantine and gold table and every warehouse table, run stamps aside, and still do the day
+    after.
+
+  4 min at tiny, 16 min at dev (beside the Airflow drill).
 
 ## Cloud
 <!-- Deploy, submit, load, destroy, verify nothing tagged project=hirestream remains (T4.5, T4.6). -->
