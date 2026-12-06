@@ -290,11 +290,13 @@ generated lake is built; `hirestream_daily` carries on from the next day, increm
 - **The range:** a bulk run reads everything bronze holds, so it covers the lake from its first
   day, whatever the logical date. The date is the day the gates judge: give the window's last
   day, the generator's `sim_end`.
-- **Run it again:** `make airflow-backfill DATE=D CLEAR=1` reruns the run under its run id,
-  `backfill-<day>-<8 hex>`: silver and gold find their runs finished, the gates check again, and
-  the load replaces the warehouse's tables. To rebuild from bronze again (after a fix to a
-  transform), delete the old run in the UI first, since Airflow allows one run per logical date,
-  then trigger it again: the new run gets a new run id, so every step runs.
+- **Run it again:** `make airflow-backfill DATE=D CLEAR=1` reruns the day's latest run under its
+  run id, `backfill-<day>-<8 hex>`: silver and gold find their runs finished, the gates check
+  again, and the load replaces the warehouse's tables. To rebuild from bronze again (after a fix
+  to a transform), `make airflow-backfill DATE=D RERUN=1` runs the day again later on the same
+  day, under a new run id, so every step runs (ADR-0055). Either works only for the latest day
+  (A refused run, below): once daily runs have run, give the latest of their days, and start it
+  while no daily run is going, since the two DAGs' runs don't wait for each other.
 - **It equals the daily runs.** Built day by day from the lake's first day to the last day bronze
   holds (late deliveries land up to a week after `sim_end`), `hirestream_daily` gives the same
   silver, quarantine and gold tables. `make equality` checks that at tiny, in about 26
@@ -376,24 +378,33 @@ check, and a gate that fails stops every task after it.
   generator's first day: the first extract is a full one.
 - **From the UI:** Trigger DAG, and set the logical date to the day at 00:00 UTC. A run triggered
   without a logical date fails at once: "trigger it with a logical date".
-- **One run per day:** Airflow refuses a second run with the same logical date. To run a day
-  again, clear its run: `make airflow-daily DATE=D CLEAR=1`, or Clear in the UI. The cleared run
-  keeps its run id, `daily-<day>-<8 hex>`, so silver and gold find their runs
-  finished and skip, each gate checks again under a new attempt, and the load and the metrics
-  views run again. The tables come out the same. Two limits:
+- **One run per logical date:** Airflow refuses a second run with the same logical date. To run
+  a day again under its run id, clear its latest run: `make airflow-daily DATE=D CLEAR=1`, or
+  Clear in the UI. The cleared run keeps its run id, `daily-<day>-<8 hex>`, so silver and gold
+  find their runs finished and skip, each gate checks again under a new attempt, and the load
+  and the metrics views run again. The tables come out the same. Two limits:
   - a clear reads no new data: a corrected file that lands after the run's silver tasks is read
-    by the next run, which has a run id of its own (Drills, `hris_partial_file`);
+    by the next run, or by the day again under a new run id (below);
   - only the latest run can run again. Once a later run has started, every task of an earlier
     run is refused before it writes, whether the whole run is cleared or one failed task (A
     refused run, below). T3.6's drill found that such a clear published an ATS silver rebuild
     under the earlier run's name, then failed with a `FileExistsError` (ADR-0054).
+- **The day again under a new run id** (T3.8; ADR-0055): `make airflow-daily DATE=D RERUN=1`
+  triggers `hirestream_daily` for D at the current time of day (UTC), which Airflow takes as
+  another logical date and the DAG as the same simulated day. The run gets a run id of its own,
+  reads what has landed since, such as a corrected HRIS file, and publishes it, with a summary
+  of its own beside the first run's. From the UI: Trigger DAG, with the logical date set to the
+  day at a later time, such as 06:00 UTC. Only the latest day can run again (A refused run,
+  below), and the run waits for a daily run that is going. Through a local scheduler at tiny,
+  the window's last day ran again in 84 s, and `CLEAR=1` then cleared the rerun, the day's
+  latest run, which passed again in 65 s.
 - **A run id** is the same for every task of a DAG run, retries and clears included: the gates
   judge the silver runs that share it. Find it in any task's log, on the line `run_id=daily-...`.
 - **A task fails:** it retries twice, after 1 and then 2 minutes. A gate that fails on the data
   fails each try, each attempt recorded; the alerts are in its log and in Slack. Fix the cause,
   then clear the failed task (Clear, "downstream" on) so it and everything after it run again,
   while its run is the latest. When the fix is new source data, such as a corrected HRIS file,
-  the clear won't read it: the next run does (Drills, `hris_partial_file`).
+  the clear won't read it: the next run does, or the day again under a new run id (above).
 - **`publish_run_summary`** runs last in every run, after a failure too: it is the run's
   teardown (ADR-0048). It doesn't decide the run's state: a failed run stays failed, and a
   summary that can't publish shows as a failed task in a run that kept the chain's state. Its
@@ -437,7 +448,8 @@ and triggers `hirestream_daily` for each day it lands. Phase 3's exit runs it fo
   below): fix the cause, and the next run that passes publishes what the failed one held back,
   as T3.6's drill shows. While the failed run is still the latest, clear its failed task,
   downstream on (A failed run, below). A gate that failed on a source file's data waits for a
-  corrected file instead, which the next run reads (Drills, `hris_partial_file`).
+  corrected file instead, which the next run reads, or the day again under a new run id while
+  it is the latest (A day through Airflow, above; Drills, `hris_partial_file`).
 - **Symptom:** `hirestream_daily is paused`. **Fix:** `make airflow-live-tail` unpauses it; from
   the UI, unpause it, then clear the tail.
 - **Symptom:** `hirestream_daily already has a run for D that isn't live_tail__…`. **Cause:** a
@@ -483,8 +495,9 @@ RUN FAILED daily-20250330-1a2b3c4d for 2025-03-30 (incremental): ingest-hris fai
 - **The cause is a source file silver has read** (a gate failed on its data): a rerun under the
   same run id finds silver finished and won't read a correction. Land the corrected revision;
   the next run reads it and publishes what the failed runs held back. To publish sooner, run
-  the latest day again under a new run id (`run pipeline --date D` without `--run-id`) while no
-  daily run is going (Drills, `hris_partial_file`).
+  the latest day again under a new run id: `make airflow-daily DATE=D RERUN=1` (A day through
+  Airflow, above), or `run pipeline --date D` without `--run-id` where there is no Airflow
+  (Drills, `hris_partial_file`).
 - **"the run's summary wasn't published"** (`run pipeline`), or `publish_run_summary` failed:
   the warehouse was unreachable, or its DDL couldn't be applied. Bring the warehouse back and
   clear `publish_run_summary` alone, or publish by hand:
@@ -512,16 +525,18 @@ A refused step exits 1 with the reason, and its run's summary publishes nothing,
 RUN REFUSED daily-20250323-3e5def28 for 2025-03-23 (incremental): run daily-20250323-3e5def28 (2025-03-23) isn't the latest run: daily-20250324-8c1d0f2e (2025-03-24) started after it, and a rerun would write over what a later run published (ADR-0054); nothing was written · docs/RUNBOOK.md#a-refused-run
 ```
 
-- **In Airflow,** a refused task still retries twice (SPEC §15). A cleared task's tries are
-  numbered after its earlier ones, so each retry can wait the 10-minute cap (Drills,
-  `hris_partial_file`): a refused clear can take about 20 minutes to end failed, and the alert
-  comes then. The first try's log shows the refusal at once. Marking the run failed in the UI
-  stops it sooner.
+- **In Airflow,** a refused task still retries twice (SPEC §15), the four tasks with nothing
+  upstream side by side, so the run ends failed, and alerts, once their retries are spent.
+  Through a local scheduler at tiny, a new run for an earlier day ended failed in 278 s, and a
+  clear of the backfill's run, whose tasks had run once, in 600 s: a cleared task's tries are
+  numbered after its earlier ones, and each wait doubles. A clear of tasks that had already
+  retried waits the 10-minute cap twice, about 20 minutes (Drills, `hris_partial_file`). The
+  first try's log shows the refusal at once; marking the run failed in the UI stops it sooner.
 - **Do:** leave the earlier run as it is. The next run that passes publishes what it held back:
   stream silver lists the 48 hours before its run by arrival, HRIS takes the snapshot dates
   before its day, and the ATS extract goes by watermark. To publish sooner, run the latest day
-  again under a new run id while no daily run is going: `make airflow-cli ARGS="run pipeline
-  --date <latest day>"`.
+  again under a new run id: `make airflow-daily DATE=<latest day> RERUN=1` (A day through
+  Airflow, above).
 - **See the register:** `ls data/lake/state/chain_runs/*/`. Each record holds a run's id, day,
   mode and when it registered. A regenerated lake (`generate backfill --overwrite`) starts a
   register of its own. Like the rest of `state/`, the register only grows: deleting a record to
@@ -1527,8 +1542,8 @@ warehouse keep the day before, and so does everyone who reads them (SPEC §12.1)
   Its `silver_hris` rebuilt both days (`files: 2 new, 2 read, 1 superseded · lines: 605`), the
   gates passed with no warning, and the warehouse's newest job board day moved from the 22nd to
   the 24th, in 139 s. **To publish before the next day's run,** run the day again under a new
-  run id while no daily run is going: `make airflow-cli ARGS="run pipeline --date 2025-03-23"`.
-  The test does this.
+  run id: `make airflow-daily DATE=2025-03-23 RERUN=1` (A day through Airflow). The test does
+  the same through the chain's commands.
 
   Last, the rest of the window and its late days, and the ground truth:
 
