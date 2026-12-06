@@ -1327,7 +1327,88 @@ At most 15% of job board events come from suspected bots (a warning).
   rule flagging people means a rule change (ADR-0029).
 
 ## Drills
+An incident the generator injects (`--incident NAME`, SPEC §6.8), run through the daily chain to
+see what an operator would see and what the pipeline does about it (SPEC §19). Each drill is also
+a test in `tests/e2e/test_drills.py`: `make drills [PRESET=tiny|dev]`, with
+`HIRESTREAM_TEST_ATS_DSN` set as for `make e2e` (End to end, above). CI doesn't run them:
+`e2e-tiny`'s budget is 10 minutes (SPEC §17).
+
 ### `late_burst` (T3.5)
+The scheduling service's events sent during six hours of one day arrive three days late (SPEC
+§6.8, ADR-0012). SPEC §19 promises that the corrections reach gold and the warehouse when the
+events arrive, with nothing for anyone to do.
+
+- **The burst, at seed 1602** (`generate backfill` prints the count: `incidents: …, 8 held
+  back`):
+  - **tiny:** Saturday 2025-03-22, sent 02:24 to 06:57 UTC: 8 interviewers' `feedback_submitted`,
+    arriving Tuesday 2025-03-25;
+  - **dev:** Monday 2025-11-24, sent 03:41 to 06:34 UTC: 16 events, arriving 2025-11-27. They are
+    8 completions, 4 `interview_scheduled`, 2 feedbacks, a reschedule and a no-show. The 4
+    interviews whose scheduled event is late have no rows in gold until it arrives.
+- **Run it through Airflow** (`make airflow-up` done). The first command replaces the lake's
+  source data and the ats-db, as `make generate` does. The tail then lands the days from the
+  burst on in three goes, so the warehouse can be looked at in between:
+
+  ```bash
+  make airflow-cli ARGS="generate backfill --preset tiny --incident late_burst --hold-back-days 10 --overwrite"
+  make airflow-backfill DATE=2025-03-21           # the day before the burst
+  make airflow-live-tail DATE=2025-03-24 PACE=0   # the burst's day and the two after it
+  ```
+
+  Query the warehouse (below), then land the day the burst arrives and query it again:
+
+  ```bash
+  make airflow-live-tail DATE=2025-03-25 PACE=0
+  ```
+
+  Last, the rest of the window and its late days, and the ground truth:
+
+  ```bash
+  make airflow-live-tail DATE=2025-03-31 PACE=0
+  make airflow-cli ARGS="metrics check-ground-truth"
+  ```
+
+- **The query** (warehouse-db): the feedback submitted on the burst's day, by its own time. The
+  totals move every day with the day's new data, so they can't show the correction on its own.
+  M05's within-48-h share for the week of 2025-03-17 went from 0.564 to 0.591 in the arrival
+  day's run, partly from the burst and partly from the day's own new data.
+
+  ```sql
+  SELECT count(*) FROM gold.fct_interview
+  WHERE feedback_submitted_at_utc >= '2025-03-22' AND feedback_submitted_at_utc < '2025-03-23';
+  ```
+
+- **What it shows** (T3.5's run through the local scheduler):
+  - after the run of 03-24, 17 rows: in gold the burst's 8 interviewers still owe feedback,
+    though they sent it on the 22nd;
+  - after the run of 03-25, 25: the 8 arrived, with latencies of 9 to 231 h, 5 of them within
+    48 h, and the 7 applications they belong to owe 8 fewer feedbacks between them;
+  - at the end, 16 runs (the backfill and 15 daily runs), each 12 of 12 steps, and the ground
+    truth 9 of 10 with HT3's usual warning at tiny, in 39 min with other work beside it;
+  - no DQ warning or failure from 03-21 to 03-31; the days after the window alert as usual (The
+    live tail through Airflow, above).
+- **How the correction travels:**
+  - silver lists bronze by arrival hour (48 h of prefixes, Silver from stream bronze, above), so
+    the burst's files are new objects on the day they land, whatever their events' dates;
+  - silver writes each event into its `event_date` partition and records that date as touched;
+  - gold rebuilds `fct_interview` in full (ADR-0028), and `fct_application_pipeline` recomputes
+    the applications whose interviews have an event on a touched date (ADR-0027 §8);
+  - the load replaces `fct_interview` and merges the changed pipeline rows (ADR-0032).
+  `--reprocess-days` (7) is only a net on top: the touched dates carry an event of any age.
+- **Detection: none.** No gate warns or fails on any of those days. Scheduling has no volume or
+  lateness check, and S-SCH-05 warns only when nothing at all has arrived for 26 h. The signs are
+  in the metrics: feedback that came counts against M05 until it arrives, and the pending
+  feedback runs high. The lateness itself is in scheduling silver: `_arrival_ts` against
+  `sent_ts`, row by row.
+- **The test** (`make drills`): two lakes from the same seed, one with the incident, both holding
+  back the days from the burst on. Each is built in bulk for the day before, then the tail lands
+  a day at a time and the chain builds and loads it. Until the arrival day the late lake lacks
+  the burst's events, and only scheduling silver, `fct_interview` and `fct_application_pipeline`
+  differ. From the first day both hold the same events, every silver, quarantine and gold table
+  and every warehouse table matches, run stamps aside. Chaos moves only when events arrive
+  (ADR-0012), so matching the lake without the incident is being corrected. Both caught up on the
+  arrival day: 3 min at tiny, 17 min at dev (beside another run).
+
 ### `hris_partial_file` (T3.6)
 
 ## Cloud
