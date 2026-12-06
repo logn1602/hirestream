@@ -141,6 +141,59 @@ def test_a_failed_step_fails_the_command(lake: Path, monkeypatch: pytest.MonkeyP
     assert "run pipeline: dq-gold failed" in out and "not run" not in out
 
 
+def registered(lake: Path) -> list[str]:
+    return sorted(p.name for p in (lake / "state" / "chain_runs" / "g1").glob("*.json"))
+
+
+def test_a_step_of_a_run_behind_a_later_one_is_refused_before_it_runs(
+    lake: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T3.6's whole-run clear of an earlier day, task by task (ADR-0054)."""
+    steps = Steps()
+    monkeypatch.setattr("hirestream.pipeline.execute", steps)
+    for day, run_id in (("2025-03-23", "d1"), ("2025-03-24", "d2")):
+        args = ["run", "pipeline", "--date", day, "--run-id", run_id, "--step", "silver-ats"]
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+        assert f"run register: {run_id} for {day}, registered" in plain(result.output)
+    assert registered(lake) == ["d1.json", "d2.json"] and len(steps.ran) == 2
+    args = ["run", "pipeline", "--date", "2025-03-23", "--run-id", "d1", "--step", "silver-ats"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 1 and len(steps.ran) == 2
+    assert (
+        "run pipeline: refused: run d1 (2025-03-23) isn't the latest run: d2 (2025-03-24) "
+        "started after it" in plain(result.output)
+    )
+    assert "Nothing was written" in plain(result.output)
+    assert registered(lake) == ["d1.json", "d2.json"]
+
+
+def test_a_whole_run_for_an_earlier_day_runs_nothing(
+    lake: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = Steps()
+    monkeypatch.setattr("hirestream.pipeline.execute", steps)
+    result = runner.invoke(app, ["run", "pipeline", "--run-id", "late"])  # 2025-12-31
+    assert result.exit_code == 0, result.output
+    steps.ran.clear()
+    result = runner.invoke(app, ["run", "pipeline", "--date", "2025-12-30"])
+    assert result.exit_code == 1 and steps.ran == []  # no step, and no summary either
+    out = plain(result.output)
+    assert "refused: 2025-12-30 is before 2025-12-31, which late ran" in out
+    assert registered(lake) == ["late.json"]
+
+
+def test_run_pipeline_keeps_its_register_per_generator_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HIRESTREAM_LAKE_ROOT", str(tmp_path / "bare"))
+    steps = Steps()
+    monkeypatch.setattr("hirestream.pipeline.execute", steps)
+    result = runner.invoke(app, ["run", "pipeline", "--date", "2025-03-31", "--run-id", "d1"])
+    assert result.exit_code == 1 and steps.ran == []
+    assert "the chain's run register is kept per generator run" in plain(result.output)
+
+
 @pytest.mark.parametrize(
     ("args", "message"),
     [
