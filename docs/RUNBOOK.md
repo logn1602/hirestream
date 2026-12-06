@@ -1167,6 +1167,22 @@ The newest scheduling arrival is within 26 h of the logical date's end (a warnin
   bronze is stale too, the stream stopped: the generator's live tail locally, Kinesis and
   Firehose in the cloud.
 
+### S-SCH-06
+No late burst: of the scheduling lines that arrived on the logical date over 24 h after they
+were sent, at most half of any 6-hour window of sends, counted from 5 such lines (a warning;
+T3.9, ADR-0056).
+- **Means:** lines sent within a few hours of each other arrived together, days later: the
+  scheduling service, or the stream between it and the lake, held them back. Ordinary lateness
+  scatters (3% of lines arrive an hour to a week late), so a window's late share stays low: at
+  most 0.058 at dev in a year, and tiny never has 5 late lines in one window. The observed value
+  is the largest share; the sample lists the windows by their last hour, with `left` the late
+  lines and `right` every line sent in the window that had arrived by the logical date's end.
+- **Do:** nothing to repair. Silver deduplicates the lines and files them by event date, so the
+  run rebuilt the days they belong to, and gold and the warehouse caught up on this run (Drills,
+  `late_burst`). Numbers already published for those days moved: interviews, feedback and the
+  pipeline's milestones. Tell whoever reads the WBR, and ask the scheduling service's owners
+  about the outage; repeated bursts mean the producer or the stream buffers too long.
+
 ### S-JB-01
 `event_id` is unique after dedupe in `silver.jobboard_events` (blocking). As S-SCH-01, with
 `--source jobboard`.
@@ -1466,11 +1482,12 @@ events arrive, with nothing for anyone to do.
     the applications whose interviews have an event on a touched date (ADR-0027 §8);
   - the load replaces `fct_interview` and merges the changed pipeline rows (ADR-0032).
   `--reprocess-days` (7) is only a net on top: the touched dates carry an event of any age.
-- **Detection: none.** No gate warns or fails on any of those days. Scheduling has no volume or
-  lateness check, and S-SCH-05 warns only when nothing at all has arrived for 26 h. The signs are
-  in the metrics: feedback that came counts against M05 until it arrives, and the pending
-  feedback runs high. The lateness itself is in scheduling silver: `_arrival_ts` against
-  `sent_ts`, row by row.
+- **Detection: S-SCH-06, on the arrival day** (T3.9). All of the burst's lines arrive over a
+  day late from one 6-hour window of sends, 8 of 8 at tiny and 16 of 16 at dev: a share of 1.0
+  against the warning's 0.5 (S-SCH-06, above). Before the arrival day nothing warns: S-SCH-05
+  warns only when nothing at all has arrived for 26 h. The signs are in the metrics: feedback
+  that came counts against M05 until it arrives, and the pending feedback runs high. The
+  lateness itself is in scheduling silver: `_arrival_ts` against `sent_ts`, row by row.
 - **The test** (`make drills`): two lakes from the same seed, one with the incident, both holding
   back the days from the burst on. Each is built in bulk for the day before, then the tail lands
   a day at a time and the chain builds and loads it. Until the arrival day the late lake lacks

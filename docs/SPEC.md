@@ -462,6 +462,7 @@ Checks are declared in `config/dq/checks.yaml`:
 | S-SCH-03 | Accepted values (event_type, interview_type, recommendation, reasons) | error / yes |
 | S-SCH-04, S-JB-04 | `event_ts` within [sim_start − 1 d, max arrival + 1 d] | error / yes |
 | S-SCH-05, S-JB-05 | Freshness: newest arrival within 26 h of the logical date | warn / no |
+| S-SCH-06 | Late burst: of the lines that arrived on the logical date over 24 h after they were sent, at most half of any 6-hour window of sends, counted from 5 such lines (ADR-0056) | warn / no |
 | S-JB-06 | Daily volume anomaly: warn at z > 3, fail at z > 4 | error / no |
 | S-JB-07 | Observed duplicate rate: warn > 3%, fail > 5% | error / no |
 | S-ATS-01 | Primary key unique per table | error / yes |
@@ -581,7 +582,7 @@ Each experiment: hypothesis → one change → median and p90 before/after → p
 v1.0.0 needs at least four completed experiments with measured numbers.
 
 ## 19. Incident drills and COE
-- **Drills (Phase 3, documented in RUNBOOK)**: in `late_burst`, corrections flow through the reprocessing window; in `hris_partial_file`, S-HR-02 and S-HR-04 trip the circuit breaker and nothing is published.
+- **Drills (Phase 3, documented in RUNBOOK)**: in `late_burst`, corrections flow through the reprocessing window and S-SCH-06 warns on the day they arrive (ADR-0056); in `hris_partial_file`, S-HR-02 and S-HR-04 trip the circuit breaker and nothing is published.
 - **COE-001 (Phase 5)**: run `silent_schema_break` at `dev` against the Phase 2 catalog. The renamed field parses as a *valid* event with `req_id = null`, so nothing is quarantined and the key-coverage checks pass (null is not the same as unresolved). The job-board funnel silently loses a day of attribution. Capture the impact, write `docs/coe/COE-001-silent-schema-break.md`, implement the action items (S-JB-03 null-rate check on `req_id` for req-bearing events; an unknown-field drift check against the contracts; a producer contract test), backfill the affected partitions, and show the metrics restored.
 - COE template: Summary · Impact (who, what, how long) · Timeline (UTC) · Detection · Root cause (5 Whys) · What went well / what didn't · Action items (owner, priority, status, PR) · Lessons · Appendix (queries, charts).
 

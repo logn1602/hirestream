@@ -94,6 +94,38 @@
   blocking: false
   description: the newest arrival is within 26 h of the logical date's end
 
+- id: S-SCH-06
+  layer: silver
+  table: silver.scheduling_events
+  type: reconciliation
+  params:
+    tables: [silver.scheduling_events]
+    # A late burst (ADR-0056): lines sent within a few hours that all arrive days later, as when
+    # the producer holds them back. Of the lines that arrived on the logical date more than a day
+    # after they were sent, `left` counts those sent in the 6 hours up to each sent hour, and
+    # `right` every line sent in those hours that has arrived by the logical date's end. Ordinary
+    # lateness scatters, so a window holds a few percent late lines: at dev at most 0.058 in a
+    # year (5 of 86), at tiny never 5. A window counts from 5 late lines, below which a quiet
+    # night's one or two would be all of its lines.
+    sql: >-
+      WITH hours AS (
+        SELECT date_trunc('HOUR', sent_ts) AS sent_hour, count(*) AS sent,
+          count_if(_arrival_ts >= :as_of - INTERVAL 1 DAY
+            AND _arrival_ts >= sent_ts + INTERVAL 24 HOURS) AS late
+        FROM silver_scheduling_events
+        WHERE _arrival_ts < :as_of AND sent_ts >= :as_of - INTERVAL 9 DAYS
+        GROUP BY 1)
+      SELECT e.sent_hour AS window_end, sum(h.late) AS left, sum(h.sent) AS right
+      FROM hours e JOIN hours h
+        ON h.sent_hour > e.sent_hour - INTERVAL 6 HOURS AND h.sent_hour <= e.sent_hour
+      GROUP BY e.sent_hour
+      HAVING sum(h.late) >= 5
+    measure: share
+    fail: 0.5
+  severity: warn
+  blocking: false
+  description: at most half of any 6-hour window of sends arrived a day late, from 5 such lines
+
 # --- silver: job board --------------------------------------------------------------------------
 - id: S-JB-01
   layer: silver

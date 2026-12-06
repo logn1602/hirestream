@@ -14,8 +14,9 @@ steps run in this process, as in `make equality`, so the runs share one Spark se
   burst day, and only the tables built from scheduling differ. From the first day both lakes hold
   the same events, every silver, quarantine and gold table and every warehouse table must be the
   same, run stamps aside. A burst event keeps its usual delivery lag on top of the three days, so
-  that day can come after the arrival day. The gates and the metrics views write no table this
-  drill compares, so it leaves them out.
+  that day can come after the arrival day. The silver gate runs each day, and S-SCH-06 must warn
+  on the arrival day in the late lake and on no day in the other (T3.9, ADR-0056). The other
+  gates and the metrics views write no table this drill compares, so it leaves them out.
 - `hris_partial_file` (T3.6): one day's HRIS export holds only its first 60% of rows (ADR-0005).
   The silver gate's S-HR-02 and S-HR-04 must stop that day's run before gold, so nothing is
   published: gold and the warehouse keep the day before (SPEC §12.1). The next day's run stops
@@ -75,6 +76,8 @@ CHAIN = (
     "gold",
     "load",
 )
+GATED = (*CHAIN, "dq-silver")  # the silver gate too, between silver and gold
+LATE_BURST = "S-SCH-06 silver.scheduling_events"  # its key in a Gate's alerts
 # Not what a row holds: where and when it was read, and the run that wrote or last changed it.
 RUN_SCOPED = (*lineage.LINEAGE_COLUMNS, UPDATED_RUN)
 # What a scheduling burst can change before it arrives: scheduling's silver and quarantine, and
@@ -311,6 +314,7 @@ def test_a_late_burst_reaches_gold_and_the_warehouse(preset: str, tmp_path: Path
     hold_back = (sim_end - burst).days + 1  # land through the day before the burst
     missing: dict[date, int] = {}
     took: list[float] = []
+    warned: dict[str, dict[date, tuple[Any, ...]]] = {"late": {}, "on time": {}}
     with two_lakes(tmp_path, preset, "late_burst", hold_back) as (late, on_time):
         for side in (late, on_time):
             built = side.run(burst - timedelta(days=1), "bulk", "backfill", only=CHAIN)
@@ -318,10 +322,13 @@ def test_a_late_burst_reaches_gold_and_the_warehouse(preset: str, tmp_path: Path
         spark = session()
         day, before, caught_up = burst, None, None
         while day <= last:
-            for side in (late, on_time):
+            for side, name in ((late, "late"), (on_time, "on time")):
                 if day <= sim_end:  # the window's last day landed what arrives after it
                     side.tail(day)
-                took.append(side.run(day, only=CHAIN).ok().seconds)
+                took.append(side.run(day, only=GATED).ok().seconds)
+                found = gate(spark, side.root, f"daily-{day:%Y%m%d}").alerts.get(LATE_BURST)
+                if found is not None:
+                    warned[name][day] = found
             in_late, in_on_time = event_ids(spark, late.root), event_ids(spark, on_time.root)
             assert in_late <= in_on_time, f"{day}: the late lake has events the other doesn't"
             gap = in_on_time - in_late
@@ -353,9 +360,12 @@ def test_a_late_burst_reaches_gold_and_the_warehouse(preset: str, tmp_path: Path
         warehouses = (warehouse(late.warehouse_dsn), warehouse(on_time.warehouse_dsn))
     print(
         f"burst {burst}, arrival {arrival}, caught up {caught_up}; {len(took)} builds in "
-        f"{sum(took):.0f} s; missing by day {missing}; differing before the arrival {before}",
+        f"{sum(took):.0f} s; missing by day {missing}; differing before the arrival {before}; "
+        f"S-SCH-06 {warned}",
         file=sys.stderr,
     )
+    assert warned["on time"] == {}, warned
+    assert list(warned["late"]) == [arrival] and warned["late"][arrival][0] == "warn", warned
     assert before is not None
     stale_lake, stale_warehouse = before
     assert "silver.scheduling_events" in stale_lake and stale_lake <= SCHEDULING, stale_lake

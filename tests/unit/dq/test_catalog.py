@@ -99,7 +99,7 @@ def _spec_catalog() -> dict[str, tuple[str, bool]]:
 
 def test_severity_and_blocking_are_specs() -> None:
     spec = _spec_catalog()
-    assert len(spec) == 34  # S-JB-03 is reserved, not listed
+    assert len(spec) == 35  # S-JB-03 is reserved, not listed
     for check in CATALOG:
         assert (check.severity, check.blocking) == spec[check.id], check.id
 
@@ -231,6 +231,65 @@ def test_freshness_warns_after_26_hours(lake: Lake, check_id: str, table: str) -
     assert judge(lake, spec) == ("pass", 26.0)  # 26 h before 2025-03-11 is still fresh
     publish(lake, {table: [{"event_id": "a", "_arrival_ts": datetime(2025, 3, 9, 21)}]}, "t2")
     assert judge(lake, spec) == ("warn", 27.0)  # a warning: S-SCH-05 and S-JB-05 never block
+
+
+BURST = datetime(2025, 3, 7, 1)  # sent on a Friday night, then held back
+MONDAY = datetime(2025, 3, 10, 4)  # arriving on the logical date
+
+
+def _lines(
+    tag: str, n: int, sent: datetime, arrived: datetime | None = None, every: int = 20
+) -> Rows:
+    """`n` scheduling lines sent `every` minutes apart from `sent`, arriving together at
+    `arrived`, or each a minute after it was sent."""
+    return [
+        {
+            "event_id": f"{tag}{i}",
+            "sent_ts": sent + timedelta(minutes=every * i),
+            "_arrival_ts": arrived or sent + timedelta(minutes=every * i + 1),
+        }
+        for i in range(n)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        pytest.param(_lines("b", 5, BURST, MONDAY), ("warn", 1.0), id="a-burst"),
+        pytest.param(_lines("b", 4, BURST, MONDAY), ("pass", None), id="four-lines"),
+        pytest.param(
+            _lines("b", 5, BURST, MONDAY - timedelta(days=1)), ("pass", None), id="the-day-before"
+        ),
+        pytest.param(
+            _lines("b", 5, MONDAY - timedelta(hours=22), MONDAY), ("pass", None), id="under-a-day"
+        ),
+        pytest.param(
+            [line for d in range(6) for line in _lines(f"s{d}", 1, BURST - timedelta(d), MONDAY)],
+            ("pass", None),
+            id="scattered",
+        ),
+        pytest.param(
+            [*_lines("b", 5, BURST, MONDAY), *_lines("o", 20, BURST, every=5)],
+            ("pass", 0.2),
+            id="among-on-time-lines",
+        ),
+        pytest.param(
+            [*_lines("b", 5, BURST, MONDAY), *_lines("o", 4, BURST, every=5)],
+            ("warn", 5 / 9),
+            id="over-half",
+        ),
+    ],
+)
+def test_s_sch_06_warns_on_a_burst_of_late_lines(
+    lake: Lake, rows: Rows, expected: tuple[str, float | None]
+) -> None:
+    """A late burst (ADR-0056): lines sent within hours of each other that arrive together on the
+    logical date, over a day late. Late lines that scatter, or are a few, or a small share of
+    their window's, pass."""
+    publish(lake, {SCHEDULING: rows})
+    found, observed = judge(lake, catalog("S-SCH-06"))
+    assert found == expected[0]  # a warning at most: S-SCH-06 never blocks
+    assert observed == (None if expected[1] is None else pytest.approx(expected[1]))
 
 
 @pytest.mark.parametrize(
