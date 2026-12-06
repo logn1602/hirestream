@@ -714,9 +714,10 @@ def run_pipeline(
     ATS extract, the HRIS landing check, silver for every source, the silver gate, gold, the gold
     gate, the load, the warehouse gate and the metrics views. Stops at the first step that fails,
     so a blocking DQ failure stops what comes after its gate, then publishes the run's summary
-    (`run summary`, ADR-0048) whatever happened. Needs the stack's databases and the PII salt
-    (`uv run --env-file .env`)."""
-    from hirestream import pipeline
+    (`run summary`, ADR-0048) whatever happened. Refuses, before anything is written, a rerun of
+    a run that is no longer the latest and a new run for a day before the latest (ADR-0054).
+    Needs the stack's databases and the PII salt (`uv run --env-file .env`)."""
+    from hirestream import chain_runs, pipeline
     from hirestream.config import PipelineConfigError, load_pipeline_config
 
     if mode not in pipeline.MODES:
@@ -733,11 +734,11 @@ def run_pipeline(
             raise typer.BadParameter(
                 f"not a YYYY-MM-DD date: {day!r}", param_hint="--date"
             ) from exc
-    else:
-        try:
-            root = load_pipeline_config().lake_paths().root
-        except PipelineConfigError as exc:
-            raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
+    try:
+        root = load_pipeline_config().lake_paths().root
+    except PipelineConfigError as exc:
+        raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
+    if day is None:
         if not root.startswith("file:"):
             raise typer.BadParameter(
                 f"the lake {root} isn't local: pass a date", param_hint="--date"
@@ -756,6 +757,20 @@ def run_pipeline(
             raise typer.BadParameter(str(exc), param_hint="--step") from exc
     only = f" step={step}" if step is not None else ""
     typer.echo(f"run_id={rid} date={when} as_of={_iso(pipeline.as_of(when))} mode={mode}{only}")
+    try:
+        admitted = chain_runs.admit(root, rid, when, mode)
+    except chain_runs.RegisterError as exc:
+        typer.echo(f"run pipeline: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except chain_runs.RefusedError as exc:
+        typer.echo(
+            f"run pipeline: refused: {exc}. Nothing was written. The next run reads what has "
+            "changed; to publish sooner, run the latest day again under a new run id "
+            f"({chain_runs.RUNBOOK})",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+    typer.echo(admitted.line())
     results = pipeline.run(
         chain, os.environ, execute=_execute, on_start=_step_started, on_end=_step_ended
     )
@@ -798,12 +813,14 @@ def run_summary(
     """Publish a run's summary into the warehouse's ops tables (SPEC §15, ADR-0048): each step's
     state, what its silver runs read and quarantined by reason, and its gates' latest results,
     after copying the DQ attempts the warehouse lacks. Alerts once when the run failed. Exits 0
-    once published, whatever the run's status. Needs the warehouse (`uv run --env-file .env`)."""
+    once published, whatever the run's status. A run the chain refuses (ADR-0054) publishes
+    nothing, so the warehouse keeps the summary of what the run did write: it alerts once and
+    exits 0. Needs the warehouse (`uv run --env-file .env`)."""
     import json
 
     import psycopg
 
-    from hirestream import alerts, pipeline
+    from hirestream import alerts, chain_runs, pipeline
     from hirestream.config import PipelineConfigError, load_pipeline_config
     from hirestream.warehouse import connect, gold_files, load
     from hirestream.warehouse import run_summary as summaries
@@ -837,6 +854,18 @@ def run_summary(
             err=True,
         )
         raise typer.Exit(code=1)
+    try:
+        chain_runs.verify(lake.paths.root, run_id, when)
+    except chain_runs.RegisterError as exc:
+        typer.echo(f"run summary: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except chain_runs.RefusedError as exc:
+        typer.echo(f"run summary: refused: {exc}; nothing published", err=True)
+        to, problems = alerts.sinks(lambda line: typer.echo(line, err=True))
+        refused = chain_runs.RefusedAlert(run_id, when, mode, str(exc))
+        for line in [*problems, *alerts.send([refused], to)]:
+            typer.echo(line, err=True)
+        return
     silver, quarantine = summaries.silver_counts(lake, run_id)
     summary = summaries.Summary(
         run_id, when, mode, steps, started, datetime.now(UTC), silver, quarantine

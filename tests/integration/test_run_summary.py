@@ -128,6 +128,8 @@ def test_run_summary_publishes_from_the_lake_and_alerts_on_a_failed_run(
     (folder / "d1.json").write_text(json.dumps({"run_id": "d1", "counts": counts}))
     (tmp_path / "state" / "current").mkdir(parents=True)
     (tmp_path / "state" / "current" / "hris.json").write_text(json.dumps({"version": "v1"}))
+    (tmp_path / "_runs" / "g1").mkdir(parents=True)  # the run register's (ADR-0054)
+    (tmp_path / "_runs" / "g1" / "manifest.json").write_text("{}")
     monkeypatch.setenv("HIRESTREAM_LAKE_ROOT", str(tmp_path))
     monkeypatch.setenv("HIRESTREAM_WAREHOUSE_DSN", fresh_db)
     monkeypatch.delenv("HIRESTREAM_SLACK_WEBHOOK", raising=False)

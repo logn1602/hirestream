@@ -143,11 +143,12 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: |
           # src/hirestream/pipeline.py: hirestream_daily has a task per step of its chain, and
-          # its teardown publishes the run's summary (warehouse/run_summary.py);
-          # hirestream_live_tail runs the generator's live tail, which triggers runs through
-          # airflow_api.py.
+          # its teardown publishes the run's summary (warehouse/run_summary.py); every task
+          # first checks the run register (chain_runs.py); hirestream_live_tail runs the
+          # generator's live tail, which triggers runs through airflow_api.py.
           paths=(airflow/ docker/ .dockerignore pyproject.toml uv.lock .github/workflows/ci.yml
             src/hirestream/pipeline.py src/hirestream/warehouse/run_summary.py
+            src/hirestream/chain_runs.py
             src/hirestream/generator/live_tail.py src/hirestream/airflow_api.py)
           if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             echo "No commit to compare with: checking the image."
