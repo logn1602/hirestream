@@ -2,7 +2,7 @@
 .DEFAULT_GOAL := help
 .PHONY: help setup fmt lint test e2e smoke up down ps generate live-tail calibrate pipeline \
 	dashboards airflow-build airflow-test airflow-up airflow-check airflow-daily airflow-backfill \
-	airflow-live-tail airflow-cli airflow-down equality
+	airflow-live-tail airflow-cli airflow-down equality drills
 
 PRESET ?= tiny
 # Test processes (pytest-xdist): each starts its own Spark session. 0 runs in one process.
@@ -36,16 +36,24 @@ test: ## Run fast tests on WORKERS processes, with coverage (fails under 85%)
 		--cov --cov-report=term-missing --cov-report=xml
 
 # The e2e test creates its databases on the test server, as the integration tests do (CI's
-# e2e-tiny job sets it). PRESET=dev runs the slow dev variant.
+# e2e-tiny job sets it). PRESET=dev runs the slow dev variant. The drills and the equality
+# test have targets of their own: e2e-tiny's budget is 10 minutes (SPEC §17).
 e2e: ## The whole pipeline through the CLI at PRESET in throwaway databases (HIRESTREAM_TEST_ATS_DSN)
 	@test -n "$$HIRESTREAM_TEST_ATS_DSN" || { echo "make e2e needs HIRESTREAM_TEST_ATS_DSN, a Postgres it can create throwaway databases on (RUNBOOK: End to end)" >&2; exit 1; }
-	uv run pytest tests/e2e -m "e2e and not equality" -k $(PRESET) -p no:cacheprovider
+	uv run pytest tests/e2e -m "e2e and not equality and not drill" -k $(PRESET) -p no:cacheprovider
 
 # Tiny built in bulk, as hirestream_backfill builds it, against tiny built day by day, as
 # hirestream_daily would (ADR-0049): every table must match. About 20 minutes on a laptop.
 equality: ## Bulk against day by day at tiny: the same tables (HIRESTREAM_TEST_ATS_DSN)
 	@test -n "$$HIRESTREAM_TEST_ATS_DSN" || { echo "make equality needs HIRESTREAM_TEST_ATS_DSN, a Postgres it can create throwaway databases on (RUNBOOK: End to end)" >&2; exit 1; }
 	uv run pytest tests/e2e -m equality -s -p no:cacheprovider
+
+# The incident drills (SPEC §19, RUNBOOK "Drills"), each injected by the generator and run
+# through the daily chain: late_burst at tiny takes about 3 minutes on a laptop, at dev about
+# 20.
+drills: ## The incident drills at PRESET through the daily chain (HIRESTREAM_TEST_ATS_DSN)
+	@test -n "$$HIRESTREAM_TEST_ATS_DSN" || { echo "make drills needs HIRESTREAM_TEST_ATS_DSN, a Postgres it can create throwaway databases on (RUNBOOK: End to end)" >&2; exit 1; }
+	uv run pytest tests/e2e -m drill -k $(PRESET) -s -p no:cacheprovider
 
 # Metabase is the slow starter: ~1 min on a CI runner, ~4 min on a 4 GB WSL VM.
 up: .env ## Start the local stack and wait until every service is healthy
