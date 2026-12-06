@@ -77,6 +77,7 @@ markers = [
     "full: reads a full-preset lake at HIRESTREAM_FULL_LAKE; skipped when it is unset",
     "e2e: the whole pipeline through the CLI (make e2e); needs HIRESTREAM_TEST_ATS_DSN",
     "equality: bulk against day by day at tiny (make equality); needs HIRESTREAM_TEST_ATS_DSN",
+    "drill: an incident drill through the daily chain (make drills); needs HIRESTREAM_TEST_ATS_DSN",
 ]
 
 [tool.coverage.run]
