@@ -115,6 +115,17 @@
 ## Consequences
 - **Amended by ADR-0049 (2026-12-04):** decision 5's `mode` param is gone. `hirestream_daily` is
   incremental only, and `hirestream_backfill` runs the same chain in bulk.
+- **Found by T3.6's drill (2026-12-06): a rerun under the same run id is safe for the latest
+  day's run only.**
+  - **What fails:** after a later day's run has rebuilt ATS silver, a whole-run clear of an
+    earlier day's run no longer finds that run's record in ATS silver's live version.
+  - **What happens instead:** it rebuilds ATS silver, publishes the rebuild under the earlier
+    run's name, then fails on the run's touched file (`FileExistsError`).
+  - **Two limits for operators:** clearing a failed task with its downstream tasks reruns no
+    silver task that had finished. A rerun reads no bronze that landed after the run's silver,
+    so a corrected file is read by the next run.
+  - **Where it's recorded:** RUNBOOK "A day through Airflow" and "Drills"; the fix is queued in
+    PROGRESS.
 - **Triggering a day is still a manual step** until T3.4's live tail triggers one per simulated
   day. Phase 3's exit, 14 consecutive simulated days with no manual step, waits for T3.4.
 - **Clearing a bulk run takes a new ATS baseline that silver doesn't build,** because silver

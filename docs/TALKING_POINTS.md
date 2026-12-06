@@ -943,6 +943,174 @@ rejected alternative, and a question with a strong answer. Finalised in T6.3.
 
 ## Phase 3: Orchestration and incremental processing
 
+### A grace period sized by the source's slowest correction (T3.0, T3.0b; ADR-0042, ADR-0043)
+- **Concept:** X-02 expected an external hire in HRIS 7 days after the start, but the ATS records
+  a no-start 1 to 10 days after it, so a real no-start could still read `hired` and warn (one did
+  at full). X-02 and X-03 now wait 14 days: the longest correction, a missing snapshot day and a
+  margin, and two whole weeks keep the cutoff on the logical date's weekday. A test fails unless
+  the grace outlasts the generator's longest correction at every preset.
+- **Rejected alternative:** keeping 7 days and accepting the warnings: a check that warns on
+  correct data teaches people to skip its warnings, and a real miss goes with them. Exactly the
+  generator's 10 days would leave no margin for a missing snapshot day.
+- **Interview question:** "A cross-source check warns on records that turn out fine. Loosen it?"
+  - **Strong answer:** find why the sources disagree in time, size the wait from the slowest
+    legitimate correction, and tie it to that number with a test, so a change in the source
+    breaks the test instead of bringing back false alarms.
+
+### A rate needs a floor on a quiet day (T3.2a, ADR-0045)
+- **Concept:** S-SCH-02 fails when more than 1% of a run's lines go to quarantine. Dev's
+  scheduling service sends 17 to 205 lines a day, so one stray line can be 0.5% to 5.9% of a
+  run: 16 of 367 days failed, 9 of them for one to three ordinary malformed lines. A
+  reconciliation now takes `min_left_to_fail`: past 1%, S-SCH-02 fails only from 3 quarantined
+  lines up and warns below. 3 dev days a year fail instead of 16.
+- **Rejected alternative:** a floor of 5 lines, which no dev day reaches, the injected timezone
+  bug's days included, so the gate would miss the incident it exists for; or 1% of the trailing
+  week, which still fails 13 days and reports a problem days after it starts.
+- **Interview question:** "Your quality gate blocks the pipeline every Sunday."
+  - **Strong answer:** a ratio over a small denominator is noise. Keep the rate for the days it
+    means something, require an absolute count before blocking, and still warn below it, so the
+    quiet day stays visible.
+
+### Airflow as a thin shell over the CLI (T3.1, ADR-0044)
+- **Concept:** the official Airflow 3.4.0 image, a Temurin 17 JRE pinned by tag and digest, and
+  hirestream in a virtualenv of its own, installed from its wheel. Airflow's Python can't import
+  hirestream and the virtualenv can't import Airflow, and a test checks both. Every task is a
+  BashOperator running a `hirestream` command, so anything a DAG does runs the same way on a
+  laptop or in CI.
+- **Rejected alternative:** hirestream in Airflow's own environment, where Airflow's constraints
+  and the project's lock want different pyarrow versions, so upgrading either could break the
+  other; or ExternalPythonOperator, which runs Python callables and so puts code in the DAG.
+- **Interview question:** "Why not put the transformation logic in the DAG?"
+  - **Strong answer:** a DAG decides when and in what order. Logic in the package is tested
+    without Airflow and runs the same everywhere, and an Airflow upgrade can't move the
+    pipeline's dependencies.
+
+### A run id that makes reruns safe, and where that stops (T3.2b, T3.6; ADR-0046)
+- **Concept:** `hirestream_daily` has no schedule: a run processes the simulated day of its
+  logical date. Every task of a DAG run gets one id, `daily-<day>-<8 hex of Airflow's run id>`,
+  kept by retries and clears. Silver and gold find their records under it and skip, a gate checks
+  again under a new attempt, and the load skips files it loaded. T3.6's drill found the edges: a
+  clear reads no bronze that landed after its silver ran, and once a later day's run has rebuilt
+  ATS silver, a whole-run clear of an earlier day fails there.
+- **Rejected alternative:** a new id per try. A retried gate would judge the silver runs of
+  another id, which hold nothing.
+- **Interview question:** "How do you make a task safe to retry?"
+  - **Strong answer:** give the attempt an identity that survives the retry, make each job's
+    commit point a write-once record under it, and check for that record first. Then say the
+    limit out loud: the same id can't pick up new input, and that takes a new run.
+
+### A landing step that checks instead of copying (T3.2c, ADR-0047)
+- **Concept:** SPEC's landing copies the HRIS file into bronze, but the export already arrives
+  there. `ingest hris --date D` checks the file silver will read, the latest revision: not empty,
+  gzip to the end, UTF-8, and a header naming the required columns. A missing file passes for
+  S-HR-01's warning, and a short file passes for S-HR-02.
+- **Rejected alternative:** counting rows against the day before here, which duplicates S-HR-02;
+  or failing on a missing file, which would stop a day a year over a non-blocking check.
+- **Interview question:** "What goes in a landing check, and what in a DQ gate?"
+  - **Strong answer:** landing asks whether the next step can read the file at all. The gate
+    asks whether what it read is plausible. A short file reads fine, so the gate compares it
+    with yesterday's.
+
+### A summary that runs after a failure without hiding it (T3.2d, ADR-0048)
+- **Concept:** every run publishes each step's state, silver's counts, quarantine by reason and
+  its gates' results into `ops.pipeline_runs` and three tables beside it, then alerts once if
+  it failed. In Airflow it is a teardown task: it runs after a failure and doesn't decide the
+  run's state. It copies the DQ attempts a failed run never loaded, so the warehouse holds the
+  evidence.
+- **Rejected alternative:** a last task with `trigger_rule="all_done"`, which runs after a failure
+  but, as the run's leaf, would turn a failed run green when it succeeds; Airflow callbacks,
+  which put the logic in the DAG, so a local `run pipeline` would publish nothing.
+- **Interview question:** "How do you report on the runs that failed?"
+  - **Strong answer:** a teardown records every step and the failing gate's results into the
+    warehouse the dashboards read, replacing the run's rows so a rerun republishes, and sends
+    one alert per run rather than one per task.
+
+### Bulk must equal day by day (T3.3, T3.3b; ADR-0049, ADR-0050)
+- **Concept:** `hirestream_backfill` runs the daily chain in bulk, and the promise is the same
+  silver, quarantine and gold tables as daily runs from the lake's first day, once every object
+  has been read. `make equality` builds tiny both ways (about 26 minutes). It runs after the
+  merge, nightly and on demand, stops itself at 90 minutes as a failure, and a failed run on
+  main is the next task.
+- **Rejected alternative:** keeping it on pull requests, where every transform change would wait
+  43 minutes.
+- **Interview question:** "How do you know your incremental logic is right?"
+  - **Strong answer:** build the same data both ways and compare every table, run it where it
+    doesn't block review, and make a red run impossible to ignore.
+
+### A bug that only shows in motion (T3.4a, ADR-0051)
+- **Concept:** designing the live tail found ATS decisions stamped before the change they
+  follow: a submission late at night in Seattle, rejected the next morning in Bengaluru, which
+  is earlier in UTC. A backfill's final state hides it; a feed in time order doesn't. A decision
+  now waits for the application's last change, with the same random draw, so nothing else
+  moves: 2 stage changes at tiny, 93 at dev.
+- **Rejected alternative:** drawing a new moment after the last change, which shifts every later
+  draw of the ATS stream and changes most of the output, with a recalibration to show nothing
+  that matters moved.
+- **Interview question:** "Your data was right at rest and wrong in motion. How?"
+  - **Strong answer:** final-state checks can't see order. Replay in time order, assert that
+    each entity's changes run forward, and fix the source without moving the random stream, so
+    the fix stays local.
+
+### Holding days back so a backfill becomes a live feed (T3.4b, ADR-0052)
+- **Concept:** `generate backfill --hold-back-days N` stops early, and `generate live-tail`
+  replays from the start without writing, checking every file against the manifest, then lands
+  a simulated day at a time with true timestamps. Hold-back plus tail writes what a full
+  backfill writes, byte for byte. One day's ATS rows span about 37 hours of UTC, so the
+  extract's overlap went from 1 h to 24 h; the worst lateness, 12.2 h at tiny to 13.5 h at full,
+  is pinned by tests that fail within a few hours of it.
+- **Rejected alternative:** writing each ATS row once its time has passed, which lands some
+  applications before their requisition (32 of 4,151 at tiny) and splits a day's transaction;
+  moving each day's ATS times into its UTC day, which falsifies the times everything downstream
+  measures; or saving the simulation's state, a pickle tied to its classes' layout, instead of
+  replaying it.
+- **Interview question:** "How do you size a watermark overlap?"
+  - **Strong answer:** measure the worst lateness over the whole range at every scale, keep a
+    margin, and pin it with a test that fails before the margin runs out.
+
+### Triggering each day exactly once (T3.4c, ADR-0053)
+- **Concept:** the tail triggers each landed day's daily run through Airflow's REST API before
+  the manifest records the day, under a run id naming the day and the generator run. A tail
+  killed in between lands the day again and triggers again; Airflow answers 409, and the tail
+  finds its own run. A 409 without its run stops the tail. Phase 3's exit: 14 days at dev
+  through Airflow, 21 daily runs, the ground truth 10 of 10, no manual step.
+- **Rejected alternative:** recording the day first, which a killed tail turns into a landed day
+  with no run; a task per day in the DAG, which would have to know the days but can't read the
+  lake.
+- **Interview question:** "How do you get exactly once across a crash?"
+  - **Strong answer:** do the side effect before recording progress, key it deterministically,
+    and treat "already exists" as success only when the existing one is yours.
+
+### Proving a correction flows with a counterfactual (T3.5)
+- **Concept:** `late_burst` holds six hours of one day's scheduling events back three days. Two
+  lakes from one seed, one with the incident: chaos moves only arrival times, so corrected means
+  equal to the lake where nothing was late. Until the arrival day only the scheduling tables
+  differ; from it every table matches, lake and warehouse. Silver lists bronze by arrival,
+  stores by event date and records the dates it touched, and gold recomputes what was touched.
+  No gate noticed the burst.
+- **Rejected alternative:** asserting specific rows, which breaks with any change to the
+  generator and checks only the cases someone thought of.
+- **Interview question:** "Monday's data arrives on Thursday. What happens?"
+  - **Strong answer:** Thursday's run reads it, since ingestion is keyed on arrival, writes it
+    into Monday's partition, and recomputes only the records with events that day. Monday's
+    numbers are wrong until Thursday and nothing alerts: a freshness gap, closed by a lateness
+    check per source, not by a bigger window.
+
+### A circuit breaker, and how to reset it (T3.6)
+- **Concept:** an HRIS file with 60% of its rows fails S-HR-02 (rows against yesterday) and
+  S-HR-04 (active employees missing) at the silver gate, so the run stops before gold, and gold
+  and the warehouse keep the day before. The next day fails S-HR-02 too, compared with the
+  partial day. A corrected revision is read by the next run, which has a run id of its own; a
+  clear can't read it. If nobody acts, the third day passes and gold differs only in
+  `_first_seen_date` on the versions the file left out (one at tiny, five at dev), because
+  absence never closes an SCD2 version.
+- **Rejected alternative:** publishing the other sources while HRIS waits. Gold's facts resolve
+  keys against the dimensions, so tables would publish out of step; SPEC's breaker is per run.
+- **Interview question:** "A partial HR file lands. Walk me through it."
+  - **Strong answer:** the gate catches it by comparing with yesterday, nothing downstream
+    publishes, and the alerts name the checks and the runbook. Ask for a corrected revision and
+    never overwrite bronze; the next run reads it and publishes everything held back. The
+    trade-off is that one source's bad file holds every source's day.
+
 ## Phase 4: AWS
 
 ## Phase 5: Tuning and COE
