@@ -1482,11 +1482,12 @@ events arrive, with nothing for anyone to do.
     the applications whose interviews have an event on a touched date (ADR-0027 §8);
   - the load replaces `fct_interview` and merges the changed pipeline rows (ADR-0032).
   `--reprocess-days` (7) is only a net on top: the touched dates carry an event of any age.
-- **Detection: none.** No gate warns or fails on any of those days. Scheduling has no volume or
-  lateness check, and S-SCH-05 warns only when nothing at all has arrived for 26 h. The signs are
-  in the metrics: feedback that came counts against M05 until it arrives, and the pending
-  feedback runs high. The lateness itself is in scheduling silver: `_arrival_ts` against
-  `sent_ts`, row by row.
+- **Detection: S-SCH-06, on the arrival day** (T3.9). All of the burst's lines arrive over a
+  day late from one 6-hour window of sends, 8 of 8 at tiny and 16 of 16 at dev: a share of 1.0
+  against the warning's 0.5 (S-SCH-06, above). Before the arrival day nothing warns: S-SCH-05
+  warns only when nothing at all has arrived for 26 h. The signs are in the metrics: feedback
+  that came counts against M05 until it arrives, and the pending feedback runs high. The
+  lateness itself is in scheduling silver: `_arrival_ts` against `sent_ts`, row by row.
 - **The test** (`make drills`): two lakes from the same seed, one with the incident, both holding
   back the days from the burst on. Each is built in bulk for the day before, then the tail lands
   a day at a time and the chain builds and loads it. Until the arrival day the late lake lacks

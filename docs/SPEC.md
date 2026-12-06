@@ -582,7 +582,7 @@ Each experiment: hypothesis → one change → median and p90 before/after → p
 v1.0.0 needs at least four completed experiments with measured numbers.
 
 ## 19. Incident drills and COE
-- **Drills (Phase 3, documented in RUNBOOK)**: in `late_burst`, corrections flow through the reprocessing window; in `hris_partial_file`, S-HR-02 and S-HR-04 trip the circuit breaker and nothing is published.
+- **Drills (Phase 3, documented in RUNBOOK)**: in `late_burst`, corrections flow through the reprocessing window and S-SCH-06 warns on the day they arrive (ADR-0056); in `hris_partial_file`, S-HR-02 and S-HR-04 trip the circuit breaker and nothing is published.
 - **COE-001 (Phase 5)**: run `silent_schema_break` at `dev` against the Phase 2 catalog. The renamed field parses as a *valid* event with `req_id = null`, so nothing is quarantined and the key-coverage checks pass (null is not the same as unresolved). The job-board funnel silently loses a day of attribution. Capture the impact, write `docs/coe/COE-001-silent-schema-break.md`, implement the action items (S-JB-03 null-rate check on `req_id` for req-bearing events; an unknown-field drift check against the contracts; a producer contract test), backfill the affected partitions, and show the metrics restored.
 - COE template: Summary · Impact (who, what, how long) · Timeline (UTC) · Detection · Root cause (5 Whys) · What went well / what didn't · Action items (owner, priority, status, PR) · Lessons · Appendix (queries, charts).
 
