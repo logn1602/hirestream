@@ -1,13 +1,16 @@
+import itertools
 import re
 import tempfile
+from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
 from pyspark.sql import SparkSession
 
-from hirestream import cli
+from hirestream import airflow_api, cli
 from hirestream.cli import app
 from hirestream.config import PipelineConfig, SparkConfig
 from hirestream.generator.calibration import Check
@@ -230,6 +233,87 @@ def test_hold_back_then_live_tail_to_the_end(tmp_path: Path, quiet_config: Path)
     assert "landed 3 days through 2025-03-31" in out and "complete: ground_truth=" in out
     again = runner.invoke(app, [*tail, "--days", "1"])
     assert again.exit_code == 1 and "has landed its whole window" in plain(again.output)
+
+
+class FakeAirflow:
+    """Airflow's API server as the live tail's client sees it (ADR-0053)."""
+
+    def __init__(self, paused: bool = False) -> None:
+        self.paused = paused
+        self.triggered: list[dict[str, Any]] = []
+
+    def __call__(
+        self, method: str, url: str, body: Any, headers: Mapping[str, str]
+    ) -> tuple[int, Any]:
+        if url.endswith("/auth/token"):
+            return 201, {"access_token": "t"}
+        if method == "GET" and url.endswith("/api/v2/dags/hirestream_daily"):
+            return 200, {"dag_id": "hirestream_daily", "is_paused": self.paused}
+        if method == "POST" and url.endswith("/dagRuns"):
+            self.triggered.append(body)
+            return 200, {"dag_run_id": body["dag_run_id"]}
+        return 404, {"detail": "not found"}
+
+
+@pytest.fixture
+def fake_airflow(monkeypatch: pytest.MonkeyPatch) -> FakeAirflow:
+    fake = FakeAirflow()
+    real = airflow_api.Airflow
+    monkeypatch.setattr(airflow_api, "Airflow", lambda settings: real(settings, fake))
+    monkeypatch.setenv("AIRFLOW_ADMIN_PASSWORD", "secret")
+    return fake
+
+
+def test_the_tail_through_a_day_triggers_a_run_for_each_day_it_lands(
+    tmp_path: Path, fake_airflow: FakeAirflow
+) -> None:
+    """ADR-0053: a run of the DAG for each landed day, and after the window's last day one for
+    each later day its late lines arrive on (the job board's traffic, so not the quiet config);
+    landing through the same day again lands nothing."""
+    code, out = _backfill(tmp_path, "--preset", "tiny", "--run-id", "h", "--hold-back-days", "2")
+    assert code == 0, out
+    tail = ["generate", "live-tail", "--config", str(CONFIG), "--lake-root", str(tmp_path)]
+    tail += ["--seconds-per-day", "0", "--through", "2025-03-31"]
+    tail += ["--trigger-dag", "hirestream_daily"]
+    result = runner.invoke(app, tail)
+    assert result.exit_code == 0, result.output
+    out = plain(result.output)
+    days = [date.fromisoformat(b["logical_date"][:10]) for b in fake_airflow.triggered]
+    assert days[:2] == [date(2025, 3, 30), date(2025, 3, 31)] and len(days) > 2
+    assert all((b - a).days == 1 for a, b in itertools.pairwise(days))
+    first = fake_airflow.triggered[0]
+    assert first["dag_run_id"] == "live_tail__2025-03-30__h"
+    assert first["note"] == "Triggered by the live tail of generator run h, landing 2025-03-30"
+    assert "triggered hirestream_daily for 2025-03-30: live_tail__2025-03-30__h" in out
+    assert f"triggered hirestream_daily for {days[-1]}: live_tail__{days[-1]}__h" in out
+    assert "complete: ground_truth=" in out
+
+    again = runner.invoke(app, tail)
+    assert again.exit_code == 0, again.output
+    assert "landed through 2025-03-31 already, so nothing to land" in plain(again.output)
+    assert len(fake_airflow.triggered) == len(days)
+
+
+def test_the_tail_wont_trigger_a_paused_dag_or_take_two_targets(
+    tmp_path: Path, quiet_config: Path, fake_airflow: FakeAirflow
+) -> None:
+    code, out = _backfill(
+        tmp_path, "--preset", "tiny", "--run-id", "h", "--hold-back-days", "2", config=quiet_config
+    )
+    assert code == 0, out
+    tail = ["generate", "live-tail", "--config", str(quiet_config), "--lake-root", str(tmp_path)]
+    fake_airflow.paused = True
+    paused = runner.invoke(app, [*tail, "--days", "1", "--trigger-dag", "hirestream_daily"])
+    assert paused.exit_code == 1 and "hirestream_daily is paused" in plain(paused.output)
+    assert read_manifest(tmp_path / "_runs" / "h" / "manifest.json").landed_through == date(
+        2025, 3, 29
+    )  # refused before anything landed
+    both = runner.invoke(app, [*tail, "--days", "1", "--through", "2025-03-30"])
+    assert both.exit_code == 2 and "give --days or --through" in plain(both.output)
+    neither = runner.invoke(app, tail)
+    assert neither.exit_code == 2 and "give --days or --through" in plain(neither.output)
+    bad = runner.invoke(app, [*tail, "--through", "31/03/2025"])
+    assert bad.exit_code == 2 and "not a YYYY-MM-DD date" in plain(bad.output)
 
 
 def test_a_hold_back_leaves_a_day_on_each_side(tmp_path: Path, quiet_config: Path) -> None:

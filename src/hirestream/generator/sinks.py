@@ -19,7 +19,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -37,6 +37,12 @@ BRONZE = Path("bronze")
 SOURCE_DIRS = {"scheduling-service": "scheduling", "jobboard-web": "jobboard"}
 STREAM_PREFIXES: tuple[Path, ...] = tuple(BRONZE / name for name in SOURCE_DIRS.values())
 GZIP_LEVEL = 1  # 2.5x faster than level 6 for files ~20% larger; streams are most bytes (ADR-0012)
+
+
+def arrival_day(path: str) -> date:
+    """The UTC day a stream part's lines arrived on, from its folder (`yyyy=/mm=/dd=`)."""
+    found = dict(part.split("=", 1) for part in Path(path).parts if "=" in part)
+    return date(int(found["yyyy"]), int(found["mm"]), int(found["dd"]))
 
 
 class FileSink:

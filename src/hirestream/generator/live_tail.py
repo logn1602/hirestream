@@ -13,15 +13,17 @@ holds. Then, for each day it lands, it simulates the next one and writes what it
   extract re-reads 24 hours below its watermark, and the tail refuses to commit a day it could
   skip (SPEC §8).
 
-Then it records the landed day in the run's manifest and calls `on_landed`. Once the window's
-last day has landed it writes the ground truth and the report, and the lake is the one a full
-backfill writes: the same files, byte for byte, and the same ats-db rows.
+Then it calls `on_landed`, which in Airflow triggers the day's `hirestream_daily` run (ADR-0053),
+and records the landed day in the run's manifest. Once the window's last day has landed it writes
+the ground truth and the report, and the lake is the one a full backfill writes: the same files,
+byte for byte, and the same ats-db rows.
 """
 
 from __future__ import annotations
 
 import os
 import signal
+import socket
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -49,6 +51,7 @@ from hirestream.generator.manifest import (
 from hirestream.generator.run import RUNS_DIR, complete_run, requisition_clock
 from hirestream.generator.seeds import SeedPlan
 from hirestream.generator.simulation import Simulation
+from hirestream.generator.sinks import arrival_day
 from hirestream.generator.world import build_world
 
 LOCK_NAME = "live-tail.lock"
@@ -65,6 +68,10 @@ class LandedDay:
     hris_rows: int | None
     ats_rows: int  # rows the ATS committed (inserted or updated)
     seconds: float  # simulating and writing it
+    # The days its stream lines arrive on: the day itself, and for the window's last day each
+    # later day the lag tail's lines arrive on, which have no simulated day of their own. A daily
+    # run for each sees every line (ADR-0053).
+    arrival_days: tuple[date, ...]
 
 
 @dataclass(frozen=True)
@@ -94,31 +101,45 @@ def remaining_days(manifest: RunManifest) -> int:
 def run_live_tail(
     config: GeneratorConfig,
     lake_root: Path,
-    days: int,
+    days: int | None = None,
     *,
+    through: date | None = None,
     ats_dsn: str | None,
     seconds_per_day: float,
     on_landed: Callable[[LandedDay], None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> LiveTailResult:
-    """Land the next `days` days of the lake's run, one every `seconds_per_day` (ADR-0052)."""
+    """Land the next `days` days of the lake's run, or its days up to `through`, one every
+    `seconds_per_day` (ADR-0052). Landed through `through` already, it lands nothing: a target
+    holds across tries, where a count would land more each time (ADR-0053).
+
+    `on_landed` hears of each day once its files and ATS changes are written, before the manifest
+    records it. A tail that stops in between lands the day again when it runs again, and calls
+    `on_landed` for it again, so what `on_landed` does must take a second call for a day.
+    """
+    if (days is None) == (through is None):
+        raise ValueError("give the days to land or the day to land through, not both")
     started, perf_started = clock(), time.perf_counter()
     run_dir, manifest = the_run(lake_root)
-    _check_continuable(config, manifest, days, ats_dsn)
+    if not (count := _to_land(manifest, days, through)):
+        return _nothing_left(manifest)
+    _check_continuable(config, manifest, count, ats_dsn)
     sink = PostgresSink(ats_dsn) if ats_dsn and manifest.ats_tables else None
     if sink is not None:
         sink.check()
     with _lock(run_dir):
         # Again, under the lock: a tail that finished since the first read moved it on.
         manifest = read_manifest(run_dir / MANIFEST_NAME)
-        _check_continuable(config, manifest, days, ats_dsn)
+        if not (count := _to_land(manifest, days, through)):
+            return _nothing_left(manifest)
+        _check_continuable(config, manifest, count, ats_dsn)
         sim, tracker = _replay(config, manifest, lake_root)
         replay_s = clock() - started
         landed: list[LandedDay] = []
         caught_up = False  # the ats-db checked against the replayed ATS
         truth_path = None
-        for n in range(days):
+        for n in range(count):
             day_started = clock()
             target = manifest.last_landed + timedelta(days=1)
             files_before, hris_before = len(sim.stream_files.files), len(sim.hris.files)
@@ -131,6 +152,19 @@ def run_live_tail(
             else:
                 sim.finish()  # the lag tail: lines arriving after the window's end
                 ats = None
+            parts = sim.stream_files.files[files_before:]
+            new_hris = sim.hris.files[hris_before:]
+            day = LandedDay(
+                day=target,
+                stream_files=len(parts),
+                stream_lines=sum(p.records or 0 for p in parts),
+                hris_rows=new_hris[0].records if new_hris else None,
+                ats_rows=ats.total if ats is not None else 0,
+                seconds=clock() - day_started,
+                arrival_days=_arrival_days(target, [arrival_day(p.path) for p in parts]),
+            )
+            if on_landed is not None:  # before the record: a day is never recorded unheard
+                on_landed(day)
             files = [*sim.hris.files, *sim.stream_files.files]
             manifest = manifest.model_copy(update={"files": files, "landed_through": target})
             if manifest.complete:
@@ -143,20 +177,8 @@ def run_live_tail(
                 truth_path = done.ground_truth_path
             else:
                 write_manifest(manifest, run_dir)
-            parts = sim.stream_files.files[files_before:]
-            new_hris = sim.hris.files[hris_before:]
-            day = LandedDay(
-                day=target,
-                stream_files=len(parts),
-                stream_lines=sum(p.records or 0 for p in parts),
-                hris_rows=new_hris[0].records if new_hris else None,
-                ats_rows=ats.total if ats is not None else 0,
-                seconds=clock() - day_started,
-            )
             landed.append(day)
-            if on_landed is not None:
-                on_landed(day)
-            if n < days - 1:
+            if n < count - 1:
                 sleep(max(0.0, seconds_per_day - (clock() - day_started)))
     return LiveTailResult(
         run_id=manifest.run_id,
@@ -166,6 +188,39 @@ def run_live_tail(
         complete=manifest.complete,
         ground_truth_path=truth_path,
     )
+
+
+def _to_land(manifest: RunManifest, days: int | None, through: date | None) -> int:
+    """How many days to land: `days`, or those after the last landed one up to `through`."""
+    if through is None:
+        assert days is not None
+        return days
+    end = manifest.window.sim_end
+    if through > end:
+        raise LiveTailError(
+            f"run {manifest.run_id}'s window ends on {end}: the live tail lands nothing past it, "
+            f"so not through {through}"
+        )
+    return max(0, (through - manifest.last_landed).days)
+
+
+def _nothing_left(manifest: RunManifest) -> LiveTailResult:
+    return LiveTailResult(
+        run_id=manifest.run_id,
+        replay_s=0.0,
+        landed=[],
+        landed_through=manifest.last_landed,
+        complete=manifest.complete,
+        ground_truth_path=None,
+    )
+
+
+def _arrival_days(day: date, arrived: list[date]) -> tuple[date, ...]:
+    """`day`, then every day up to the last its lines arrived on: one day but for the window's
+    last, whose lag tail arrives over the next few. A day without lines between two that have
+    some is kept, so the daily runs stay consecutive."""
+    last = max([day, *arrived])
+    return tuple(day + timedelta(days=i) for i in range((last - day).days + 1))
 
 
 def _check_continuable(
@@ -264,21 +319,61 @@ def exit_on_sigterm() -> Iterator[None]:
 
 
 class _lock:
-    """One live tail per run: a lock file beside the manifest, removed on exit."""
+    """One live tail per run: a lock file beside the manifest, holding the tail's process id and
+    host, removed on exit. A lock whose process is gone from this host was left by a tail killed
+    outright (an OOM kill, a restarted container) and is taken over (ADR-0053). One from another
+    host, a container that was recreated or the laptop beside a container, can't be judged from
+    here: it stays until a person removes it."""
 
     def __init__(self, run_dir: Path) -> None:
         self._path = run_dir / LOCK_NAME
 
     def __enter__(self) -> None:
-        try:
-            fd = os.open(self._path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            raise LiveTailError(
-                f"{self._path} exists: another live tail is running on this run, or one was "
-                "killed; remove the file if none is running"
-            ) from None
-        with os.fdopen(fd, "w") as fh:
-            fh.write(f"{os.getpid()}\n")
+        held = ""
+        for _ in range(2):
+            try:
+                fd = os.open(self._path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                if not held and (held := _left_behind(self._path)):
+                    self._path.unlink(missing_ok=True)
+                    continue
+                raise LiveTailError(
+                    f"{self._path} exists, held by {_holder(self._path)}: another live tail is "
+                    "running on this run, or one was killed on another host; remove the file if "
+                    "none is running"
+                ) from None
+            with os.fdopen(fd, "w") as fh:
+                fh.write(f"{os.getpid()} {socket.gethostname()}\n")
+            return
 
     def __exit__(self, *exc: object) -> None:
         self._path.unlink(missing_ok=True)
+
+
+def _holder(path: Path) -> str:
+    try:
+        pid, host = path.read_text().split()
+    except (OSError, ValueError):
+        return "an unknown process"
+    return f"process {pid} on {host}"
+
+
+def _left_behind(path: Path) -> str:
+    """The lock's content if it names a process of this host that has ended, else ''."""
+    try:
+        content = path.read_text()
+        pid, host = content.split()
+        alive = host != socket.gethostname() or _alive(int(pid))
+    except (OSError, ValueError):  # gone meanwhile, or written by an older tail: not judged
+        return ""
+    return "" if alive else content
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # another user's process
+        return True
+    return True

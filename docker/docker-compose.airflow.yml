@@ -51,6 +51,11 @@ x-hirestream-env: &hirestream-env
   WAREHOUSE_DB_NAME: ${WAREHOUSE_DB_NAME:?set in .env}
   WAREHOUSE_DB_USER: ${WAREHOUSE_DB_USER:?set in .env}
   WAREHOUSE_DB_PASSWORD: ${WAREHOUSE_DB_PASSWORD:?set in .env}
+  # The live tail triggers hirestream_daily on the API server's REST API, signed in as the admin
+  # (ADR-0053): the scheduler already holds Airflow's database and the key that signs its tokens.
+  HIRESTREAM_AIRFLOW_URL: http://airflow-apiserver:8080
+  AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
+  AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?set in .env}
 
 services:
   # Airflow's metadata database. Not published to the host.

@@ -55,7 +55,9 @@ class Dags(unittest.TestCase):
         self.assertEqual(self.bag.import_errors, {})
 
     def test_the_dags(self) -> None:
-        expected = ["hirestream_backfill", "hirestream_check", "hirestream_daily"]
+        expected = [
+            "hirestream_backfill", "hirestream_check", "hirestream_daily", "hirestream_live_tail"
+        ]  # fmt: skip
         self.assertEqual(sorted(self.bag.dag_ids), expected)
 
     def test_a_dag_runs_one_run_at_a_time(self) -> None:
@@ -277,6 +279,62 @@ class Backfill(DayChain, unittest.TestCase):
                 twin = daily.get_task(task.task_id)
                 self.assertEqual(task.upstream_task_ids, twin.upstream_task_ids)
                 self.assertEqual(task.execution_timeout, twin.execution_timeout)
+
+
+class LiveTail(unittest.TestCase):
+    """hirestream_live_tail (ADR-0053): the held-back days up to the run's logical date, each
+    triggering hirestream_daily."""
+
+    dag: Any
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.bag = dag_bag()
+        cls.dag = cls.bag.dags["hirestream_live_tail"]
+
+    def render(
+        self,
+        params: dict[str, Any],
+        logical_date: datetime | None = datetime(2025, 12, 31, tzinfo=UTC),
+    ) -> list[str]:
+        context = {
+            "dag": self.dag,
+            "dag_run": SimpleNamespace(logical_date=logical_date),
+            "run_id": AIRFLOW_RUN,
+            "params": params,
+        }
+        task = self.dag.get_task("land")
+        template = self.dag.get_template_env().from_string(task.bash_command)
+        return shlex.split(template.render(**context))
+
+    def test_one_task_lands_through_the_runs_day_and_triggers_the_daily_dag(self) -> None:
+        self.assertEqual(self.dag.task_ids, ["land"])
+        self.assertEqual(type(self.dag.timetable).__name__, "NullTimetable")
+        self.assertEqual(
+            self.render({"seconds_per_day": None}),
+            ["hirestream", "generate", "live-tail", "--through", "2025-12-31",
+             "--trigger-dag", "hirestream_daily"],
+        )  # fmt: skip
+        self.assertIn("hirestream_daily", self.bag.dag_ids)
+
+    def test_the_pace_is_the_configs_unless_the_run_gives_one(self) -> None:
+        param = self.dag.params.get_param("seconds_per_day")
+        self.assertIsNone(param.value)
+        self.assertEqual(param.schema["type"], ["null", "number"])
+        self.assertEqual(param.schema["minimum"], 0)
+        for given, rendered in ((0, "0.0"), (60, "60.0"), (2.5, "2.5")):
+            with self.subTest(given=given):
+                command = self.render({"seconds_per_day": given})
+                self.assertEqual(command[-2:], ["--seconds-per-day", rendered])
+
+    def test_the_task_has_time_for_a_whole_window(self) -> None:
+        # dev's window at one simulated day a minute, with full's replay of about 3 minutes
+        self.assertGreaterEqual(self.dag.get_task("land").execution_timeout, timedelta(hours=7))
+
+    def test_a_run_without_a_logical_date_fails_without_retrying(self) -> None:
+        with self.assertRaises(AirflowFailException) as failed:
+            self.render({"seconds_per_day": None}, logical_date=None)
+        self.assertIn("trigger it with a logical date", str(failed.exception))
 
 
 class Image(unittest.TestCase):

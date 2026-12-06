@@ -169,7 +169,7 @@ Local database passwords live in `.env` (gitignored). `.env.example` documents e
 ```
 hirestream generate backfill --preset {tiny,dev,full} [--seed N] [--incident NAME ...] [--hold-back-days N]   # ADR-0052: land through sim_end - N
 hirestream generate calibrate --preset {tiny,dev,full} [--seed N ...]   # ADR-0016: calibration over seeds
-hirestream generate live-tail --days N [--seconds-per-day S]   # ADR-0052: land a held-back run's next days; --sink kinesis in Phase 4
+hirestream generate live-tail {--days N | --through YYYY-MM-DD} [--seconds-per-day S] [--trigger-dag DAG]   # ADR-0052, ADR-0053: land a held-back run's next days, each triggering DAG's run; --sink kinesis in Phase 4
 hirestream ingest ats
 hirestream ingest hris --date YYYY-MM-DD
 hirestream run silver --source {scheduling,jobboard,ats,hris} [--mode {incremental,bulk}]
@@ -531,7 +531,7 @@ Screenshots go to `docs/img/`.
 DAGs are thin wrappers over the CLI (`@task.bash` or BashOperator) with 2 retries and exponential backoff, per-task timeouts, and `max_active_runs=1`.
 - `hirestream_daily` (per simulated day, incremental; ADR-0046, ADR-0049): no schedule, since the simulation's days aren't the calendar's. A run processes the simulated day of its logical date, a task per step of `hirestream run pipeline --step` under one run id per DAG run, the silver sources side by side; it is triggered for a day (`make airflow-daily`), and `hirestream_live_tail` triggers one per simulated day. Gold runs as one task (ADR-0037). The chain: ingest_ats, ingest_hris → silver_{scheduling, jobboard, ats, hris} → dq_silver (gate) → gold_dims → gold_facts (touched partitions ∪ trailing 7 days) → dq_gold (gate) → load_warehouse → dq_warehouse (X-04) → refresh_metrics → publish_run_summary (`ops.pipeline_runs`; alert on failure; the run's teardown, so it runs after a failure too, ADR-0048).
 - `hirestream_backfill` (manual; ADR-0049): bulk mode over a date range, the same chain as `hirestream_daily`: the range ends at the run's logical date and starts at the lake's first day, since a bulk rebuild reads everything bronze holds (`make airflow-backfill`). **Must produce the same tables** as day-by-day incremental runs from the lake's first day to the last day bronze holds (tested at `tiny`: `make equality`, CI's `equality-tiny`).
-- `hirestream_live_tail` (manual): advances the simulation N days in real time (default one simulated day per wall-clock minute) to exercise streaming ingestion.
+- `hirestream_live_tail` (manual; ADR-0052, ADR-0053): advances the simulation N days in real time (default one simulated day per wall-clock minute) to exercise streaming ingestion. It lands the lake's held-back days up to the simulated day of its logical date and triggers `hirestream_daily` for each one through Airflow's REST API, then, after the window's last day, for each later day its late lines arrive on (`make airflow-live-tail`).
 
 Image: the official Airflow image + JRE 17 + pinned pyspark + the project wheel. `HIRESTREAM_ENV` selects local or cloud behavior inside the CLI.
 

@@ -7,7 +7,8 @@ runs one run at a time.
 
 `day_chain` builds the tasks of `hirestream_daily` (incremental) and `hirestream_backfill`
 (bulk): a task per step of `hirestream run pipeline` for the day of the run's logical date, and
-the run's summary as its teardown (ADR-0046, ADR-0048, ADR-0049).
+the run's summary as its teardown (ADR-0046, ADR-0048, ADR-0049). `live_tail` builds
+`hirestream_live_tail`'s one task (ADR-0053).
 """
 
 from __future__ import annotations
@@ -79,8 +80,18 @@ def utc(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+def pace(seconds_per_day: float | None) -> str:
+    """The live tail's `--seconds-per-day` for the run's param, or nothing, which leaves the
+    pace to the generator's config (one simulated day a minute). The param's schema makes it a
+    number, so its rendering is safe in a shell."""
+    if seconds_per_day is None:
+        return ""
+    return f" --seconds-per-day {float(seconds_per_day)!r}"
+
+
 # A DAG's user_defined_filters
 FILTERS: dict[str, Any] = {
+    "pace": pace,
     "run_hash": run_hash,
     "simulated_day": simulated_day,
     "step_states": step_states,
@@ -88,12 +99,15 @@ FILTERS: dict[str, Any] = {
 }
 
 
-def hirestream(task_id: str, *args: str, timeout: timedelta, **kwargs: Any) -> BashOperator:
+def hirestream(
+    task_id: str, *args: str, timeout: timedelta, options: str = "", **kwargs: Any
+) -> BashOperator:
     """A task that runs `hirestream <args>`, each argument quoted. An argument may be a Jinja
-    template, such as `{{ ds }}`: Airflow renders it inside the quotes."""
+    template, such as `{{ ds }}`: Airflow renders it inside the quotes. `options` is appended
+    unquoted, for a template whose filter renders whole options or none, such as `pace`."""
     return BashOperator(
         task_id=task_id,
-        bash_command=" ".join(["hirestream", *(shlex.quote(arg) for arg in args)]),
+        bash_command=" ".join(["hirestream", *(shlex.quote(arg) for arg in args)]) + options,
         cwd=HOME,
         execution_timeout=timeout,
         skip_on_exit_code=None,  # exit 99 would skip the task: any failure is a failure here
@@ -163,3 +177,23 @@ def day_chain(kind: str, mode: str) -> list[BashOperator]:
     )  # fmt: skip
     steps >> summary.as_teardown()
     return steps
+
+
+# ------------------------------------------------------------------ the live tail
+
+DAILY = "hirestream_daily"
+# 700 simulated days at one a minute: any preset's whole window, the replay at full included.
+LIVE_TAIL_TIMEOUT = timedelta(hours=12)
+
+
+def live_tail() -> BashOperator:
+    """`hirestream_live_tail`'s task, `land`: the lake's held-back days up to the day of the
+    run's logical date, one every `params.seconds_per_day`, each triggering `hirestream_daily`
+    for that day, and the window's last day one for each later day its late lines arrive on
+    (ADR-0053). A retry lands only what is left: the tail takes the day to land through."""
+    return hirestream(
+        "land",
+        "generate", "live-tail", "--through", DAY, "--trigger-dag", DAILY,
+        timeout=LIVE_TAIL_TIMEOUT,
+        options="{{ params.seconds_per_day | pace }}",
+    )  # fmt: skip
