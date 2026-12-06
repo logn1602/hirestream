@@ -54,9 +54,10 @@ def run_hash(run_id: str) -> str:
 
 
 def simulated_day(logical_date: datetime | None, form: str = "%Y-%m-%d") -> str:
-    """The simulated day a run processes: its logical date's, in UTC (ADR-0046). Airflow 3 can
-    trigger a run without one; such a run fails as its first tasks render, without retries,
-    since there is no day to process."""
+    """The simulated day a run processes: its logical date's, in UTC (ADR-0046), at any time of
+    day, so a run later on the same day processes it again under a run id of its own (ADR-0055).
+    Airflow 3 can trigger a run without one; such a run fails as its first tasks render, without
+    retries, since there is no day to process."""
     if logical_date is None:
         raise AirflowFailException(
             "this DAG runs for a simulated day: trigger it with a logical date, such as "
