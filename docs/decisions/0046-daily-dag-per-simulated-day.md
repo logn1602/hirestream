@@ -124,8 +124,9 @@
   - **Two limits for operators:** clearing a failed task with its downstream tasks reruns no
     silver task that had finished. A rerun reads no bronze that landed after the run's silver,
     so a corrected file is read by the next run.
-  - **Where it's recorded:** RUNBOOK "A day through Airflow" and "Drills"; the fix is queued in
-    PROGRESS.
+  - **Where it's recorded:** RUNBOOK "A day through Airflow" and "Drills".
+  - **Resolved by ADR-0054 (T3.7):** every step of the chain now refuses a rerun behind a later
+    run before it writes, whether a whole run is cleared or one task (RUNBOOK "A refused run").
 - **Triggering a day is still a manual step** until T3.4's live tail triggers one per simulated
   day. Phase 3's exit, 14 consecutive simulated days with no manual step, waits for T3.4.
 - **Clearing a bulk run takes a new ATS baseline that silver doesn't build,** because silver

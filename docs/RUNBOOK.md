@@ -380,21 +380,20 @@ check, and a gate that fails stops every task after it.
   again, clear its run: `make airflow-daily DATE=D CLEAR=1`, or Clear in the UI. The cleared run
   keeps its run id, `daily-<day>-<8 hex>`, so silver and gold find their runs
   finished and skip, each gate checks again under a new attempt, and the load and the metrics
-  views run again. The tables come out the same. Two limits (T3.6's drill):
+  views run again. The tables come out the same. Two limits:
   - a clear reads no new data: a corrected file that lands after the run's silver tasks is read
     by the next run, which has a run id of its own (Drills, `hris_partial_file`);
-  - clear a whole run only while it is the latest. Once a later day's run has rebuilt ATS
-    silver, a whole-run clear of an earlier day fails at `silver_ats`, with a `FileExistsError`
-    on that run's touched file, after publishing a rebuild of ATS silver under the earlier
-    run's name. Clearing a failed task with its downstream tasks never reruns a silver task
-    that finished, so it is safe.
+  - only the latest run can run again. Once a later run has started, every task of an earlier
+    run is refused before it writes, whether the whole run is cleared or one failed task (A
+    refused run, below). T3.6's drill found that such a clear published an ATS silver rebuild
+    under the earlier run's name, then failed with a `FileExistsError` (ADR-0054).
 - **A run id** is the same for every task of a DAG run, retries and clears included: the gates
   judge the silver runs that share it. Find it in any task's log, on the line `run_id=daily-...`.
 - **A task fails:** it retries twice, after 1 and then 2 minutes. A gate that fails on the data
   fails each try, each attempt recorded; the alerts are in its log and in Slack. Fix the cause,
-  then clear the failed task (Clear, "downstream" on) so it and everything after it run again.
-  When the fix is new source data, such as a corrected HRIS file, the clear won't read it: the
-  next run does (Drills, `hris_partial_file`).
+  then clear the failed task (Clear, "downstream" on) so it and everything after it run again,
+  while its run is the latest. When the fix is new source data, such as a corrected HRIS file,
+  the clear won't read it: the next run does (Drills, `hris_partial_file`).
 - **`publish_run_summary`** runs last in every run, after a failure too: it is the run's
   teardown (ADR-0048). It doesn't decide the run's state: a failed run stays failed, and a
   summary that can't publish shows as a failed task in a run that kept the chain's state. Its
@@ -434,10 +433,11 @@ and triggers `hirestream_daily` for each day it lands. Phase 3's exit runs it fo
   the UI): the cleared task lands what is left. A day the stopped tail had triggered but not
   recorded is landed again with the same files, and its daily run is the one already triggered.
 - **A daily run failed:** the tail goes on landing, as a source would, and later runs still run,
-  one at a time. Fix the cause and clear the failed run's failed task, downstream on (A failed
-  run, below), not its whole run (A day through Airflow, above). A gate that failed on a source
-  file's data waits for a corrected file instead, which the next run reads (Drills,
-  `hris_partial_file`).
+  one at a time. Once a later run has started, the failed one can't run again (A refused run,
+  below): fix the cause, and the next run that passes publishes what the failed one held back,
+  as T3.6's drill shows. While the failed run is still the latest, clear its failed task,
+  downstream on (A failed run, below). A gate that failed on a source file's data waits for a
+  corrected file instead, which the next run reads (Drills, `hris_partial_file`).
 - **Symptom:** `hirestream_daily is paused`. **Fix:** `make airflow-live-tail` unpauses it; from
   the UI, unpause it, then clear the tail.
 - **Symptom:** `hirestream_daily already has a run for D that isn't live_tail__…`. **Cause:** a
@@ -477,8 +477,9 @@ RUN FAILED daily-20250330-1a2b3c4d for 2025-03-30 (incremental): ingest-hris fai
   `pipeline_run_silver` and `pipeline_run_quarantine` hold what each silver run of the run read,
   wrote and quarantined, by reason.
 - **Do:** fix the cause, then clear the failed task with its downstream tasks (Airflow), or run
-  `run pipeline` again with the same `--run-id` while no later day has run (A day through
-  Airflow, above). The summary publishes again over the run's rows.
+  `run pipeline` again with the same `--run-id`, while the run is the latest: the chain refuses
+  a rerun behind a later run (A refused run, below). The summary publishes again over the run's
+  rows.
 - **The cause is a source file silver has read** (a gate failed on its data): a rerun under the
   same run id finds silver finished and won't read a correction. Land the corrected revision;
   the next run reads it and publishes what the failed runs held back. To publish sooner, run
@@ -493,6 +494,41 @@ RUN FAILED daily-20250330-1a2b3c4d for 2025-03-30 (incremental): ingest-hris fai
   ```
 
   A step the states don't name is recorded as `not_run`.
+
+### A refused run (T3.7; ADR-0054)
+Each step of the chain first checks the lake's run register, `state/chain_runs/<generator
+run>/`, which records every run when its first step starts. Before it writes anything, a step is
+refused when:
+- **its run isn't the latest:** another run has started since, and a rerun would rebuild silver
+  over what that run published. T3.6's drill cleared an earlier day's run this way: it published
+  an ATS silver rebuild under its own name, then failed with a `FileExistsError`;
+- **it is a new run for a day before the latest:** it would publish older data over newer;
+- **its run id was registered for another day.**
+
+A refused step exits 1 with the reason, and its run's summary publishes nothing, so
+`ops.pipeline_runs` keeps what the run did write. The summary alerts once instead:
+
+```
+RUN REFUSED daily-20250323-3e5def28 for 2025-03-23 (incremental): run daily-20250323-3e5def28 (2025-03-23) isn't the latest run: daily-20250324-8c1d0f2e (2025-03-24) started after it, and a rerun would write over what a later run published (ADR-0054); nothing was written · docs/RUNBOOK.md#a-refused-run
+```
+
+- **In Airflow,** a refused task still retries twice (SPEC §15). A cleared task's tries are
+  numbered after its earlier ones, so each retry can wait the 10-minute cap (Drills,
+  `hris_partial_file`): a refused clear can take about 20 minutes to end failed, and the alert
+  comes then. The first try's log shows the refusal at once. Marking the run failed in the UI
+  stops it sooner.
+- **Do:** leave the earlier run as it is. The next run that passes publishes what it held back:
+  stream silver lists the 48 hours before its run by arrival, HRIS takes the snapshot dates
+  before its day, and the ATS extract goes by watermark. To publish sooner, run the latest day
+  again under a new run id while no daily run is going: `make airflow-cli ARGS="run pipeline
+  --date <latest day>"`.
+- **See the register:** `ls data/lake/state/chain_runs/*/`. Each record holds a run's id, day,
+  mode and when it registered. A regenerated lake (`generate backfill --overwrite`) starts a
+  register of its own. Like the rest of `state/`, the register only grows: deleting a record to
+  let an earlier run through brings back what the refusal prevents.
+- **"the chain's run register is kept per generator run, but … holds none"** (or two): the lake
+  needs exactly one generator run in `_runs/`, as `run pipeline` without `--date` does.
+- **"needs a local lake":** the register is local for now; Phase 4 keeps it in S3.
 
 ### End to end (T2.15; ADR-0037)
 `tests/e2e/test_pipeline.py` runs `generate backfill`, `run pipeline --mode bulk` and
@@ -1509,8 +1545,8 @@ warehouse keep the day before, and so does everyone who reads them (SPEC §12.1)
   `silver_ats` find the run finished ("already finished: nothing to do"), the gate checks the
   same partial snapshot, and the run fails again. It took 22 minutes: Airflow numbers a cleared
   task's tries after its earlier ones, and the backoff doubles with the try number, so each
-  retry waits the cap of 10 minutes. Once a later day's run has run, a whole-run clear of the
-  earlier day fails sooner, at `silver_ats` (A day through Airflow, above).
+  retry waits the cap of 10 minutes. Once a later day's run has started, a clear of the earlier
+  day is refused before it writes (A refused run, above).
 - **If the revision comes after the next day's run,** that run stops too, on S-HR-02 alone: the
   24th has 67% more rows than the partial 23rd. S-HR-04 passes, since nobody active on the 23rd
   is missing on the 24th. The first run after the revision lands publishes both days.
