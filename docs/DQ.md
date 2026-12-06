@@ -72,6 +72,7 @@ The checks in `config/dq/checks.yaml`: all of SPEC §12.2. S-JB-03 is reserved u
 | S-SCH-03 | silver | `silver.scheduling_events` | every enum holds a value its contracts allow | error | yes | [S-SCH-03](RUNBOOK.md#s-sch-03) |
 | S-SCH-04 | silver | `silver.scheduling_events` | event_ts lies within [sim_start - 1 d, newest arrival + 1 d] | error | yes | [S-SCH-04](RUNBOOK.md#s-sch-04) |
 | S-SCH-05 | silver | `silver.scheduling_events` | the newest arrival is within 26 h of the logical date's end | warn | no | [S-SCH-05](RUNBOOK.md#s-sch-05) |
+| S-SCH-06 | silver | `silver.scheduling_events` | at most half of any 6-hour window of sends arrived on the logical date over 24 h late, counted from 5 such lines | warn | no | [S-SCH-06](RUNBOOK.md#s-sch-06) |
 | S-JB-01 | silver | `silver.jobboard_events` | event_id is unique after dedupe | error | yes | [S-JB-01](RUNBOOK.md#s-jb-01) |
 | S-JB-02 | silver | `silver.jobboard_events` | the run quarantined at most 1% of the lines it read (a warning above 0.3%) | error | yes | [S-JB-02](RUNBOOK.md#s-jb-02) |
 | S-JB-04 | silver | `silver.jobboard_events` | event_ts_utc lies within [sim_start - 1 d, newest arrival + 1 d] | error | yes | [S-JB-04](RUNBOOK.md#s-jb-04) |

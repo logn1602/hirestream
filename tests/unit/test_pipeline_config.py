@@ -121,7 +121,7 @@ def test_the_dq_checks_load() -> None:
     config = load_pipeline_config("local", config_dir=REPO_CONFIG, environ={})
     specs = load_dq_checks(Path(__file__).parents[2] / config.dq_checks)
     assert {s.layer for s in specs} == {"silver", "gold", "warehouse"}
-    assert len({s.id for s in specs}) == 34  # all of SPEC §12.2
+    assert len({s.id for s in specs}) == 35  # all of SPEC §12.2
 
 
 GOOD_CHECK = """

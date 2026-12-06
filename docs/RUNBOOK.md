@@ -1167,6 +1167,22 @@ The newest scheduling arrival is within 26 h of the logical date's end (a warnin
   bronze is stale too, the stream stopped: the generator's live tail locally, Kinesis and
   Firehose in the cloud.
 
+### S-SCH-06
+No late burst: of the scheduling lines that arrived on the logical date over 24 h after they
+were sent, at most half of any 6-hour window of sends, counted from 5 such lines (a warning;
+T3.9, ADR-0056).
+- **Means:** lines sent within a few hours of each other arrived together, days later: the
+  scheduling service, or the stream between it and the lake, held them back. Ordinary lateness
+  scatters (3% of lines arrive an hour to a week late), so a window's late share stays low: at
+  most 0.058 at dev in a year, and tiny never has 5 late lines in one window. The observed value
+  is the largest share; the sample lists the windows by their last hour, with `left` the late
+  lines and `right` every line sent in the window that had arrived by the logical date's end.
+- **Do:** nothing to repair. Silver deduplicates the lines and files them by event date, so the
+  run rebuilt the days they belong to, and gold and the warehouse caught up on this run (Drills,
+  `late_burst`). Numbers already published for those days moved: interviews, feedback and the
+  pipeline's milestones. Tell whoever reads the WBR, and ask the scheduling service's owners
+  about the outage; repeated bursts mean the producer or the stream buffers too long.
+
 ### S-JB-01
 `event_id` is unique after dedupe in `silver.jobboard_events` (blocking). As S-SCH-01, with
 `--source jobboard`.

@@ -462,6 +462,7 @@ Checks are declared in `config/dq/checks.yaml`:
 | S-SCH-03 | Accepted values (event_type, interview_type, recommendation, reasons) | error / yes |
 | S-SCH-04, S-JB-04 | `event_ts` within [sim_start − 1 d, max arrival + 1 d] | error / yes |
 | S-SCH-05, S-JB-05 | Freshness: newest arrival within 26 h of the logical date | warn / no |
+| S-SCH-06 | Late burst: of the lines that arrived on the logical date over 24 h after they were sent, at most half of any 6-hour window of sends, counted from 5 such lines (ADR-0056) | warn / no |
 | S-JB-06 | Daily volume anomaly: warn at z > 3, fail at z > 4 | error / no |
 | S-JB-07 | Observed duplicate rate: warn > 3%, fail > 5% | error / no |
 | S-ATS-01 | Primary key unique per table | error / yes |
