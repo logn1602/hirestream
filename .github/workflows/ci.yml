@@ -225,7 +225,13 @@ jobs:
       - name: Check the warehouse against the ground truth
         if: steps.changed.outputs.run == 'true'
         run: make airflow-cli ARGS="metrics check-ground-truth"
-      # The backfill's summary and one per daily run, each with all 12 steps done.
+      # The last day the tail triggered, again under a run id of its own, later on that day: the
+      # run register admits a new run for the latest day (ADR-0054, ADR-0055).
+      - name: Run the last day again under a new run id
+        if: steps.changed.outputs.run == 'true'
+        run: make airflow-daily DATE=2025-04-05 RERUN=1
+      # The backfill's summary and one per daily run, each with all 12 steps done; the last day
+      # has two, its first run's and the rerun's.
       - name: Check every run's summary
         if: steps.changed.outputs.run == 'true'
         run: |
@@ -235,6 +241,7 @@ jobs:
             -e QUERY="$query" warehouse-db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "$QUERY"')
           echo "$found"
           [[ $(grep -c "^2025-0[34]-[0-9]*|daily-.*|success|12|12$" <<<"$found") -ge 3 ]]
+          [[ $(grep -c "^2025-04-05|daily-.*|success|12|12$" <<<"$found") -eq 2 ]]
           [[ $(grep -vc "|success|12|12$" <<<"$found") -eq 0 ]]
       # An empty HRIS export (ADR-0047) fails ingest_hris after its retries: the run must end
       # failed, its teardown still publishing a summary that says so (ADR-0048). The day after

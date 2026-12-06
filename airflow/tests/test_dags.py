@@ -223,6 +223,22 @@ class DayChain:
         self.assertEqual(first[run_id], again[run_id])
         self.assertNotEqual(first[run_id], other[run_id])
 
+    def test_a_run_later_on_the_day_runs_it_again_under_a_run_id_of_its_own(self) -> None:
+        # A rerun (ADR-0055): Airflow takes 06:12:33 as another logical date, the DAG as the
+        # same simulated day, so every task runs the same step under a run id of its own.
+        later = datetime(2025, 3, 31, 6, 12, 33, tzinfo=UTC)
+        for step in self.chain:
+            with self.subTest(step=step):
+                first = self.render(step, AIRFLOW_RUN)
+                again = self.render(step, "rerun__2025-03-31__20261206T061233Z", logical_date=later)
+                run_id = first.index("--run-id") + 1
+                self.assertEqual(first[run_id], self.ours)
+                self.assertTrue(again[run_id].startswith(f"{self.KIND}-20250331-"), again)
+                self.assertNotEqual(again[run_id], self.ours)
+                self.assertEqual(
+                    again[:run_id] + again[run_id + 1 :], first[:run_id] + first[run_id + 1 :]
+                )
+
     def test_every_task_runs_in_the_dags_mode_which_no_param_changes(self) -> None:
         self.assertEqual(len(self.dag.params), 0)
         for step in [*self.chain, SUMMARY]:

@@ -107,16 +107,18 @@ airflow-check: ## Run hirestream_check through the scheduler and wait for it (ne
 
 # A simulated day, as the DAG run's logical date (ADR-0046, ADR-0049): hirestream_daily runs it
 # incrementally; hirestream_backfill rebuilds the lake in bulk up to it, as a freshly generated
-# lake's first run. CLEAR=1 clears that day's run and waits for it to run again.
-airflow-daily: ## Run hirestream_daily for DATE, incrementally (CLEAR=1 to rerun it)
+# lake's first run. CLEAR=1 clears the day's latest run and waits for it to run again, under its
+# run id; RERUN=1 runs the day again under a run id of its own, later on the same day, which
+# reads what has landed since (ADR-0055). Either only for the latest day's run (ADR-0054).
+airflow-daily: ## Run hirestream_daily for DATE, incrementally (CLEAR=1 or RERUN=1 to run it again)
 	@test -n "$(DATE)" || { echo "make airflow-daily needs DATE=YYYY-MM-DD, a simulated day" >&2; exit 1; }
 	$(AIRFLOW) exec -T airflow-scheduler bash -s hirestream_daily --date $(DATE) --timeout 3600 \
-		$(if $(CLEAR),--clear) < airflow/run-dag.sh
+		$(if $(CLEAR),--clear) $(if $(RERUN),--rerun) < airflow/run-dag.sh
 
-airflow-backfill: ## Run hirestream_backfill: the lake in bulk up to DATE (CLEAR=1 to rerun it)
+airflow-backfill: ## Run hirestream_backfill: the lake in bulk up to DATE (CLEAR=1 or RERUN=1 to run it again)
 	@test -n "$(DATE)" || { echo "make airflow-backfill needs DATE=YYYY-MM-DD, a simulated day" >&2; exit 1; }
 	$(AIRFLOW) exec -T airflow-scheduler bash -s hirestream_backfill --date $(DATE) --timeout 3600 \
-		$(if $(CLEAR),--clear) < airflow/run-dag.sh
+		$(if $(CLEAR),--clear) $(if $(RERUN),--rerun) < airflow/run-dag.sh
 
 airflow-live-tail: ## Run hirestream_live_tail through DATE (PACE=seconds a day), then wait for the daily runs it triggers
 	@test -n "$(DATE)" || { echo "make airflow-live-tail needs DATE=YYYY-MM-DD, the last simulated day to land" >&2; exit 1; }

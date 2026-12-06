@@ -5,9 +5,13 @@
 #   docker compose ... exec -T airflow-scheduler bash -s <dag_id> [options] < airflow/run-dag.sh
 # Options:
 #   --date D      the run's logical date, D 00:00 UTC (the simulated day of hirestream_daily
-#                 and hirestream_backfill)
+#                 and hirestream_backfill), or later on D with --rerun
 #   --conf JSON   the run's params, as JSON
-#   --clear       instead of a new run, clear the run for --date and wait for it to run again
+#   --clear       instead of a new run, clear the latest run for --date's day and wait for it to
+#                 run again: only the latest run may run again (ADR-0054)
+#   --rerun       a new run for --date under a run id of its own: its logical date is the day at
+#                 the current time of day (UTC), which Airflow takes as another logical date and
+#                 the DAG as the same simulated day (ADR-0055)
 #   --unpause D   unpause DAG D too, first: a DAG whose runs this one triggers
 #   --then-wait D once the run succeeds, wait for DAG D's runs created since it was triggered
 #                 (the live tail's hirestream_daily runs), and fail unless every one succeeds
@@ -17,16 +21,17 @@
 # succeeds within the timeout.
 set -euo pipefail
 
-usage="usage: run-dag.sh <dag_id> [--date YYYY-MM-DD] [--conf JSON] [--clear] [--unpause D]"
-usage+=" [--then-wait D] [--logs] [--timeout S]"
+usage="usage: run-dag.sh <dag_id> [--date YYYY-MM-DD] [--conf JSON] [--clear | --rerun]"
+usage+=" [--unpause D] [--then-wait D] [--logs] [--timeout S]"
 dag="${1:?${usage}}"
 shift
-day="" conf="" clear=false timeout=900 then_wait="" show_logs=false unpause=()
+day="" conf="" clear=false rerun=false timeout=900 then_wait="" show_logs=false unpause=()
 while (($#)); do
   case "$1" in
     --date) day="${2:?${usage}}" && shift 2 ;;
     --conf) conf="${2:?${usage}}" && shift 2 ;;
     --clear) clear=true && shift ;;
+    --rerun) rerun=true && shift ;;
     --unpause) unpause+=("${2:?${usage}}") && shift 2 ;;
     --then-wait) then_wait="${2:?${usage}}" && shift 2 ;;
     --logs) show_logs=true && shift ;;
@@ -34,6 +39,11 @@ while (($#)); do
     *) echo "run-dag.sh: unknown option $1; ${usage}" >&2 && exit 2 ;;
   esac
 done
+
+if [[ "${rerun}" == true ]]; then
+  [[ -n "${day}" ]] || { echo "run-dag.sh: --rerun needs --date" >&2 && exit 2; }
+  [[ "${clear}" == false ]] || { echo "run-dag.sh: --clear or --rerun, not both" >&2 && exit 2; }
+fi
 
 runs() {
   airflow dags list-runs "${dag}" -o json 2>/dev/null
@@ -46,21 +56,28 @@ airflow dags unpause "${dag}" >/dev/null
 since=$(date -u +%Y-%m-%dT%H:%M:%S+00:00)
 if [[ "${clear}" == true ]]; then
   [[ -n "${day}" ]] || { echo "run-dag.sh: --clear needs --date" >&2 && exit 2; }
+  # list-runs puts the newest first, so this is the day's latest run, whatever its time of day.
   run_id=$(runs | python -c '
 import json, sys
 found = [r["run_id"] for r in json.load(sys.stdin) if r["logical_date"].startswith(sys.argv[1])]
 print(found[0] if found else "")
-' "${day}T00:00:00")
+' "${day}T")
   [[ -n "${run_id}" ]] || { echo "${dag}: no run for ${day} to clear" >&2 && exit 1; }
   airflow dags clear "${dag}" --run-id "${run_id}" --yes >/dev/null
   echo "${dag}: cleared ${run_id}"
 else
-  run_id="manual__$(date -u +%Y%m%dT%H%M%SZ)"
+  now=$(date -u +%Y%m%dT%H%M%SZ)
+  run_id="manual__${now}" at="00:00:00" again=""
+  if [[ "${rerun}" == true ]]; then
+    run_id="rerun__${day}__${now}" at="${now:9:2}:${now:11:2}:${now:13:2}"
+    [[ "${at}" != 00:00:00 ]] || at=00:00:01 # 00:00 is the day's first run
+    again=" again, at ${at} UTC: a run id of its own"
+  fi
   args=(--run-id "${run_id}")
-  if [[ -n "${day}" ]]; then args+=(--logical-date "${day}T00:00:00+00:00"); fi
+  if [[ -n "${day}" ]]; then args+=(--logical-date "${day}T${at}+00:00"); fi
   if [[ -n "${conf}" ]]; then args+=(--conf "${conf}"); fi
   airflow dags trigger "${dag}" "${args[@]}" >/dev/null
-  echo "${dag}: triggered ${run_id}${day:+ for ${day}}"
+  echo "${dag}: triggered ${run_id}${day:+ for ${day}}${again}"
 fi
 
 state=queued

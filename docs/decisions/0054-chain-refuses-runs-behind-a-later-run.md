@@ -102,12 +102,15 @@
 - **A rerun is safe only for the latest run, and now that is enforced.**
   - A retry or a clear of the latest run behaves as before.
   - A clear of anything earlier is refused, including one failed task of an earlier run.
-  - The way forward is the next run, or the latest day under a new run id (`run pipeline
-    --date <latest day>`; from Airflow in T3.8).
+  - The way forward is the next run, or the latest day under a new run id: from Airflow since
+    T3.8, `make airflow-daily DATE=<latest day> RERUN=1` (ADR-0055).
 - **A refused clear in Airflow still retries each task,** as every task does (SPEC §15).
   - The run ends failed once the retries are spent, and the teardown alerts then.
-  - The first task's log shows the refusal within seconds. Marking the run failed in the UI
+  - The first try's log shows the refusal within seconds. Marking the run failed in the UI
     stops it sooner.
+  - **Measured (T3.8),** through a local scheduler at tiny: a new run for an earlier day ended
+    failed in 278 s, and a clear of the backfill's run, whose tasks had run once, in 600 s. Each
+    sent one `RUN REFUSED` alert, and `ops.pipeline_runs` and the register were as before.
 - **On an existing lake the register starts empty.** Runs from before T3.7 aren't in it, so a
   clear of one of those is judged as a new run.
 - **`run pipeline` now needs** the pipeline config and a lake with one generator run, even with

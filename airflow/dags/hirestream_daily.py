@@ -5,7 +5,9 @@ task per step of that chain, each running `run pipeline --step <step>`, so the c
 the package. The DAG has no schedule, because the simulation's days aren't the calendar's: a run
 is triggered for a day (`make airflow-daily DATE=...`, or the UI with a logical date), and
 `hirestream_live_tail` triggers one for each day it lands (ADR-0053). Airflow allows one run per
-logical date, and a run triggered without one fails at once.
+logical date, and a run triggered without one fails at once. A run later on the same day is the
+same simulated day under a run id of its own: that is how a day runs again and reads what has
+landed since (`make airflow-daily DATE=... RERUN=1`, ADR-0055).
 
 - **Incremental only:** each silver source processes what is new since its last run, and gold
   what silver touched. A freshly generated lake can start from its first day, or be built in
@@ -13,6 +15,7 @@ logical date, and a run triggered without one fails at once.
 - **One run id** for every task of a run, `daily-<day>-<8 hex of the DAG run's id>`: the gates
   judge the silver runs that share it. Clearing the run reruns its tasks under the same id, so
   a silver or gold run that finished is skipped and a gate checks again under a new attempt.
+  Only the latest run may run again, by a clear or later on its day (ADR-0054).
 - **Order:** the four silver sources run side by side, the ATS's after its extract and the
   HRIS's after its landing check (ADR-0047). Each gate is upstream of every step after it, so a
   blocking failure stops the run there (SPEC §12.1).

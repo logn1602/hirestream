@@ -13,7 +13,9 @@ last day bronze holds (late deliveries land up to a week after `sim_end`), table
 
 - **One run id** for every task of a run, `backfill-<day>-<8 hex of the DAG run's id>`. Clearing
   the run reruns its tasks under the same id: silver and gold find their runs finished, the
-  gates check again, and the load replaces the warehouse's tables.
+  gates check again, and the load replaces the warehouse's tables. A run later on the same day
+  rebuilds from bronze again under a run id of its own (`make airflow-backfill DATE=...
+  RERUN=1`, ADR-0055), for the latest day only (ADR-0054).
 - **`publish_run_summary`** is the run's teardown, as in `hirestream_daily` (ADR-0048).
 """
 
