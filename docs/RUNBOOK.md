@@ -266,8 +266,8 @@ nothing it covers changed, it passes after its first step.
 ruleset once it merges. Adding a required check (`e2e-tiny` in T2.15, `airflow` in T3.2, `infra`
 in T4.1) follows the same path and needs Shubh's approval. A required job must report on every
 pull request: a job skipped by a workflow-level `paths` filter never does, and blocks the merge.
-So `equality-tiny`, which runs only after the merge (`equality.yml`, ADR-0050), is never a
-required check.
+So `equality-tiny` and `drills-tiny`, which run only after the merge (`equality.yml`,
+ADR-0050; `drills.yml`, ADR-0057), are never required checks.
 
 ## Pipeline runs
 
@@ -1417,8 +1417,27 @@ At most 15% of job board events come from suspected bots (a warning).
 An incident the generator injects (`--incident NAME`, SPEC §6.8), run through the daily chain to
 see what an operator would see and what the pipeline does about it (SPEC §19). Each drill is also
 a test in `tests/e2e/test_drills.py`: `make drills [PRESET=tiny|dev]`, with
-`HIRESTREAM_TEST_ATS_DSN` set as for `make e2e` (End to end, above). CI doesn't run them:
-`e2e-tiny`'s budget is 10 minutes (SPEC §17).
+`HIRESTREAM_TEST_ATS_DSN` set as for `make e2e` (End to end, above). Both take about 9 minutes
+at tiny on a laptop.
+
+- **In CI they run after the merge** (`.github/workflows/drills.yml`, T3.10, ADR-0057), at tiny:
+  on a push to main that changes what the drills run or read, every night at 06:41 UTC, and on
+  demand. They never run on a pull request, since with a runner's setup they don't fit
+  `e2e-tiny`'s 10 minutes (SPEC §17), and they are not a required check. The step stops itself
+  after 45 minutes, as a failure with an error line, as `equality.yml`'s does (Backfill, above).
+  - **Check a branch before its merge:** `make drills`, or `gh workflow run drills.yml --ref
+    <branch>`, then `gh run watch` on the run it starts.
+  - **Runs on main:** `gh run list --workflow drills.yml --branch main`. A failed run that
+    `docs/PROGRESS.md` doesn't name by its run id is the next task, ahead of the next unchecked
+    one (`/next-task` checks it with `equality`'s); the fix's PROGRESS row names every run it
+    answers. The suspects are the commits since the last run that passed.
+  - **A drill fails:** the step's log has the drill's summary line (for `late_burst` the days
+    each table differed and S-SCH-06's warnings, for `hris_partial_file` each run's gate) and
+    the assertion that failed. Run it on the laptop with `make drills`, and fix the pipeline,
+    never the comparison: a drill's lake without the incident is what the other must become.
+  - **The nightly stopped running:** GitHub disables a public repository's schedules after 60
+    days without activity. Re-enable the workflow in the Actions tab, or
+    `gh workflow enable drills.yml`.
 
 ### `late_burst` (T3.5)
 The scheduling service's events sent during six hours of one day arrive three days late (SPEC
