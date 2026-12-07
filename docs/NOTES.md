@@ -991,3 +991,24 @@ Entry template:
 - **Lesson:** a run's state is part of the DAG's contract. Test the failure path through the
   real scheduler, not only the wiring: the flag read as "fail the run if the summary fails",
   and did something else.
+
+## 2026-12-06: the dev drills ran out of heap when they shared a JVM (T3.10b)
+- **Symptom:** `make drills PRESET=dev`, run whole for the first time while timing T3.10's
+  workflow, failed after 20 minutes. `late_burst` passed; then `hris_partial_file`'s bulk build
+  for the day before the partial file stopped at `run gold --mode full` with
+  `java.lang.OutOfMemoryError: Java heap space`. Run alone, `hris_partial_file` passed at dev
+  (762 s), as it had in T3.6.
+- **Root cause:** the drills run every step in the pytest process, so a drill's runs share one
+  Spark session: one JVM with the default 1 GB heap. `make drills` ran both drills in one pytest
+  process, so the second drill's bulk gold, which builds every gold table at dev in one job,
+  started in a JVM that had run the first drill's two lakes (stage 9,561, task 208,596 by then).
+  The likely holder is Spark's status store, which keeps up to 1,000 stages and 100,000 tasks in
+  the driver's heap for the UI; I took no heap dump. Nothing had run both drills at dev in one
+  go: T3.5 and T3.6 each ran their own, and CI runs tiny. T3.9 added ten silver gates to
+  `late_burst` at dev, which may be what tipped it; I didn't run the commit before it to see.
+- **Fix:** `make drills` collects the drills and runs each in a pytest process of its own, then
+  fails if any failed; inside a drill the steps still share one session, as in `make equality`.
+  No heap raised (CLAUDE.md). Both passed at dev in 1,748 s (874 s and 872 s), and at tiny in 562 s.
+- **Lesson:** a test that shares a JVM across cases inherits the cases before it. Isolate by the
+  unit that has to fit, here a drill, and run a target whole at the largest preset it claims
+  before quoting its time.
