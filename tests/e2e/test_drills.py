@@ -7,7 +7,9 @@ without it is what the other must become once the incident is over. Both hold ba
 the incident on (ADR-0052) and are built in bulk for the day before it, as hirestream_backfill
 builds a lake. Then, one day at a time, the live tail lands the day in each, and the daily chain
 builds it and loads it into the lake's own warehouse, as hirestream_daily would. The chain's
-steps run in this process, as in `make equality`, so the runs share one Spark session.
+steps run in this process, as in `make equality`, so the runs share one Spark session. That
+session outlives a drill, so `make drills` runs each drill in a pytest process of its own: at
+dev, the second drill in the first one's JVM ran out of the default heap (T3.10b).
 
 - `late_burst` (T3.5): the scheduling events sent in six hours of one day arrive three days late
   (SPEC §6.8). Until the arrival day, the late lake's scheduling silver lacks events sent on the
