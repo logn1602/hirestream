@@ -50,11 +50,19 @@ equality: ## Bulk against day by day at tiny: the same tables (HIRESTREAM_TEST_A
 
 # The incident drills (SPEC §19, RUNBOOK "Drills"), each injected by the generator and run
 # through the daily chain: late_burst and hris_partial_file at tiny take about 9 minutes on a
-# laptop together, at dev about 35. CI runs them at tiny after the merge and every night
-# (drills.yml, ADR-0057).
+# laptop together, at dev about 29. Each drill runs in a pytest process of its own,
+# since a drill's steps share one Spark session: at dev, the second drill in the first one's
+# JVM ran out of the default heap (T3.10b). Every drill runs, and the target fails if one did.
+# CI runs them at tiny after the merge and every night (drills.yml, ADR-0057).
 drills: ## The incident drills at PRESET through the daily chain (HIRESTREAM_TEST_ATS_DSN)
 	@test -n "$$HIRESTREAM_TEST_ATS_DSN" || { echo "make drills needs HIRESTREAM_TEST_ATS_DSN, a Postgres it can create throwaway databases on (RUNBOOK: End to end)" >&2; exit 1; }
-	uv run pytest tests/e2e -m drill -k $(PRESET) -s -p no:cacheprovider
+	@set -f; found=$$(uv run pytest tests/e2e -m drill -k $(PRESET) --collect-only -q -p no:cacheprovider 2>&1); \
+	drills=$$(printf '%s\n' "$$found" | grep '^tests/.*::'); \
+	test -n "$$drills" || { printf '%s\n' "$$found" >&2; echo "make drills: no drill at PRESET=$(PRESET)" >&2; exit 1; }; \
+	failed=""; for drill in $$drills; do \
+		echo "make drills: $$drill"; uv run pytest "$$drill" -s -p no:cacheprovider || failed="$$failed $$drill"; \
+	done; \
+	test -z "$$failed" || { echo "make drills: failed:$$failed" >&2; exit 1; }
 
 # Metabase is the slow starter: ~1 min on a CI runner, ~4 min on a 4 GB WSL VM.
 up: .env ## Start the local stack and wait until every service is healthy

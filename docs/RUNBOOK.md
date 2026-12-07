@@ -1417,8 +1417,9 @@ At most 15% of job board events come from suspected bots (a warning).
 An incident the generator injects (`--incident NAME`, SPEC §6.8), run through the daily chain to
 see what an operator would see and what the pipeline does about it (SPEC §19). Each drill is also
 a test in `tests/e2e/test_drills.py`: `make drills [PRESET=tiny|dev]`, with
-`HIRESTREAM_TEST_ATS_DSN` set as for `make e2e` (End to end, above). Both take about 9 minutes
-at tiny on a laptop.
+`HIRESTREAM_TEST_ATS_DSN` set as for `make e2e` (End to end, above). It runs each drill in a
+pytest process of its own and fails at the end if one failed; a drill's steps share one Spark
+session (T3.10b). Both take about 9 minutes at tiny on a laptop, about 29 at dev.
 
 - **In CI they run after the merge** (`.github/workflows/drills.yml`, T3.10, ADR-0057), at tiny:
   on a push to main that changes what the drills run or read, every night at 06:41 UTC, and on
