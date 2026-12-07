@@ -553,6 +553,7 @@ Cost rules: every billable action goes through `hirestream cloud …`; a written
 ## 17. CI/CD
 - `ci.yml` (pull requests and pushes to main): `lint` (ruff check, ruff format --check, mypy); `test` (pytest `-m "not slow and not e2e"` with coverage on Java 17; ADR-0037); `e2e-tiny` (generator tiny → full local pipeline against a Postgres service container → DQ → ground-truth checks; budget ≤ 10 min); `secrets` (gitleaks); `infra` (`cdk synth`, from Phase 4).
 - `equality.yml` (ADR-0050): `equality-tiny`, bulk against day by day at `tiny` (§15), on a push to main that changes what builds the lake, nightly and on `workflow_dispatch`; never on a pull request, and not a required check.
+- `drills.yml` (ADR-0057): `drills-tiny`, the incident drills at `tiny` (§19), on a push to main that changes what they run or read, nightly and on `workflow_dispatch`; never on a pull request, and not a required check.
 - `deploy.yml` and `destroy.yml`: `workflow_dispatch` only; GitHub Environment `aws-demo` with Shubh as the required reviewer; `permissions: id-token: write, contents: read`; `aws-actions/configure-aws-credentials` with the OIDC role (ARN in a repository variable, not hard-coded).
 - `main` ruleset: require a pull request, require the status checks (lint, test, secrets, stack; add e2e-tiny in T2.15 and infra in T4.1), block force pushes and deletion, **0 required approvals** (a solo owner can't approve their own PR). Applied in T0.6 from `.github/rulesets/main.json` (see RUNBOOK → Branch protection).
 
@@ -582,7 +583,7 @@ Each experiment: hypothesis → one change → median and p90 before/after → p
 v1.0.0 needs at least four completed experiments with measured numbers.
 
 ## 19. Incident drills and COE
-- **Drills (Phase 3, documented in RUNBOOK)**: in `late_burst`, corrections flow through the reprocessing window and S-SCH-06 warns on the day they arrive (ADR-0056); in `hris_partial_file`, S-HR-02 and S-HR-04 trip the circuit breaker and nothing is published.
+- **Drills (Phase 3, documented in RUNBOOK; `drills.yml` runs them at `tiny`, §17)**: in `late_burst`, corrections flow through the reprocessing window and S-SCH-06 warns on the day they arrive (ADR-0056); in `hris_partial_file`, S-HR-02 and S-HR-04 trip the circuit breaker and nothing is published.
 - **COE-001 (Phase 5)**: run `silent_schema_break` at `dev` against the Phase 2 catalog. The renamed field parses as a *valid* event with `req_id = null`, so nothing is quarantined and the key-coverage checks pass (null is not the same as unresolved). The job-board funnel silently loses a day of attribution. Capture the impact, write `docs/coe/COE-001-silent-schema-break.md`, implement the action items (S-JB-03 null-rate check on `req_id` for req-bearing events; an unknown-field drift check against the contracts; a producer contract test), backfill the affected partitions, and show the metrics restored.
 - COE template: Summary · Impact (who, what, how long) · Timeline (UTC) · Detection · Root cause (5 Whys) · What went well / what didn't · Action items (owner, priority, status, PR) · Lessons · Appendix (queries, charts).
 

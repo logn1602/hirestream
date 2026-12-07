@@ -49,8 +49,9 @@ equality: ## Bulk against day by day at tiny: the same tables (HIRESTREAM_TEST_A
 	uv run pytest tests/e2e -m equality -s -p no:cacheprovider
 
 # The incident drills (SPEC §19, RUNBOOK "Drills"), each injected by the generator and run
-# through the daily chain: late_burst and hris_partial_file at tiny take about 7 minutes on a
-# laptop together, at dev about 35.
+# through the daily chain: late_burst and hris_partial_file at tiny take about 9 minutes on a
+# laptop together, at dev about 35. CI runs them at tiny after the merge and every night
+# (drills.yml, ADR-0057).
 drills: ## The incident drills at PRESET through the daily chain (HIRESTREAM_TEST_ATS_DSN)
 	@test -n "$$HIRESTREAM_TEST_ATS_DSN" || { echo "make drills needs HIRESTREAM_TEST_ATS_DSN, a Postgres it can create throwaway databases on (RUNBOOK: End to end)" >&2; exit 1; }
 	uv run pytest tests/e2e -m drill -k $(PRESET) -s -p no:cacheprovider

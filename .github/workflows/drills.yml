@@ -1,0 +1,91 @@
+name: drills
+
+# SPEC §19: the incident drills, each injected by the generator and run through the daily chain
+# beside a lake without it (tests/e2e/test_drills.py). Both take 9 minutes at tiny on a laptop,
+# so with a runner's setup they don't fit e2e-tiny's 10 minutes (SPEC §17): they run after the
+# merge and every night, never on a pull request, and they are not a required check (ADR-0057).
+# A failed run on main makes fixing it the next task, as for equality.yml (ADR-0050).
+on:
+  push:
+    branches: [main]
+    # What the drills run and read: the package but for the parts no drill runs (the dashboards,
+    # the doctor, the smoke run); unlike equality.yml, the gates and the warehouse count, since
+    # the drills judge the silver gate and compare the warehouses. The contracts, every config
+    # (the DQ catalog too), the SQL the generator and the load apply, the test and its helpers,
+    # the toolchain and this file. A "!" pattern drops what the patterns above it matched. A push
+    # that matches nothing starts no run.
+    paths:
+      - src/hirestream/**
+      - "!src/hirestream/dashboards/**"
+      - "!src/hirestream/doctor.py"
+      - "!src/hirestream/smoke.py"
+      - contracts/**
+      - config/**
+      - sql/**
+      - tests/e2e/test_drills.py
+      - tests/cli.py
+      - tests/pg.py
+      - tests/pii.py
+      - pyproject.toml
+      - uv.lock
+      - .python-version
+      - Makefile
+      - .github/workflows/drills.yml
+  # Every night on main's latest commit, whatever changed (ADR-0050's reasons). 06:41 UTC is off
+  # the hour, when GitHub delays scheduled runs the most, and apart from equality's 07:23.
+  schedule:
+    - cron: "41 6 * * *"
+  # On demand, on any branch: gh workflow run drills.yml --ref <branch>
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time per branch, none cancelled once it starts; a newer run waits and replaces
+# any older one still waiting.
+concurrency:
+  group: drills-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  drills-tiny:
+    runs-on: ubuntu-latest
+    # 9 minutes on the laptop. CI has run the slower tests 1.6 to 2.4 times as long (equality:
+    # 26 minutes against 42 to 62), so about 15 to 22 here. GitHub reports a job past
+    # timeout-minutes as cancelled, not failed, so the step stops itself first, as a failure,
+    # after 45 minutes; the job's 55 is a backstop.
+    timeout-minutes: 55
+    services:
+      postgres:
+        image: postgres:16.15
+        env:
+          POSTGRES_USER: hirestream
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hirestream_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U hirestream -d hirestream_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      HIRESTREAM_TEST_ATS_DSN: postgresql://hirestream:postgres@localhost:5432/hirestream_test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      # timeout signals make's whole process group (pytest and the JVM with it), then kills
+      # what's left two minutes later.
+      - name: make drills, stopped as a failure after 45 minutes
+        run: |
+          rc=0
+          timeout --kill-after=2m 45m make drills PRESET=tiny || rc=$?
+          if [[ $rc -eq 124 || $rc -eq 137 ]]; then
+            echo "::error::make drills ran past 45 minutes and was stopped"
+          fi
+          exit "$rc"

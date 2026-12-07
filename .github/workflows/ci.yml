@@ -99,7 +99,8 @@ jobs:
       - run: make e2e PRESET=tiny
 
   # Bulk against day by day at tiny (ADR-0049) takes 43 minutes, so it runs after the merge, in
-  # equality.yml, and never on a pull request (ADR-0050).
+  # equality.yml, and never on a pull request (ADR-0050). The incident drills (SPEC §19) don't
+  # fit e2e-tiny's 10 minutes either, so they run after the merge in drills.yml (ADR-0057).
 
   # Boots the local stack (docker/docker-compose.yml) and requires every healthcheck to pass.
   stack:

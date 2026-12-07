@@ -10,9 +10,10 @@ on:
     # What builds the lake's tables and what the test reads them with: the package but for the
     # parts that write none (the gates, the warehouse, the dashboards, the tools that only
     # report), with the two DQ modules the test reads every table through added back; the
-    # contracts; the generator's and the pipeline's config; the test and its helpers; the
-    # toolchain; this file. A "!" pattern drops what the patterns above it matched, and a plain
-    # pattern after it adds a path back. A push that matches nothing starts no run.
+    # contracts; the ATS source's schema, which the generator creates the ats-db with (ADR-0057);
+    # the generator's and the pipeline's config; the test and its helpers; the toolchain; this
+    # file. A "!" pattern drops what the patterns above it matched, and a plain pattern after it
+    # adds a path back. A push that matches nothing starts no run.
     paths:
       - src/hirestream/**
       - "!src/hirestream/dq/**"
@@ -24,6 +25,7 @@ on:
       - "!src/hirestream/doctor.py"
       - "!src/hirestream/smoke.py"
       - contracts/**
+      - sql/ats_source/**
       - config/generator/**
       - config/pipeline/**
       - tests/e2e/test_equality.py
