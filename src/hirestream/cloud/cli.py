@@ -209,7 +209,7 @@ def _submit(
     except CloudError as exc:
         _fail(f"cloud submit: {exc}")
     except KeyboardInterrupt:
-        typer.echo("cloud submit: interrupted; the job run was cancelled", err=True)
+        typer.echo("cloud submit: interrupted; a job run it had started is cancelled", err=True)
         raise typer.Exit(code=130) from None
     typer.echo(result.stdout, nl=False)
     typer.echo(result.stderr, nl=False, err=True)
