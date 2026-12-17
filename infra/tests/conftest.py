@@ -1,0 +1,74 @@
+"""One synth of the whole app per test session; each test reads a stack's template."""
+
+import json
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from typing import Any
+
+import aws_cdk as cdk
+import pytest
+from aws_cdk.assertions import Template
+from aws_cdk.cx_api import CloudAssembly
+
+from infra.app import build
+
+STACKS = (
+    "HirestreamGithubOidc",
+    "HirestreamLake",
+    "HirestreamStreaming",
+    "HirestreamCompute",
+    "HirestreamWarehouse",
+    "HirestreamMonitoring",
+)
+
+
+@pytest.fixture(scope="session")
+def assembly(tmp_path_factory: pytest.TempPathFactory) -> CloudAssembly:
+    outdir = tmp_path_factory.mktemp("cdk.out")
+    return build(cdk.App(outdir=str(outdir))).synth()
+
+
+@pytest.fixture(scope="session")
+def templates(assembly: CloudAssembly) -> dict[str, dict[str, Any]]:
+    return {name: assembly.get_stack_by_name(name).template for name in STACKS}
+
+
+@pytest.fixture(scope="session")
+def manifest(assembly: CloudAssembly) -> dict[str, Any]:
+    found: dict[str, Any] = json.loads((Path(assembly.directory) / "manifest.json").read_text())
+    return found
+
+
+def template(templates: Mapping[str, dict[str, Any]], stack: str) -> Template:
+    return Template.from_json(templates[stack])
+
+
+def resources(found: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
+    """The properties of each resource `Template.find_resources` returned."""
+    for resource in found.values():
+        yield resource.get("Properties", {})
+
+
+def statements(templates: Mapping[str, dict[str, Any]], stack: str) -> list[dict[str, Any]]:
+    """Every statement of every identity policy in a stack."""
+    policies = template(templates, stack).find_resources("AWS::IAM::Policy")
+    return [s for p in resources(policies) for s in p["PolicyDocument"]["Statement"]]
+
+
+def as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else [value]
+
+
+def joined(value: Any) -> str:
+    """A resource ARN as text, with each CloudFormation token written as {Ref} or {Fn}."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict) and "Fn::Join" in value:
+        return "".join(joined(part) for part in value["Fn::Join"][1])
+    if isinstance(value, dict) and "Ref" in value:
+        return "{" + str(value["Ref"]) + "}"
+    if isinstance(value, dict) and "Fn::GetAtt" in value:
+        return "{" + ".".join(value["Fn::GetAtt"]) + "}"
+    if isinstance(value, dict) and "Fn::ImportValue" in value:
+        return "{import}"
+    return json.dumps(value)
