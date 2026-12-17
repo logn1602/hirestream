@@ -78,3 +78,12 @@ def test_no_lake_no_plan(fake_aws: None, tmp_path: Path) -> None:
         upload.plan(s3, BUCKET, tmp_path / "missing")
     with pytest.raises(CloudError, match="cannot list s3://nobody-bucket/bronze/"):
         upload.plan(s3, "nobody-bucket", tmp_path)
+
+
+def test_a_failed_put_stops_the_upload(fake_aws: None, local_lake: Path) -> None:
+    s3 = boto3.client("s3", region_name="us-east-1")
+    found = upload.plan(s3, BUCKET, local_lake)
+    lines: list[str] = []
+    with pytest.raises(CloudError, match=r"cannot upload bronze/.*NoSuchBucket.*; sent 0 before"):
+        upload.upload(s3, "nobody-bucket", found, replace=False, echo=lines.append)
+    assert lines == []  # bronze never finished, so the commit records were never sent

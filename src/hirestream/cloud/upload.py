@@ -8,14 +8,15 @@ Spark jobs on EMR read them from S3. What is copied: `bronze/`, the generator's 
 Nothing is read back. The bucket refuses bronze reads to anyone but the pipeline's roles, the
 admin user included, and that refusal covers HEAD requests. So an object already there is
 recognized by listing: an object put in one part under SSE-S3 has its MD5 as its ETag. Each file
-goes up in one PUT, which keeps that true. An object that differs from the local file is
-refused, not replaced, unless asked: bronze is append-only.
+goes up in one PUT, which keeps that true, eight at a time within a prefix. An object that
+differs from the local file is refused, not replaced, unless asked: bronze is append-only.
 """
 
 from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
 
 PREFIXES: Final = ("bronze/", "_runs/", "state/ats_watermarks/")  # in upload order
+THREADS: Final = 8  # a dev lake's bronze is about 17,500 small files; boto3 clients are threadsafe
 MAX_PUT_BYTES: Final = 5 * 2**30  # one PUT's limit; past it S3's ETag is no longer an MD5
 
 
@@ -81,17 +83,26 @@ def upload(
             "overwrites them"
         )
     sent = 0
-    for prefix in PREFIXES:
-        for key, path in [*found.new, *found.different]:
-            if not key.startswith(prefix):
-                continue
-            try:
-                s3.put_object(Bucket=bucket, Key=key, Body=path.read_bytes())
-            except (ClientError, BotoCoreError) as exc:
-                raise CloudError(f"cannot upload {key}: {exc}; sent {sent} before it") from exc
-            sent += 1
+    files = [*found.new, *found.different]
+    for prefix in PREFIXES:  # each prefix finishes before the next starts
+        batch = [(key, path) for key, path in files if key.startswith(prefix)]
+        with ThreadPoolExecutor(max_workers=THREADS) as pool:
+            futures = {pool.submit(_put, s3, bucket, key, path): key for key, path in batch}
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except (ClientError, BotoCoreError) as exc:
+                    for other in futures:
+                        other.cancel()
+                    key = futures[future]
+                    raise CloudError(f"cannot upload {key}: {exc}; sent {sent} before") from exc
+                sent += 1
         echo(f"{prefix}: done")
     return sent
+
+
+def _put(s3: S3Client, bucket: str, key: str, path: Path) -> None:
+    s3.put_object(Bucket=bucket, Key=key, Body=path.read_bytes())
 
 
 def _etags(s3: S3Client, bucket: str, prefix: str) -> dict[str, str]:
