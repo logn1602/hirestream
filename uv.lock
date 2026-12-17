@@ -158,8 +158,20 @@ wheels = [
 ]
 
 [package.optional-dependencies]
+cloudformation = [
+    { name = "mypy-boto3-cloudformation" },
+]
+emr-serverless = [
+    { name = "mypy-boto3-emr-serverless" },
+]
 kinesis = [
     { name = "mypy-boto3-kinesis" },
+]
+s3 = [
+    { name = "mypy-boto3-s3" },
+]
+ssm = [
+    { name = "mypy-boto3-ssm" },
 ]
 
 [[package]]
@@ -446,9 +458,9 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "boto3-stubs", extra = ["kinesis"] },
+    { name = "boto3-stubs", extra = ["cloudformation", "emr-serverless", "kinesis", "s3", "ssm"] },
     { name = "jsonschema" },
-    { name = "moto" },
+    { name = "moto", extra = ["s3", "ssm"] },
     { name = "mypy" },
     { name = "pre-commit" },
     { name = "pytest" },
@@ -481,9 +493,9 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "boto3-stubs", extras = ["kinesis"], specifier = ">=1.43.108" },
+    { name = "boto3-stubs", extras = ["cloudformation", "emr-serverless", "kinesis", "s3", "ssm"], specifier = ">=1.43.108" },
     { name = "jsonschema", specifier = ">=4.26.0" },
-    { name = "moto", extras = ["kinesis"], specifier = ">=5.2.3" },
+    { name = "moto", extras = ["kinesis", "s3", "ssm"], specifier = ">=5.2.3" },
     { name = "mypy", specifier = ">=2.3.1" },
     { name = "pre-commit", specifier = ">=4.6.2" },
     { name = "pytest", specifier = ">=9.1.1" },
@@ -664,6 +676,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/58/80/ee7ace7a49bd525455497fa2ff198111877d6f93b908b657adeb2cf057a4/moto-5.2.3-py3-none-any.whl", hash = "sha256:5ec31b3cdbb383a19d46030157bd82aaaa7a9cc5f564200f995663d347bd4728", size = 6780972, upload-time = "2026-08-22T18:45:55.719Z" },
 ]
 
+[package.optional-dependencies]
+s3 = [
+    { name = "py-partiql-parser" },
+    { name = "pyyaml" },
+]
+ssm = [
+    { name = "pyyaml" },
+]
+
 [[package]]
 name = "mypy"
 version = "2.3.1"
@@ -687,6 +708,30 @@ wheels = [
 ]
 
 [[package]]
+name = "mypy-boto3-cloudformation"
+version = "1.43.110"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/0b/55/686017e42c03780cf78a3b9765a366c1b9ed11e79e24f5f4851d4978124b/mypy_boto3_cloudformation-1.43.110.tar.gz", hash = "sha256:838313a3e25a50fcf969160c4dbebc0bc51407173ffdea163c3444bf533448bd", size = 61709, upload-time = "2026-10-08T22:26:11.924Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b9/df/d152af80007f4eb7980524b3f3872bb656d9eca605d32098a6d427eb2597/mypy_boto3_cloudformation-1.43.110-py3-none-any.whl", hash = "sha256:4d7cc0cf34b3ab6ad02befcf214ce484e1f44224dba0389e769269492c6c312f", size = 72600, upload-time = "2026-10-08T22:26:07.954Z" },
+]
+
+[[package]]
+name = "mypy-boto3-emr-serverless"
+version = "1.43.110"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/37/0c/d04469a5f32a6101acf93dd8af33e52ed3596a884d8c1e273f696a8ef596/mypy_boto3_emr_serverless-1.43.110.tar.gz", hash = "sha256:3015103830df27dd01399d6976524d1cdb13cbfc494f05a0e0fafc38d584fe85", size = 21762, upload-time = "2026-10-08T22:26:18.151Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4c/52/ab257ec49f3ecb2b4a9ea580df621a7a3e68b301db522293216a0ab3c1bb/mypy_boto3_emr_serverless-1.43.110-py3-none-any.whl", hash = "sha256:4b284234e9017bcbe27ddf64d4a1b1524ec9028c6386ae842a26dac0a47be8fb", size = 30175, upload-time = "2026-10-08T22:26:16.671Z" },
+]
+
+[[package]]
 name = "mypy-boto3-kinesis"
 version = "1.43.101"
 source = { registry = "https://pypi.org/simple" }
@@ -696,6 +741,30 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/8a/02/177c85bb2422acceb6866085c98f183a001f7571807b030d4328ca305d03/mypy_boto3_kinesis-1.43.101.tar.gz", hash = "sha256:c53332f7544e5653698c0c2d067fe4948aa1b8b5073a50fd3291c6b174965df5", size = 32226, upload-time = "2026-09-23T20:24:30.999Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/96/65/4c96e74fd77f73b088b1558d6609d4ad1d6656304443009c9dc234a2cc7c/mypy_boto3_kinesis-1.43.101-py3-none-any.whl", hash = "sha256:f3d977de52e1f8aa0cfd862ea58059bade0c7ec2a1230636dcbaa87538a95dbc", size = 38188, upload-time = "2026-09-23T20:24:27.533Z" },
+]
+
+[[package]]
+name = "mypy-boto3-s3"
+version = "1.43.106"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/46/db/e3922d6c62365c1098da97d9a775e78c66827df5cba11619a7d2a11cdae4/mypy_boto3_s3-1.43.106.tar.gz", hash = "sha256:731195f15830699a36e29d3c8abb2918bccd3587eb2edcb233f8046967893279", size = 79447, upload-time = "2026-09-30T22:44:48.472Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b8/4a/52419b5496215ab52c6c257134c1ac0da25c1ca5d802f133424d02a43686/mypy_boto3_s3-1.43.106-py3-none-any.whl", hash = "sha256:e233d04dbcf3925522dff4346e75c37344ec3d1cbb82337e5eed2af263847668", size = 86791, upload-time = "2026-09-30T22:44:46.139Z" },
+]
+
+[[package]]
+name = "mypy-boto3-ssm"
+version = "1.43.126"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/75/74/7a4b536330c3e7541e26bd5de6149f21142bd7c3342f1c45363906e57d91/mypy_boto3_ssm-1.43.126.tar.gz", hash = "sha256:57b95fc78393bcc4ee26628101e9e492e0aa5f174fe1a4563372ba8c46b6984c", size = 98677, upload-time = "2026-11-06T23:29:26.251Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/97/85/6b6e99c68557985f654a92f5527bc95fff6ea1f58cb1bd3e74c02b117474/mypy_boto3_ssm-1.43.126-py3-none-any.whl", hash = "sha256:a711d62f511a7fd7ee2fd5cb0f8ca4bffd4b1ffeb25caff7958f8565b1566f74", size = 100345, upload-time = "2026-11-06T23:29:23.768Z" },
 ]
 
 [[package]]
@@ -855,6 +924,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/6b/8e/8c9fe7e32fdf9c386f83d59610cc819a25dadb874b5920f2d0ef7d35f46d/publication-0.0.3.tar.gz", hash = "sha256:68416a0de76dddcdd2930d1c8ef853a743cc96c82416c4e4d3b5d901c6276dc4", size = 5484, upload-time = "2019-01-15T07:52:23.914Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f8/d3/6308debad7afcdb3ea5f50b4b3d852f41eb566a311fbcb4da23755a28155/publication-0.0.3-py2.py3-none-any.whl", hash = "sha256:0248885351febc11d8a1098d5c8e3ab2dabcf3e8c0c96db1e17ecd12b53afbe6", size = 7687, upload-time = "2019-01-15T07:52:22.151Z" },
+]
+
+[[package]]
+name = "py-partiql-parser"
+version = "0.6.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/56/7a/a0f6bda783eb4df8e3dfd55973a1ac6d368a89178c300e1b5b91cd181e5e/py_partiql_parser-0.6.3.tar.gz", hash = "sha256:09cecf916ce6e3da2c050f0cb6106166de42c33d34a078ec2eb19377ea70389a", size = 17456, upload-time = "2025-10-18T13:56:13.441Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c9/33/a7cbfccc39056a5cf8126b7aab4c8bafbedd4f0ca68ae40ecb627a2d2cd3/py_partiql_parser-0.6.3-py2.py3-none-any.whl", hash = "sha256:deb0769c3346179d2f590dcbde556f708cdb929059fb654bad75f4cf6e07f582", size = 23752, upload-time = "2025-10-18T13:56:12.256Z" },
 ]
 
 [[package]]
