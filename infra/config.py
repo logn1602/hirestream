@@ -33,5 +33,27 @@ LAKE_EXPIRY_DAYS: Final = 30
 
 EMR_IDLE_STOP_MINUTES: Final = 15
 
+EMR_ACCOUNT_VCPU_QUOTA: Final = 16
+"""Service Quotas L-D05C8A75, "Max concurrent vCPUs per account", read on 2026-12-17 (the
+default). The application's cap may not exceed it (ADR-0003 G9); raising it is Shubh's call."""
+EMR_MAX_VCPU: Final = 16
+EMR_MAX_MEMORY_GB: Final = 64
+EMR_MAX_DISK_GB: Final = 200
+"""The cap on everything the application runs at once: about $0.97 an hour on ARM64 at most."""
+
 REDSHIFT_BASE_RPU: Final = 4
 REDSHIFT_MAX_RPU: Final = 8
+REDSHIFT_DAILY_RPU_HOURS: Final = 5
+"""Past this, the workgroup refuses queries until the next UTC day: $1.88 at $0.375 an RPU-hour,
+above T4.4's stop point (1.5 times its 3 RPU-hour estimate) and every other session's need."""
+
+BUDGET_TOTAL_USD: Final = 15
+BUDGET_START: Final = "2026-12-01"
+BUDGET_END: Final = "2027-05-31"
+"""Shubh's budget for Phases 4 and 5 (2026-12-07): a custom period, which AWS deletes after its
+end date. It alerts on actual spend; forecasts need weeks of history this account doesn't have."""
+BUDGET_ALERT_PERCENTS: Final = (50, 80, 100)
+
+DAILY_TRIPWIRE_USD: Final = 1
+"""A day's spend above this alerts the next day: expected on a session day, and on any other day
+a sign that something was left running."""

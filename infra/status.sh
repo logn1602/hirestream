@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# What HireStream has in the AWS account, and whether a cloud session left anything behind
+# (ADR-0059). Read-only: list, describe and get calls, none of them billed. Every 12-digit
+# account id is masked. Exits 1 when a session's stacks or resources remain, 2 when it can't
+# sign in. Usage: infra/status.sh [profile]   (default: $AWS_PROFILE, else hirestream)
+set -uo pipefail
+
+PROFILE="${1:-${AWS_PROFILE:-hirestream}}"
+HOME_REGION=us-east-1
+PERSISTENT="HirestreamMonitoring HirestreamGithubOidc CDKToolkit"
+SESSION="HirestreamLake HirestreamStreaming HirestreamCompute HirestreamWarehouse"
+STACK_TAG="Tags[?Key=='aws:cloudformation:stack-name'].Value | [0]"
+
+errors=$(mktemp)
+unchecked=$(mktemp)
+trap 'rm -f "$errors" "$unchecked"' EXIT
+mask() { sed -E 's/[0-9]{12}/<account>/g'; }
+# A call's output; on an error, nothing, and the error is noted as a place not checked. Calls run
+# in subshells, so the notes go to a file.
+call() {
+  if ! aws --profile "$PROFILE" "$@" 2>"$errors"; then
+    local what="$*"
+    echo "${what%% --query*}: $(tail -1 "$errors")" | mask >>"$unchecked"
+  fi
+}
+
+account=$(aws --profile "$PROFILE" sts get-caller-identity --query Account --output text \
+  2>/dev/null) || {
+  echo "not signed in: aws login --profile $PROFILE"
+  exit 2
+}
+left=()
+
+echo "== identity"
+call sts get-caller-identity --query Arn --output text | mask
+
+echo "== budgets: limit and actual spend so far (credits excluded)"
+call budgets describe-budgets --account-id "$account" --output text \
+  --query 'Budgets[].[BudgetName,TimeUnit,BudgetLimit.Amount,CalculatedSpend.ActualSpend.Amount]'
+
+echo "== stacks in $HOME_REGION"
+stacks=$(call cloudformation list-stacks --region "$HOME_REGION" --output text \
+  --query "StackSummaries[?StackStatus!='DELETE_COMPLETE'].[StackName,StackStatus]")
+echo "${stacks:-none}" | mask
+for name in $SESSION; do
+  if grep -qw "$name" <<<"$stacks"; then left+=("$HOME_REGION stack $name"); fi
+done
+
+regions=$(call ec2 describe-regions --region "$HOME_REGION" --query 'Regions[].RegionName' \
+  --output text)
+echo "== each enabled Region: tagged project=hirestream outside the persistent stacks"
+echo "   ($PERSISTENT), and the services a session runs"
+for region in $regions; do
+  found=()
+  # CloudFormation tags what it makes with its stack's name; the persistent stacks' are expected.
+  tagged=$(call resourcegroupstaggingapi get-resources --region "$region" \
+    --tag-filters Key=project,Values=hirestream --output text \
+    --query "ResourceTagMappingList[].[ResourceARN, $STACK_TAG]")
+  while IFS=$'\t' read -r arn stack; do
+    [ -z "$arn" ] && continue
+    case " $PERSISTENT " in *" $stack "*) continue ;; esac
+    case "$arn" in arn:aws:budgets::*) continue ;; esac
+    found+=("tagged: $arn ($stack)")
+  done <<<"$tagged"
+  for service in \
+    "emr-serverless list-applications --query applications[?state!='TERMINATED'].[name,state]" \
+    "redshift-serverless list-workgroups --query workgroups[].[workgroupName,status]" \
+    "redshift-serverless list-namespaces --query namespaces[].[namespaceName,status]" \
+    "redshift-serverless list-snapshots --query snapshots[].snapshotName" \
+    "kinesis list-streams --query StreamNames" \
+    "firehose list-delivery-streams --query DeliveryStreamNames" \
+    "ec2 describe-nat-gateways --query NatGateways[?State!='deleted'].NatGatewayId" \
+    "ec2 describe-addresses --query Addresses[].PublicIp" \
+    "ec2 describe-vpc-endpoints --query VpcEndpoints[].VpcEndpointId" \
+    "secretsmanager list-secrets --query SecretList[].Name"; do
+    # shellcheck disable=SC2086  # each entry is split into its words on purpose
+    out=$(call --region "$region" $service --output text)
+    if [ -n "$out" ] && [ "$out" != "None" ]; then found+=("${service%% --query*}: $out"); fi
+  done
+  # Log groups a Lambda made at run time outlive their stack; they cost cents a year, so they are
+  # listed, not counted.
+  logs=$(call logs describe-log-groups --region "$region" \
+    --log-group-name-prefix /aws/lambda/Hirestream --query 'logGroups[].logGroupName' --output text)
+  if [ -n "$logs" ] && [ "$logs" != "None" ]; then echo "-- $region: log groups to sweep: $logs"; fi
+  if [ ${#found[@]} -gt 0 ]; then
+    echo "-- $region"
+    for line in "${found[@]}"; do
+      echo "   $line" | mask
+      left+=("$region $line")
+    done
+  fi
+done
+
+if [ -s "$unchecked" ]; then
+  count=$(wc -l <"$unchecked" | tr -d ' ')
+  echo "== not checked ($count): an error, often a service a Region doesn't offer"
+  sed 's/^/   /' "$unchecked"
+fi
+if [ ${#left[@]} -gt 0 ]; then
+  echo "== LEFT BEHIND (${#left[@]}): make cloud-destroy, then check again"
+  exit 1
+fi
+echo "== nothing of a session left; what stays: $PERSISTENT, free while idle"

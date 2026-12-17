@@ -47,7 +47,8 @@ Created in T0.2; keep this list current as targets are added.
 - `make airflow-live-tail DATE=D [PACE=seconds] [CLEAR=1]`: run `hirestream_live_tail`, which lands a held-back lake's days up to D (one a minute; `PACE=0` back to back) and triggers `hirestream_daily` for each landed day through Airflow's REST API, signed in as `.env`'s admin, and after the window's end for each day its late lines arrive on; it waits for the tail and every daily run it triggered and exits 1 if any failed. Phase 3's exit: `generate backfill --hold-back-days 14`, `make airflow-backfill` for the last landed day, then this (ADR-0053; RUNBOOK "The live tail through Airflow")
 - `uv run [--env-file .env] hirestream doctor [--databases]`: checks Java 17, the pyspark pin, the files beside the package (`HIRESTREAM_HOME` in an installed image), the lake root, a Spark job with a Python worker, and the two databases; exits 1 on any failure (ADR-0044)
 - `make infra`: the CDK app (`infra/`, SPEC §16): strict mypy, the stack tests, then `cdk synth` of the six stacks through the pinned CLI (`CDK_VERSION`, needs Node); no AWS credentials, no lookups, no AWS calls; CI's required `infra` job (ADR-0058)
-- `make cloud-*`: billable; see the guardrails below
+- `make cloud-*`: billable, each one asks Shubh first (see the guardrails below; ADR-0059, COST.md): `make cloud-bootstrap` (once: `CDKToolkit`), `make cloud-guardrails [ALERT_EMAIL=...]` (`HirestreamMonitoring`: the budgets, the alert topic; the address only the first time, never echoed), `make cloud-deploy STACKS="HirestreamLake HirestreamCompute"` (refuses until the budgets are up; deploys what the named stacks need), `make cloud-destroy [STACKS=...]` (a session's four stacks, then `aws-status`). Monitoring, GithubOidc and `CDKToolkit` stay between sessions
+- `make aws-status` (`infra/status.sh`): read-only, list, describe and get calls only, none billed: the budgets' spend, the stacks, and in every Region what a session left behind (tagged `project=hirestream` outside the persistent stacks, EMR, Redshift, streams, NAT, endpoints, secrets, snapshots); account ids masked; exits 1 if anything is left; about 2.5 minutes
 
 ## Session protocol (every task)
 1. Verify identity: `git var GIT_AUTHOR_IDENT` must show `logn1602 <90748064+logn1602@users.noreply.github.com>`, and `gh auth status` must show `logn1602`. If not, stop and tell Shubh.
@@ -84,7 +85,7 @@ Shubh's working mode since 2026-12-01, for every session. These override anythin
 ## Cloud and cost guardrails (hard rules)
 - Every billable operation goes through `hirestream cloud …` or `make cloud-*`. Before running one (or any `cdk deploy`, `cdk destroy`, or `aws` command that creates or changes resources), state what it will create, the expected cost, and the teardown step, then wait for explicit approval.
 - Never create IAM access keys. Use the profile `hirestream`: an IAM user with MFA, signed in with `aws login` (short-lived credentials; ADR-0058). Never print, log, or commit credentials or account IDs.
-- After every cloud session, list resources tagged `project=hirestream` and remind Shubh to run `make cloud-destroy`.
+- After every cloud session, list resources tagged `project=hirestream` (`make aws-status`) and remind Shubh to run `make cloud-destroy`.
 
 ## Code standards
 - `src/` layout, type hints everywhere, mypy clean, ruff (line length 100).

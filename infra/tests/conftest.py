@@ -55,10 +55,18 @@ def resources(found: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
         yield resource.get("Properties", {})
 
 
-def statements(templates: Mapping[str, dict[str, Any]], stack: str) -> list[dict[str, Any]]:
-    """Every statement of every identity policy in a stack."""
+def statements(
+    templates: Mapping[str, dict[str, Any]], stack: str, *, role: str = ""
+) -> list[dict[str, Any]]:
+    """Every statement of every identity policy in a stack, or of those attached to the roles
+    whose logical ids start with `role`."""
     policies = template(templates, stack).find_resources("AWS::IAM::Policy")
-    return [s for p in resources(policies) for s in p["PolicyDocument"]["Statement"]]
+    return [
+        s
+        for p in resources(policies)
+        if not role or any(r.get("Ref", "").startswith(role) for r in p.get("Roles", []))
+        for s in p["PolicyDocument"]["Statement"]
+    ]
 
 
 def as_list(value: Any) -> list[Any]:

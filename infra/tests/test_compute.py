@@ -3,7 +3,14 @@
 from typing import Any
 
 from hirestream.versions import EMR_RELEASE_LABEL
-from infra.config import EMR_IDLE_STOP_MINUTES, PIPELINE_ROLE_PREFIX
+from infra.config import (
+    EMR_ACCOUNT_VCPU_QUOTA,
+    EMR_IDLE_STOP_MINUTES,
+    EMR_MAX_DISK_GB,
+    EMR_MAX_MEMORY_GB,
+    EMR_MAX_VCPU,
+    PIPELINE_ROLE_PREFIX,
+)
 from infra.stacks.compute import READ_WRITE_PREFIXES
 from infra.tests.conftest import as_list, joined, resources, statements, template
 
@@ -58,3 +65,16 @@ def test_job_role_has_no_wildcard_actions(templates: dict[str, dict[str, Any]]) 
     for statement in statements(templates, STACK):
         assert "*" not in as_list(statement["Action"])
         assert "s3:*" not in as_list(statement["Action"])
+
+
+def test_capacity_stays_within_the_account_vcpu_quota(
+    templates: dict[str, dict[str, Any]],
+) -> None:
+    found = template(templates, STACK).find_resources("AWS::EMRServerless::Application")
+    (properties,) = resources(found)
+    assert properties["MaximumCapacity"] == {
+        "Cpu": f"{EMR_MAX_VCPU} vCPU",
+        "Memory": f"{EMR_MAX_MEMORY_GB} GB",
+        "Disk": f"{EMR_MAX_DISK_GB} GB",
+    }
+    assert EMR_MAX_VCPU <= EMR_ACCOUNT_VCPU_QUOTA  # ADR-0003 G9: a job above it would fail

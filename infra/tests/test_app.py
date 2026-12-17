@@ -63,10 +63,15 @@ def test_tagged_resources_carry_project_owner_and_env(
     assert seen == BILLABLE_TYPES
 
 
-def test_no_nat_internet_gateway_or_elastic_ip(templates: dict[str, dict[str, Any]]) -> None:
-    banned = {"AWS::EC2::NatGateway", "AWS::EC2::InternetGateway", "AWS::EC2::EIP"}
-    for template in templates.values():
-        assert not banned & {r["Type"] for r in template["Resources"].values()}
+def test_nothing_that_bills_by_the_hour_while_idle(templates: dict[str, dict[str, Any]]) -> None:
+    # NAT gateways, Elastic IPs and interface endpoints bill every hour they exist; a
+    # customer-managed KMS key bills every month (COST.md, ADR-0059).
+    banned = {"AWS::EC2::NatGateway", "AWS::EC2::InternetGateway", "AWS::EC2::EIP", "AWS::KMS::Key"}
+    for name, template in templates.items():
+        resources = template["Resources"].values()
+        assert not banned & {r["Type"] for r in resources}, name
+        endpoints = [r for r in resources if r["Type"] == "AWS::EC2::VPCEndpoint"]
+        assert all(e["Properties"]["VpcEndpointType"] == "Gateway" for e in endpoints), name
 
 
 def test_templates_hold_no_account_id_or_email(templates: dict[str, dict[str, Any]]) -> None:
