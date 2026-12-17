@@ -28,6 +28,10 @@ STREAMS: Final = {
 }
 """Bronze folder (`hirestream.generator.sinks.SOURCE_DIRS`) to its Kinesis stream (SPEC §16)."""
 
+PII_SALT_PARAMETER: Final = "/hirestream/pii-salt"
+"""The SSM SecureString `make cloud-salt` writes (`hirestream.cloud.salt.PARAMETER`). CDK never
+creates it, so its value never reaches a template; it only grants the job role read access."""
+
 LAKE_EXPIRING_PREFIXES: Final = ("bronze/", "quarantine/")
 LAKE_EXPIRY_DAYS: Final = 30
 

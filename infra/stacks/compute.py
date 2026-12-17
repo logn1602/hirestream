@@ -14,6 +14,7 @@ from infra.config import (
     EMR_MAX_DISK_GB,
     EMR_MAX_MEMORY_GB,
     EMR_MAX_VCPU,
+    PII_SALT_PARAMETER,
     PIPELINE_ROLE_PREFIX,
 )
 
@@ -82,6 +83,23 @@ class ComputeStack(cdk.Stack):
             lake_bucket.grant_read_write(self.job_role, prefix)
         artifacts_bucket.grant_read(self.job_role, "jobs/*")
         artifacts_bucket.grant_put(self.job_role, "emr-logs/*")
+        # The salt the ATS and HRIS jobs hash emails with (ADR-0060). `make cloud-salt` writes it
+        # outside CloudFormation, so its value is in no template. The AWS-managed aws/ssm key
+        # lets any principal of the account that may read the parameter decrypt it through SSM,
+        # so no KMS grant is needed.
+        self.job_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="ReadThePiiSalt",
+                actions=["ssm:GetParameter"],
+                resources=[
+                    self.format_arn(
+                        service="ssm",
+                        resource="parameter",
+                        resource_name=PII_SALT_PARAMETER.lstrip("/"),
+                    )
+                ],
+            )
+        )
 
         cdk.CfnOutput(self, "ApplicationId", value=application.attr_application_id)
         cdk.CfnOutput(self, "JobRoleArn", value=self.job_role.role_arn)
