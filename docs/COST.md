@@ -4,12 +4,59 @@ Cloud cost: a written estimate before the first deploy (T4.2), then the actual c
 session from Cost Explorer, logged the next day. Rules: `CLAUDE.md` → Cloud and cost guardrails.
 
 ## Guardrails
-<!-- Budget and alerts, Redshift usage limit, EMR max capacity (≤ account vCPU quota, ADR-0003 G9)
-and auto-stop, S3 lifecycle, tags. -->
+All of them are in place before anything billable is deployed (ADR-0059). Budgets are alarms: billing
+data lags by hours. The brakes that act at once are the Redshift limit and the EMR cap.
+
+| Guardrail | Setting | What it stops | Where |
+|---|---|---|---|
+| Total budget `hirestream-total` | $15 from 2026-12-01 to 2027-05-31 (custom period; AWS deletes it after), actual spend, credits and refunds excluded; alerts at 50, 80 and 100% ($7.50, $12, $15) to the topic and the address | Phases 4 and 5 drifting past Shubh's ceiling; T5.3 counts against it too | `infra/stacks/monitoring.py` |
+| Daily tripwire `hirestream-daily-tripwire` | $1 a day, actual spend, credits excluded; AWS judges the previous full day | Something left running: expected on a session day, a leak on any other | `infra/stacks/monitoring.py` |
+| Redshift Serverless usage limit | 5 RPU-hours a day, breach action `deactivate` (no user queries until the next UTC day); 4 RPU base, 8 at most | Redshift past $1.88 a day | `infra/stacks/warehouse.py` |
+| EMR Serverless maximum capacity | 16 vCPU, 64 GB, 200 GB of disk: the account's vCPU quota (L-D05C8A75); auto-stop after 15 idle minutes; no pre-initialized capacity; a timeout per job (T4.3) | Spark past about $0.97 an hour; billing while idle | `infra/stacks/compute.py` |
+| S3 lifecycle | `bronze/` and `quarantine/` expire after 30 days; incomplete uploads after 1 | Storage growing between sessions | `infra/stacks/lake.py` |
+| Tags | `project=hirestream`, `owner=logn1602`, `env=demo` on every resource that takes tags, budgets included; a stack test fails on a billable type without them. Activate `project` as a cost allocation tag in the Billing console once (free; it counts from that day) | Spend no one can attribute | `infra/app.py`, `test_app.py` |
+| No NAT gateway, internet gateway, Elastic IP, interface endpoint or customer-managed KMS key | A stack test fails on any of them | Hourly charges that never stop | `test_app.py` |
+| Teardown | `make cloud-destroy` removes a session's stacks (Lake, Streaming, Compute, Warehouse) and then runs `make aws-status`, which exits 1 if anything of a session is left in any Region. HirestreamMonitoring, HirestreamGithubOidc and `CDKToolkit` stay, free while idle | A forgotten deployment: about $0.75 a day, $0.72 of it Kinesis | `Makefile`, `infra/status.sh` |
+| Approval and the stop rule | Every `make cloud-*` target asks Shubh first, with what it creates or removes, the cost and the teardown. A session that reaches 1.5 times its estimate stops and is re-planned with him | Surprises | `CLAUDE.md` |
+
+The worst a guardrail lets through: an hour of EMR at the cap ($0.97) plus a day of Redshift at the
+limit ($1.88) plus a forgotten stream for a day ($0.72) is $3.57, below the $15 total.
 
 ## Estimate (T4.2)
-| Service | Driver | Assumption | Estimated cost (USD) |
+Prices for us-east-1, from AWS's Price List API on 2026-12-07:
+
+| Service | Price |
+|---|---|
+| EMR Serverless, ARM64 | $0.042094 per vCPU-hour + $0.004628 per GB-hour, per second with a minute's minimum per worker |
+| Redshift Serverless | $0.375 per RPU-hour ($1.50 an hour at 4 RPU), per second with a 60 s minimum, nothing while idle; storage $0.024 per GB-month |
+| Kinesis Data Streams, provisioned | $0.015 per shard-hour, 24 h retention included |
+| Firehose | $0.029 per GB, each record rounded up to 5 KB |
+| S3 | $0.023 per GB-month, $0.005 per 1,000 PUT or LIST requests, $0.0004 per 1,000 GETs |
+| Secrets Manager | $0.40 per secret-month, prorated (Redshift's managed admin password) |
+| Budgets without actions, SNS email, EventBridge rules on AWS events, IAM and OIDC, the S3 gateway endpoint, CloudFormation | Free |
+| Cost Explorer API | $0.01 per request: read the actual cost in the console instead |
+
+Assumptions: each EMR job runs a 2 vCPU / 8 GB driver and two 4 vCPU / 16 GB executors, about $0.01
+per billed minute, and a run of the daily chain is 7 Spark jobs. The dev lake is 191 MB of bronze
+(17.5k files), 447 MB of silver and 179 MB of gold.
+
+| Task | What is billed | Estimate (USD) | Stop and re-plan at (USD) |
 |---|---|---|---|
+| T4.1 | Nothing (synth only) | 0 | |
+| T4.2 | `cdk bootstrap`, HirestreamMonitoring (the topic, the rule, the budgets) | 0 | |
+| T4.3 | About 20 tiny debug jobs, a tiny run and a dev bulk run on EMR, S3 | 1.00 | 1.50 |
+| T4.4 | About 45 active minutes at 4 RPU; gold uploaded from the local lake, so no EMR | 1.10 | 1.65 |
+| T4.5 | Deploy and destroy twice, idle | 0.05 | |
+| T4.6 | The dev demo, one session of about 5 hours | 3.65 | 5.45 |
+| **Phase 4** | | **about 5.80** (3.90 to 8.50) | |
+
+T4.6: the bulk EMR run $0.21; the Redshift load, checks and metrics $0.48; three live-tail days
+$0.72; seven drain-day runs, one for each later day that late lines arrive on, $1.68 (whether to keep
+them is Shubh's call; without them T4.6 is about $2.00); Kinesis and Firehose $0.16; S3 and the rest
+$0.40.
+
+Not counted: EMR Serverless Flex (executors at 60% off, later starts), tried in T4.3, would cut EMR
+by about 45%.
 
 ## Actual cost per session
 | Date | Session | Duration | Services | Actual (USD) | Estimate (USD) | Notes |

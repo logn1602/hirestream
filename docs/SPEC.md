@@ -103,7 +103,7 @@ Verified in T0.4; the Spark, Java, and Python pins are decided in ADR-0002. Othe
 | IaC | AWS CDK v2 (Python) + CDK CLI (Node 22 LTS) | No context lookups, so CI can synth without credentials |
 | Python libraries | numpy, faker, orjson, pydantic v2, typer, pyyaml, jsonschema, boto3, psycopg 3, pyarrow | pydantic and typer only outside Spark jobs |
 | Quality tooling | pytest, pytest-cov, moto, ruff, mypy, pre-commit, gitleaks | Coverage ≥ 85% (gate from T2.15) |
-| AWS region | us-east-1 | Profile `hirestream` (IAM Identity Center) |
+| AWS region | us-east-1 | Profile `hirestream` (`aws login` as an IAM user, ADR-0058) |
 
 ## 4. Repository layout
 ```
@@ -544,11 +544,11 @@ Every resource is tagged `project=hirestream`, `owner=logn1602`, `env=demo`. `Re
 | `HirestreamGithubOidc` | GitHub OIDC provider + a deploy role trusted only for `repo:logn1602/hirestream:environment:aws-demo`, allowed to assume the CDK bootstrap roles. Deployed once from the laptop |
 | `HirestreamLake` | Lake bucket (block public access, SSE-S3, TLS-only policy; lifecycle expires `bronze/` and `quarantine/` after 30 days; bronze readable only by pipeline roles) and an artifacts bucket |
 | `HirestreamStreaming` | Kinesis Data Streams `hirestream-interview-events` and `hirestream-jobboard-events` (provisioned, 1 shard, 24 h retention). A Firehose per stream into `bronze/<source>/yyyy=!{timestamp:yyyy}/mm=!{timestamp:MM}/dd=!{timestamp:dd}/hh=!{timestamp:HH}/`, error prefix using `!{firehose:error-output-type}`, GZIP, buffering 64 MiB / 300 s |
-| `HirestreamCompute` | EMR Serverless Spark application (release from ADR-0002; ARM64 if the release supports it; auto-start; auto-stop after 15 min idle; maximum-capacity cap such as 32 vCPU / 128 GB; no pre-initialized capacity) and its job execution role |
-| `HirestreamWarehouse` | Minimal VPC (isolated subnets in 3 AZs, an S3 gateway endpoint, no NAT); Redshift Serverless namespace + workgroup (not publicly accessible, minimum base capacity, managed admin password); a **usage limit** on RPU-hours whose breach action stops user queries; an IAM role for `COPY` from `gold/` |
-| `HirestreamMonitoring` | SNS topic + email subscription (address passed at deploy time, never committed); AWS Budgets budget (default $20/month, alerts at 50/80/100%); EventBridge rule routing EMR Serverless job failures to SNS |
+| `HirestreamCompute` | EMR Serverless Spark application (release from ADR-0002; ARM64 if the release supports it; auto-start; auto-stop after 15 min idle; maximum capacity at or below the account's vCPU quota, 16 vCPU / 64 GB by default (ADR-0059); no pre-initialized capacity) and its job execution role |
+| `HirestreamWarehouse` | Minimal VPC (isolated subnets in 3 AZs, an S3 gateway endpoint, no NAT); Redshift Serverless namespace + workgroup (not publicly accessible, minimum base capacity, managed admin password); a **usage limit** on RPU-hours whose breach action stops user queries (5 a day, ADR-0059); an IAM role for `COPY` from `gold/` |
+| `HirestreamMonitoring` | SNS topic + email subscription (address passed at deploy time, never committed); two AWS Budgets cost budgets, credits excluded: $15 over a custom period alerting at 50/80/100%, and a $1/day tripwire (ADR-0059); EventBridge rule routing EMR Serverless job failures to SNS |
 
-Cost rules: every billable action goes through `hirestream cloud …`; a written estimate in COST.md precedes the first deploy; every cloud session ends with destroy, and the actual cost from Cost Explorer is logged the next day.
+Cost rules: every billable action goes through `hirestream cloud …` or `make cloud-*`; a written estimate in COST.md precedes the first deploy; every cloud session ends with destroying its stacks (`make cloud-destroy`) and a check that nothing of it remains (`make aws-status`), and the actual cost from Cost Explorer is logged the next day. `HirestreamMonitoring` and `HirestreamGithubOidc` stay deployed between sessions, so the tripwire can see what a session left running (ADR-0059).
 
 ## 17. CI/CD
 - `ci.yml` (pull requests and pushes to main): `lint` (ruff check, ruff format --check, mypy); `test` (pytest `-m "not slow and not e2e"` with coverage on Java 17; ADR-0037); `e2e-tiny` (generator tiny → full local pipeline against a Postgres service container → DQ → ground-truth checks; budget ≤ 10 min); `secrets` (gitleaks); `infra` (`cdk synth`, from Phase 4).
