@@ -9,6 +9,7 @@ PROFILE="${1:-${AWS_PROFILE:-hirestream}}"
 HOME_REGION=us-east-1
 PERSISTENT="HirestreamMonitoring HirestreamGithubOidc CDKToolkit"
 SESSION="HirestreamLake HirestreamStreaming HirestreamCompute HirestreamWarehouse"
+STACK_TAG="Tags[?Key=='aws:cloudformation:stack-name'].Value | [0]"
 
 errors=$(mktemp)
 unchecked=$(mktemp)
@@ -23,7 +24,8 @@ call() {
   fi
 }
 
-account=$(aws --profile "$PROFILE" sts get-caller-identity --query Account --output text 2>/dev/null) || {
+account=$(aws --profile "$PROFILE" sts get-caller-identity --query Account --output text \
+  2>/dev/null) || {
   echo "not signed in: aws login --profile $PROFILE"
   exit 2
 }
@@ -53,7 +55,7 @@ for region in $regions; do
   # CloudFormation tags what it makes with its stack's name; the persistent stacks' are expected.
   tagged=$(call resourcegroupstaggingapi get-resources --region "$region" \
     --tag-filters Key=project,Values=hirestream --output text \
-    --query "ResourceTagMappingList[].[ResourceARN, Tags[?Key=='aws:cloudformation:stack-name'].Value | [0]]")
+    --query "ResourceTagMappingList[].[ResourceARN, $STACK_TAG]")
   while IFS=$'\t' read -r arn stack; do
     [ -z "$arn" ] && continue
     case " $PERSISTENT " in *" $stack "*) continue ;; esac
@@ -64,6 +66,7 @@ for region in $regions; do
     "emr-serverless list-applications --query applications[?state!='TERMINATED'].[name,state]" \
     "redshift-serverless list-workgroups --query workgroups[].[workgroupName,status]" \
     "redshift-serverless list-namespaces --query namespaces[].[namespaceName,status]" \
+    "redshift-serverless list-snapshots --query snapshots[].snapshotName" \
     "kinesis list-streams --query StreamNames" \
     "firehose list-delivery-streams --query DeliveryStreamNames" \
     "ec2 describe-nat-gateways --query NatGateways[?State!='deleted'].NatGatewayId" \
@@ -74,6 +77,11 @@ for region in $regions; do
     out=$(call --region "$region" $service --output text)
     if [ -n "$out" ] && [ "$out" != "None" ]; then found+=("${service%% --query*}: $out"); fi
   done
+  # Log groups a Lambda made at run time outlive their stack; they cost cents a year, so they are
+  # listed, not counted.
+  logs=$(call logs describe-log-groups --region "$region" \
+    --log-group-name-prefix /aws/lambda/Hirestream --query 'logGroups[].logGroupName' --output text)
+  if [ -n "$logs" ] && [ "$logs" != "None" ]; then echo "-- $region: log groups to sweep: $logs"; fi
   if [ ${#found[@]} -gt 0 ]; then
     echo "-- $region"
     for line in "${found[@]}"; do
@@ -84,7 +92,8 @@ for region in $regions; do
 done
 
 if [ -s "$unchecked" ]; then
-  echo "== not checked ($(wc -l <"$unchecked" | tr -d ' ')): an error, often a service a Region doesn't offer"
+  count=$(wc -l <"$unchecked" | tr -d ' ')
+  echo "== not checked ($count): an error, often a service a Region doesn't offer"
   sed 's/^/   /' "$unchecked"
 fi
 if [ ${#left[@]} -gt 0 ]; then
