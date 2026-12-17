@@ -12,7 +12,7 @@ data lags by hours. The brakes that act at once are the Redshift limit and the E
 | Total budget `hirestream-total` | $15 from 2026-12-01 to 2027-05-31 (custom period; AWS deletes it after), actual spend, credits and refunds excluded; alerts at 50, 80 and 100% ($7.50, $12, $15) to the topic and the address | Phases 4 and 5 drifting past Shubh's ceiling; T5.3 counts against it too | `infra/stacks/monitoring.py` |
 | Daily tripwire `hirestream-daily-tripwire` | $1 a day, actual spend, credits excluded; AWS judges the previous full day | Something left running: expected on a session day, a leak on any other | `infra/stacks/monitoring.py` |
 | Redshift Serverless usage limit | 5 RPU-hours a day, breach action `deactivate` (no user queries until the next UTC day); 4 RPU base, 8 at most | Redshift past $1.88 a day | `infra/stacks/warehouse.py` |
-| EMR Serverless maximum capacity | 16 vCPU, 64 GB, 200 GB of disk: the account's vCPU quota (L-D05C8A75); auto-stop after 15 idle minutes; no pre-initialized capacity; a timeout per job (T4.3) | Spark past about $0.97 an hour; billing while idle | `infra/stacks/compute.py` |
+| EMR Serverless maximum capacity | 16 vCPU, 64 GB, 200 GB of disk: the account's vCPU quota (L-D05C8A75); auto-stop after 15 idle minutes; no pre-initialized capacity; each job stopped by EMR after 60 minutes and cancelled by `cloud submit` when it stops waiting (ADR-0060) | Spark past about $0.97 an hour; billing while idle | `infra/stacks/compute.py` |
 | S3 lifecycle | `bronze/` and `quarantine/` expire after 30 days; incomplete uploads after 1 | Storage growing between sessions | `infra/stacks/lake.py` |
 | Tags | `project=hirestream`, `owner=logn1602`, `env=demo` on every resource that takes tags, budgets included; a stack test fails on a billable type without them. Activate `project` as a cost allocation tag in the Billing console once (free; it counts from that day) | Spend no one can attribute | `infra/app.py`, `test_app.py` |
 | No NAT gateway, internet gateway, Elastic IP, interface endpoint or customer-managed KMS key | A stack test fails on any of them | Hourly charges that never stop | `test_app.py` |
@@ -44,7 +44,8 @@ per billed minute, and a run of the daily chain is 7 Spark jobs. The dev lake is
 |---|---|---|---|
 | T4.1 | Nothing (synth only) | 0 | |
 | T4.2 | `cdk bootstrap`, HirestreamMonitoring (the topic, the rule, the budgets) | 0 | |
-| T4.3 | About 20 tiny debug jobs, a tiny run and a dev bulk run on EMR, S3 | 1.00 | 1.50 |
+| T4.3 | Nothing (code only; the salt parameter, when written, is free) | 0 | |
+| T4.3b | About 20 tiny debug jobs, a tiny run and a dev bulk run on EMR, S3 | 1.00 | 1.50 |
 | T4.4 | About 45 active minutes at 4 RPU; gold uploaded from the local lake, so no EMR | 1.10 | 1.65 |
 | T4.5 | Deploy and destroy twice, idle | 0.05 | |
 | T4.6 | The dev demo, one session of about 5 hours | 3.65 | 5.45 |
@@ -54,7 +55,7 @@ T4.6: the bulk EMR run $0.21; the Redshift load, checks and metrics $0.48; three
 $0.72; seven drain-day runs, one for each later day that late lines arrive on, $1.68 (kept, Shubh's call on 2026-12-17; without them T4.6 would be about $2.00); Kinesis and Firehose $0.16; S3 and the rest
 $0.40.
 
-Not counted: EMR Serverless Flex (executors at 60% off, later starts), tried in T4.3, would cut EMR
+Not counted: EMR Serverless Flex (executors at 60% off, later starts), tried in T4.3b, would cut EMR
 by about 45%.
 
 ## Actual cost per session
