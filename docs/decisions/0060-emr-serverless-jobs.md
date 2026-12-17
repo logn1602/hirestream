@@ -65,10 +65,11 @@ deny refuses `s3:GetObject`, which S3 also requires for a HEAD request.
    it failed the test), and the job role's statement is the app's only SSM or KMS permission.
 6. **Submit and wait.** `cloud submit silver|gold|dq` reads the buckets, the application and the
    role from the stacks' outputs (refusing a stack that isn't deployed), and sizes the job from
-   `config/pipeline/cloud.yaml`: a 2-vCPU, 7 GB driver and up to three 4-vCPU, 14 GB executors,
-   14 vCPU and, with EMR's memory overhead, 56 GB, inside the application's 16 vCPU and 64 GB
-   (`tests/unit/cloud/test_sizing.py`), and 48 shuffle partitions, four waves on 12 executor
-   cores. It passes the whole Spark configuration: `--py-files`, `LAUNCH_CONFS`, the driver's
+   `config/pipeline/cloud.yaml`: a 2-vCPU, 7 GB driver and up to two 4-vCPU, 14 GB executors,
+   10 vCPU and, with EMR's memory overhead, 40 GB: the job COST.md's estimate prices, inside the
+   application's 16 vCPU and 64 GB (`tests/unit/cloud/test_sizing.py`), and 32 shuffle
+   partitions, four waves on 8 executor cores. A third executor is a change to `cloud.yaml` and
+   to the estimate, if T4.3b's runs ask for it. It passes the whole Spark configuration: `--py-files`, `LAUNCH_CONFS`, the driver's
    `TZ`, the sizing, the log location. EMR stops a run after 60 minutes
    (`executionTimeoutMinutes`); the laptop polls with pauses from 5 to 30 seconds, stops waiting
    10 minutes later, and cancels the run then, on Ctrl-C, or when it can't read the run's state.

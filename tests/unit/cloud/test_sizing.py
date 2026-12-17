@@ -31,7 +31,7 @@ def test_a_job_at_full_size_fits_the_applications_cap() -> None:
     assert emr is not None
     vcpu = emr.driver_cores + emr.max_executors * emr.executor_cores
     memory = worker_gb(emr.driver_memory) + emr.max_executors * worker_gb(emr.executor_memory)
-    assert (vcpu, memory) == (14, 56)
+    assert (vcpu, memory) == (10, 40)  # COST.md's estimate prices this job
     assert vcpu <= EMR_MAX_VCPU and memory <= EMR_MAX_MEMORY_GB
     for cores, gb in (
         (emr.driver_cores, emr.driver_memory),

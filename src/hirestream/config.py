@@ -55,15 +55,15 @@ class SparkConfig(_Strict):
 
 
 class EmrConfig(_Strict):
-    """What a job asks EMR Serverless for (ADR-0060). The defaults fit the application's cap,
-    16 vCPU and 64 GB (ADR-0059): a 2-vCPU driver and three 4-vCPU executors, 14 vCPU and,
-    with EMR's memory overhead, 56 GB."""
+    """What a job asks EMR Serverless for (ADR-0060): COST.md's job, a 2-vCPU driver and two
+    4-vCPU executors, 10 vCPU and, with EMR's memory overhead, 40 GB, inside the application's
+    cap of 16 vCPU and 64 GB (ADR-0059)."""
 
     driver_cores: PositiveInt = 2
     driver_memory: StrictStr = "7g"
     executor_cores: PositiveInt = 4
     executor_memory: StrictStr = "14g"
-    max_executors: PositiveInt = 3
+    max_executors: PositiveInt = 2
     timeout_minutes: PositiveInt = 60  # EMR cancels a run that takes longer
 
 

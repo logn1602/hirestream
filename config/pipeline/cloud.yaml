@@ -7,12 +7,12 @@ listing_window_hours: 48
 interviewer_weekly_soft_cap: 4
 dq_checks: config/dq/checks.yaml
 spark:
-  shuffle_partitions: 48 # four waves on the executors' 12 vCPU (ADR-0060)
+  shuffle_partitions: 32 # four waves on the executors' 8 vCPU (ADR-0060)
   conf: {}
-emr: # inside the application's cap, 16 vCPU and 64 GB (ADR-0059); a test checks the sum
+emr: # COST.md's job: 10 vCPU and 40 GB, inside the 16 vCPU / 64 GB cap; a test checks the sum
   driver_cores: 2
   driver_memory: 7g # 8 GB with EMR's overhead
   executor_cores: 4
   executor_memory: 14g # 16 GB with EMR's overhead
-  max_executors: 3
+  max_executors: 2
   timeout_minutes: 60

@@ -56,14 +56,14 @@ def test_submit_silver_sends_a_spec_that_names_the_salt(
     assert dict(spec.args) == {"source": "ats", "mode": "incremental", "window_hours": 48}
     assert spec.lake_root == "s3a://hirestream-lake-test"
     assert spec.as_of == "2025-03-03T00:00:00Z"
-    assert spec.shuffle_partitions == 48
+    assert spec.shuffle_partitions == 32
     assert spec.pii_salt_parameter == "/hirestream/pii-salt"
     assert re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-silver-ats-[0-9a-f]{4}", spec.run_id)
     package, sizing = call["args"]
-    assert package.name.startswith("hirestream-") and sizing == emr.Sizing(2, "7g", 4, "14g", 3, 60)
+    assert package.name.startswith("hirestream-") and sizing == emr.Sizing(2, "7g", 4, "14g", 2, 60)
     out = plain(result.output)
     assert "on EMR Serverless application 00app as role hirestream-pipeline-emr" in out
-    assert "driver 2 vCPU 7g, up to 3 executors of 4 vCPU 14g; EMR stops it after 60 min" in out
+    assert "driver 2 vCPU 7g, up to 2 executors of 4 vCPU 14g; EMR stops it after 60 min" in out
     assert "driver says hi" in out and "driver warns" in out
     assert "job run jr1: SUCCESS; billed 0.123 vCPU-hours, 0.500 GB-hours" in out
     assert TEST_SALT not in result.output
