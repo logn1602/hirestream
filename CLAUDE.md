@@ -46,6 +46,7 @@ Created in T0.2; keep this list current as targets are added.
 - `make airflow-backfill DATE=D [CLEAR=1|RERUN=1]`: run `hirestream_backfill`, the chain in bulk for simulated day D, through the scheduler and wait: how a freshly generated lake is built (give its `sim_end`); `make airflow-daily DATE=D [CLEAR=1|RERUN=1]`: run `hirestream_daily`, the chain incrementally for day D (no schedule: a run processes the day of its logical date; `CLEAR=1` clears D's latest run and runs it again under its run id; `RERUN=1` runs D again later on the same day under a new run id, which reads what has landed since; either only for the latest day; ADR-0049, ADR-0054, ADR-0055). `make airflow-cli ARGS="..."` runs `hirestream ARGS` in the scheduler, as a task does (ADR-0046; RUNBOOK "A day through Airflow")
 - `make airflow-live-tail DATE=D [PACE=seconds] [CLEAR=1]`: run `hirestream_live_tail`, which lands a held-back lake's days up to D (one a minute; `PACE=0` back to back) and triggers `hirestream_daily` for each landed day through Airflow's REST API, signed in as `.env`'s admin, and after the window's end for each day its late lines arrive on; it waits for the tail and every daily run it triggered and exits 1 if any failed. Phase 3's exit: `generate backfill --hold-back-days 14`, `make airflow-backfill` for the last landed day, then this (ADR-0053; RUNBOOK "The live tail through Airflow")
 - `uv run [--env-file .env] hirestream doctor [--databases]`: checks Java 17, the pyspark pin, the files beside the package (`HIRESTREAM_HOME` in an installed image), the lake root, a Spark job with a Python worker, and the two databases; exits 1 on any failure (ADR-0044)
+- `make infra`: the CDK app (`infra/`, SPEC §16): strict mypy, the stack tests, then `cdk synth` of the six stacks through the pinned CLI (`CDK_VERSION`, needs Node); no AWS credentials, no lookups, no AWS calls; CI's required `infra` job (ADR-0058)
 - `make cloud-*`: billable; see the guardrails below
 
 ## Session protocol (every task)
@@ -82,7 +83,7 @@ Shubh's working mode since 2026-12-01, for every session. These override anythin
 
 ## Cloud and cost guardrails (hard rules)
 - Every billable operation goes through `hirestream cloud …` or `make cloud-*`. Before running one (or any `cdk deploy`, `cdk destroy`, or `aws` command that creates or changes resources), state what it will create, the expected cost, and the teardown step, then wait for explicit approval.
-- Never create IAM access keys. Use the AWS SSO profile `hirestream`. Never print, log, or commit credentials or account IDs.
+- Never create IAM access keys. Use the profile `hirestream`: an IAM user with MFA, signed in with `aws login` (short-lived credentials; ADR-0058). Never print, log, or commit credentials or account IDs.
 - After every cloud session, list resources tagged `project=hirestream` and remind Shubh to run `make cloud-destroy`.
 
 ## Code standards

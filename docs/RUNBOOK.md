@@ -249,9 +249,9 @@ files, the same ats-db rows, the same ground truth.
 ## Branch protection
 `main` is protected by the repository ruleset `protect-main`, versioned in
 `.github/rulesets/main.json`: pull request required (0 approvals, merge commits only), required
-checks `lint`, `test`, `secrets`, `stack`, `e2e-tiny` (from T2.15) and `airflow` (from T3.2) from
-GitHub Actions, no force pushes, no deletion, no bypass actors. `airflow` always reports: when
-nothing it covers changed, it passes after its first step.
+checks `lint`, `test`, `secrets`, `stack`, `e2e-tiny` (from T2.15), `airflow` (from T3.2) and
+`infra` (from T4.1) from GitHub Actions, no force pushes, no deletion, no bypass actors. `airflow`
+always reports: when nothing it covers changed, it passes after its first step.
 
 - **Show what applies to main:** `gh api repos/logn1602/hirestream/rules/branches/main`
 - **Find the ruleset id:** `gh api repos/logn1602/hirestream/rulesets --jq '.[] | "\(.id) \(.name)"'`
