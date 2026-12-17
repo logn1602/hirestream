@@ -58,6 +58,11 @@ for region in $regions; do
     --query "ResourceTagMappingList[].[ResourceARN, $STACK_TAG]")
   while IFS=$'\t' read -r arn stack; do
     [ -z "$arn" ] && continue
+    # A stack tagged as a whole (`cdk bootstrap --tags` tags CDKToolkit) is listed by its own ARN,
+    # which carries no stack-name tag: take the name from the ARN.
+    case "$arn" in
+      arn:aws:cloudformation:*:stack/*) stack=${arn#*:stack/} && stack=${stack%%/*} ;;
+    esac
     case " $PERSISTENT " in *" $stack "*) continue ;; esac
     case "$arn" in arn:aws:budgets::*) continue ;; esac
     found+=("tagged: $arn ($stack)")
