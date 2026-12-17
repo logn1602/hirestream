@@ -46,3 +46,14 @@ REDSHIFT_MAX_RPU: Final = 8
 REDSHIFT_DAILY_RPU_HOURS: Final = 5
 """Past this, the workgroup refuses queries until the next UTC day: $1.88 at $0.375 an RPU-hour,
 above T4.4's stop point (1.5 times its 3 RPU-hour estimate) and every other session's need."""
+
+BUDGET_TOTAL_USD: Final = 15
+BUDGET_START: Final = "2026-12-01"
+BUDGET_END: Final = "2027-05-31"
+"""Shubh's budget for Phases 4 and 5 (2026-12-07): a custom period, which AWS deletes after its
+end date. It alerts on actual spend; forecasts need weeks of history this account doesn't have."""
+BUDGET_ALERT_PERCENTS: Final = (50, 80, 100)
+
+DAILY_TRIPWIRE_USD: Final = 1
+"""A day's spend above this alerts the next day: expected on a session day, and on any other day
+a sign that something was left running."""
