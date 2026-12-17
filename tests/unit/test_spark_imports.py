@@ -13,7 +13,12 @@ from importlib.metadata import packages_distributions
 from pathlib import Path
 
 ROOT = Path(__file__).parents[2]
-SPARK_PACKAGES = ("hirestream.transforms", "hirestream.dq")
+# The Spark code, and the job layer both modes run (ADR-0060).
+SPARK_PACKAGES = (
+    "hirestream.transforms",
+    "hirestream.dq",
+    "hirestream.jobs",
+)
 ALWAYS_ALLOWED = frozenset({"pyspark", "__future__"})
 
 
@@ -72,7 +77,10 @@ def closure_violations(
     queue = []
     for root in roots:
         directory = src.joinpath(*root.split("."))
-        for file in sorted(directory.rglob("*.py")) if directory.is_dir() else []:
+        if not directory.is_dir():  # a module, not a package
+            queue.append(root)
+            continue
+        for file in sorted(directory.rglob("*.py")):
             names = file.relative_to(src).with_suffix("").parts
             queue.append(".".join(names[:-1] if names[-1] == "__init__" else names))
     seen: set[str] = set()
@@ -100,7 +108,7 @@ def test_spark_code_imports_only_what_emr_ships() -> None:
         ROOT / "src", SPARK_PACKAGES, allowed_imports(requirements)
     )
     assert violations == []
-    assert {"hirestream", "hirestream.transforms.common.lake"} <= checked
+    assert {"hirestream", "hirestream.transforms.common.lake", "hirestream.jobs"} <= checked
 
 
 def test_the_check_follows_imports_into_helpers(tmp_path: Path) -> None:
@@ -111,13 +119,21 @@ def test_the_check_follows_imports_into_helpers(tmp_path: Path) -> None:
         "pkg/spark/util.py": "import json\n",
         "pkg/helper.py": "import os.path\nfrom yaml import safe_load\n",
         "pkg/cli.py": "import typer\n",  # unreachable from pkg.spark: not checked
+        "pkg/entry.py": "from pkg.spark import job\nimport boto3\n",  # a module root
     }
     for name, text in files.items():
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(text)
-    violations, checked = closure_violations(tmp_path, ["pkg.spark"], {"pyspark"})
-    assert violations == ["pkg.helper imports yaml"]
-    assert checked == {"pkg", "pkg.helper", "pkg.spark", "pkg.spark.job", "pkg.spark.util"}
+    violations, checked = closure_violations(tmp_path, ["pkg.spark", "pkg.entry"], {"pyspark"})
+    assert violations == ["pkg.entry imports boto3", "pkg.helper imports yaml"]
+    assert checked == {
+        "pkg",
+        "pkg.entry",
+        "pkg.helper",
+        "pkg.spark",
+        "pkg.spark.job",
+        "pkg.spark.util",
+    }
 
 
 def test_requirement_names_strip_versions_extras_and_comments() -> None:

@@ -7,7 +7,7 @@ import secrets
 from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, cast
 
 import typer
 
@@ -26,15 +26,13 @@ from hirestream.generator.run import (
 )
 from hirestream.generator.workforce import EventKind
 from hirestream.generator.world import WorldBuildError
+from hirestream.jobs import DQ_LAYERS, HASHED_SOURCES, SILVER_MODES, SILVER_SOURCES
 
 if TYPE_CHECKING:  # Spark modules are imported inside the commands that use them
-    from hirestream.dq.runner import DqRun
     from hirestream.dq.spec import Layer
     from hirestream.pipeline import Step, StepResult
-    from hirestream.transforms.common.lake import Lake, LakePaths
-    from hirestream.transforms.common.lineage import RunContext
+    from hirestream.transforms.common.lake import LakePaths
     from hirestream.transforms.common.manifest import Mode
-    from hirestream.transforms.common.pii import PiiKey
 
 DEFAULT_CONFIG = Path("config/generator/base.yaml")
 DEFAULT_LAKE_ROOT = Path("data/lake")
@@ -52,10 +50,6 @@ metrics_app = typer.Typer(no_args_is_help=True, help="The warehouse's metrics (S
 app.add_typer(metrics_app, name="metrics")
 dashboards_app = typer.Typer(no_args_is_help=True, help="The Metabase dashboards (SPEC §14).")
 app.add_typer(dashboards_app, name="dashboards")
-SILVER_SOURCES = ("scheduling", "jobboard", "ats", "hris")  # SPEC §9.2
-HASHED_SOURCES = ("ats", "hris")  # silver hashes their emails: they need the PII salt
-SILVER_MODES = ("incremental", "bulk")
-DQ_LAYERS = ("silver", "gold", "warehouse")
 
 
 @app.callback()
@@ -481,14 +475,11 @@ def run_silver(
         raise typer.BadParameter(f"choose from {', '.join(SILVER_MODES)}", param_hint="--mode")
     moment = _as_of(as_of)
     # Spark is imported here, not at the top, so `generate` never pays for it.
+    from hirestream import jobs
     from hirestream.config import PipelineConfigError, load_pii_key, load_pipeline_config
-    from hirestream.transforms import silver_jobboard, silver_scheduling
-    from hirestream.transforms.common import stream_silver
     from hirestream.transforms.common.lake import Lake
     from hirestream.transforms.common.lineage import RunContext
-    from hirestream.transforms.common.manifest import BronzeChangedError
     from hirestream.transforms.common.session import build_spark_session
-    from hirestream.transforms.common.versions import VersionConflictError
 
     try:
         config = load_pipeline_config()
@@ -503,41 +494,20 @@ def run_silver(
         run_id or f"{started:%Y%m%dT%H%M%SZ}-silver-{source}-{secrets.token_hex(2)}", started
     )
     spark = build_spark_session(config.spark_settings(app_name=f"silver-{source}"))
-    lake = Lake(spark, config.lake_paths())
-    if key is not None:
-        hashed = _run_silver_ats if source == "ats" else _run_silver_hris
-        hashed(lake, key, context, cast("Mode", mode), moment)
-        return
-    sources = {
-        "scheduling": silver_scheduling.stream_source,
-        "jobboard": silver_jobboard.stream_source,
-    }
     try:
-        result = stream_silver.run(
-            lake,
-            sources[source](spark),
+        jobs.silver(
+            Lake(spark, config.lake_paths()),
+            source,
             context,
             mode=cast("Mode", mode),  # checked against SILVER_MODES above
             as_of=moment,
-            window=config.listing_window_hours,
+            window_hours=config.listing_window_hours,
+            key=key,
+            echo=typer.echo,
         )
-    except (BronzeChangedError, VersionConflictError, ValueError) as exc:
-        typer.echo(f"run silver --source {source}: {exc}", err=True)
+    except jobs.JobError as exc:
+        typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
-    record = result.record
-    note = " (already finished: nothing to do)" if result.skipped else ""
-    head = f"run_id={record.run_id} source={source} mode={record.mode}"
-    typer.echo(f"{head} as_of={_iso(record.as_of)}{note}")
-    typer.echo(_counts_line(record.counts))
-    if result.partitions is not None:
-        bronze = sum(f.size for f in record.objects) / 2**20
-        typer.echo(f"dedup: {result.partitions:,} partitions for {bronze:,.1f} MiB of bronze")
-    touched = record.touched
-    span = f" ({touched[0]} .. {touched[-1]})" if touched else ""
-    typer.echo(
-        f"touched: {len(touched)} event_date partition{'' if len(touched) == 1 else 's'}{span}"
-    )
-    _version_line(result.version, result.published)
 
 
 @run_app.command("gold")
@@ -572,12 +542,12 @@ def run_gold(
     from config/pipeline/."""
     moment = _as_of(as_of)
     # Spark is imported here, not at the top, so `generate` never pays for it.
+    from hirestream import jobs
     from hirestream.config import PipelineConfigError, load_pipeline_config
     from hirestream.transforms import gold
     from hirestream.transforms.common.lake import Lake
     from hirestream.transforms.common.lineage import RunContext
     from hirestream.transforms.common.session import build_spark_session
-    from hirestream.transforms.common.versions import VersionConflictError
 
     if mode not in gold.MODES:
         raise typer.BadParameter(f"choose from {', '.join(gold.MODES)}", param_hint="--mode")
@@ -596,90 +566,20 @@ def run_gold(
     context = RunContext(run_id or f"{started:%Y%m%dT%H%M%SZ}-gold-{secrets.token_hex(2)}", started)
     spark = build_spark_session(config.spark_settings(app_name="gold"))
     lake = Lake(spark, config.lake_paths())
-    errors = (gold.GoldInputError, gold.GoldKeyError, gold.GoldCheckError, VersionConflictError)
     try:
-        result = gold.run(
+        jobs.gold(
             lake,
             context,
             tables=names,
-            mode=cast("gold.GoldMode", mode),
+            mode=mode,
             as_of=moment,
             reprocess_days=days,
             interviewer_soft_cap=config.interviewer_weekly_soft_cap,
+            echo=typer.echo,
         )
-    except (*errors, ValueError) as exc:
-        typer.echo(f"run gold: {exc}", err=True)
+    except jobs.JobError as exc:
+        typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
-    record = result.record
-    note = " (already finished: nothing to do)" if result.skipped else ""
-    typer.echo(f"run_id={result.run_id} mode={record['mode']} as_of={record['as_of']}{note}")
-    for name, built in result.tables.items():
-        published = " (published)" if built.published else ""
-        rows = f"{built.rows:,} row{'' if built.rows == 1 else 's'}"
-        typer.echo(f"{name}: {rows} · version {built.version}{published}")
-    window, ats = record["inputs"]["window"], record["inputs"]["ats"]
-    if window is not None:
-        typer.echo(f"window: {window['sim_start']} .. {window['sim_end']}")
-    if ats is not None:
-        typer.echo(
-            f"ats silver: version {ats['version']}, extract {ats['extract']}, "
-            f"data as of {ats['data_as_of']}"
-        )
-    hris = record["inputs"].get("hris")
-    if hris is not None:
-        runs = len(hris["runs"])
-        typer.echo(f"hris silver: version {hris['version']}, {runs} run{'' if runs == 1 else 's'}")
-    employees = record["tables"].get("dim_employee", {})
-    if "since" in employees:
-        start = "a full build" if employees["since"] is None else f"from {employees['since']}"
-        clamped = employees["clamped_effective_dates"]
-        dates = f"{clamped} clamped effective date{'' if clamped == 1 else 's'}"
-        typer.echo(f"employee versions: {start}; {dates}")
-    movements = record["tables"].get("fct_employee_movement", {}).get("movement_types")
-    if movements is not None:
-        counts = ", ".join(f"{kind} {n:,}" for kind, n in movements.items())
-        typer.echo(f"movements: {counts or 'none'}")
-    scheduling = record["inputs"].get("scheduling")
-    if scheduling is not None:
-        typer.echo(f"scheduling silver: version {scheduling['version']}")
-    pipeline = record["tables"].get("fct_application_pipeline", {})
-    if "recomputed" in pipeline:
-        how = "every application" if pipeline["full"] else "the touched ones"
-        typer.echo(
-            f"applications: {pipeline['recomputed']:,} recomputed ({how}), "
-            f"{pipeline['updated']:,} updated"
-        )
-        outcomes = ", ".join(f"{kind} {n:,}" for kind, n in pipeline["outcomes"].items())
-        typer.echo(f"outcomes: {outcomes or 'none'}")
-    interviews = record["tables"].get("fct_interview", {})
-    if "interviews" in interviews:
-        typer.echo(
-            f"interviews: {interviews['interviews']:,}, "
-            f"{interviews['unresolved_interviewers']:,} unresolved interviewer keys"
-        )
-        statuses = ", ".join(f"{s} {n:,}" for s, n in interviews["final_status"].items())
-        typer.echo(f"final status: {statuses or 'none'}")
-        medians = interviews["median_latency_hours"]
-        if medians["normal"] is not None and medians["overloaded"] is not None:
-            normal, overloaded = medians["normal"], medians["overloaded"]
-            typer.echo(
-                f"feedback latency p50: {normal:.2f} h, overloaded {overloaded:.2f} h "
-                f"(ratio {overloaded / normal:.2f})"
-            )
-    jobboard = record["tables"].get("fct_jobboard_event", {})
-    if "suspected_bot_events" in jobboard:
-        rewritten = jobboard["dates_rewritten"]
-        how = "every date, a new version" if jobboard["full"] else f"{rewritten:,} dates rewritten"
-        typer.echo(f"job board: {how}; {jobboard['suspected_bot_events']:,} suspected bot events")
-        rules = ", ".join(f"{rule} {n:,}" for rule, n in jobboard["bot_rules"].items())
-        requisitions, employees = (
-            jobboard["unresolved_requisitions"],
-            jobboard["unresolved_employees"],
-        )
-        typer.echo(
-            f"bot rules: {rules or 'none'}; unresolved requisition keys {requisitions:,}, "
-            f"employee keys {employees:,}"
-        )
 
 
 @run_app.command("pipeline")
@@ -1246,10 +1146,9 @@ def dq_run(
         raise typer.BadParameter(f"choose from {', '.join(DQ_LAYERS)}", param_hint="--layer")
     moment = _as_of(as_of)
     # Spark is imported here, not at the top, so `generate` never pays for it.
-    from hirestream import alerts
+    from hirestream import jobs
     from hirestream.config import PipelineConfigError, load_dq_checks, load_pipeline_config
-    from hirestream.dq import runner, tables
-    from hirestream.transforms import gold
+    from hirestream.dq import tables
     from hirestream.transforms.common.lake import Lake
     from hirestream.transforms.common.session import build_spark_session
 
@@ -1278,51 +1177,25 @@ def dq_run(
         frame = spark.createDataFrame(list(counts.items()), tables.PROVIDED["warehouse.counts"])
         provided["warehouse.counts"] = frame
 
-    def window() -> tuple[date, date]:
-        found = gold.generator_window(lake)
-        return found.sim_start, found.sim_end
-
     try:
-        result = runner.run(
+        result = jobs.dq(
             lake,
             specs,
             layer=cast("Layer", layer),
             run_id=rid,
             as_of=moment,
-            window=window,
             provided=provided,
+            echo=typer.echo,
         )
-    except (tables.DqInputError, gold.GoldInputError) as exc:
-        typer.echo(f"dq run: {exc}", err=True)
+    except jobs.JobError as exc:
+        typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
-    _dq_report(result)
-    to, problems = alerts.sinks(lambda line: typer.echo(line, err=True))
-    found = [
-        alerts.Alert(
-            r.spec.id,
-            r.spec.table,
-            r.status,
-            r.spec.blocking,
-            r.observed,
-            r.threshold,
-            result.run_id,
-            r.spec.description,
-        )
-        for r in result.results
-        if r.status != "pass"
-    ]
-    for problem in [*problems, *alerts.send(found, to)]:
-        typer.echo(f"dq run: {problem}", err=True)
+    jobs.send_dq_alerts(result, lambda line: typer.echo(line, err=True))
     # The last gate of a run publishes its results without waiting for a load. It does so after
     # the alerts, so a warehouse that can't take them doesn't silence a failed check.
     copied = dsn is None or _copy_dq_results(dsn, config.lake_paths())
-    if blocked := result.blocked:
-        names = ", ".join(f"{r.spec.id} ({r.spec.table})" for r in blocked)
-        typer.echo(
-            f"dq run: {len(blocked)} blocking check{'' if len(blocked) == 1 else 's'} failed: "
-            f"{names}; what runs after the {layer} gate must not",
-            err=True,
-        )
+    if (blocked := jobs.blocked_message(result)) is not None:
+        typer.echo(blocked, err=True)
         raise typer.Exit(code=1)
     if not copied:
         raise typer.Exit(code=1)
@@ -1384,98 +1257,6 @@ def _copy_dq_results(dsn: str, paths: LakePaths) -> bool:
     return True
 
 
-def _dq_report(result: DqRun) -> None:
-    record = result.record
-    typer.echo(
-        f"run_id={result.run_id} layer={result.layer} as_of={record['as_of']} "
-        f"logical_date={record['logical_date']} attempt={result.attempt}"
-    )
-    for r in result.results:
-        observed = "-" if r.observed is None else f"{r.observed:,.4g}"
-        threshold = "" if r.threshold is None else f" (threshold {r.threshold:,.4g})"
-        partition = "" if r.partition is None else f" [{r.partition}]"
-        typer.echo(f"{r.spec.id} {r.spec.table}{partition}: {r.status} {observed}{threshold}")
-    counts = record["status"]
-    typer.echo(
-        f"checks: {record['checks']} · pass {counts['pass']} · warn {counts['warn']} · "
-        f"fail {counts['fail']} · results: {record['results']}"
-    )
-
-
-def _run_silver_ats(
-    lake: Lake, key: PiiKey, context: RunContext, mode: Mode, moment: datetime
-) -> None:
-    """ATS silver: the five tables rebuilt from the current baseline (ADR-0022)."""
-    from hirestream.transforms import silver_ats
-    from hirestream.transforms.common.pii import PiiKeyError
-    from hirestream.transforms.common.versions import VersionConflictError
-
-    try:
-        result = silver_ats.run(lake, key, context, mode=mode, as_of=moment)
-    except (silver_ats.AtsSilverError, PiiKeyError, VersionConflictError, ValueError) as exc:
-        typer.echo(f"run silver --source ats: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-    record = result.record
-    note = " (already finished: nothing to do)" if result.skipped else ""
-    head = f"run_id={record.run_id} source=ats mode={record.mode}"
-    typer.echo(f"{head} as_of={_iso(record.as_of)}{note}")
-    count = len(record.extracts)
-    what = "rebuilt" if record.rebuilt else "nothing new: tables unchanged"
-    fresh = ", a new baseline" if record.baseline_changed else ""
-    typer.echo(
-        f"baseline {record.baseline}: {count} extract{'' if count == 1 else 's'} "
-        f"({len(record.new_extracts)} new{fresh}); {what}"
-    )
-    for table, c in record.counts.items():
-        rows = f"{c['written']:,} row{'' if c['written'] == 1 else 's'}"
-        typer.echo(f"{table}: {rows} ({c['read']:,} read, {c['superseded']:,} superseded)")
-    days = sorted({d for dates in record.touched.values() for d in dates})
-    span = f" ({days[0]} .. {days[-1]})" if days else ""
-    typer.echo(f"touched: {len(days)} date{'' if len(days) == 1 else 's'}{span}")
-    _version_line(result.version, result.published)
-
-
-def _run_silver_hris(
-    lake: Lake, key: PiiKey, context: RunContext, mode: Mode, moment: datetime
-) -> None:
-    """HRIS silver: each new snapshot date rebuilt from its latest revision (ADR-0023)."""
-    from hirestream.transforms import silver_hris
-    from hirestream.transforms.common.manifest import BronzeChangedError
-    from hirestream.transforms.common.pii import PiiKeyError
-    from hirestream.transforms.common.versions import VersionConflictError
-
-    errors = (silver_hris.HrisSilverError, BronzeChangedError, PiiKeyError, VersionConflictError)
-    try:
-        result = silver_hris.run(lake, key, context, mode=mode, as_of=moment)
-    except (*errors, ValueError) as exc:
-        typer.echo(f"run silver --source hris: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-    record = result.record
-    c = record.counts
-    note = " (already finished: nothing to do)" if result.skipped else ""
-    typer.echo(
-        f"run_id={record.run_id} source=hris mode={record.mode} as_of={_iso(record.as_of)}{note}"
-    )
-    quarantined = c["quarantined"]
-    reasons = ", ".join(f"{code} {n:,}" for code, n in quarantined.items())
-    typer.echo(
-        f"files: {c['files']:,} new, {c['files_read']:,} read, {len(result.superseded):,} "
-        f"superseded · lines: {c['lines']:,} · written: {c['written']:,} · collapsed: "
-        f"{c['collapsed']:,} · quarantined: {sum(quarantined.values()):,}"
-        f"{f' ({reasons})' if reasons else ''}"
-    )
-    days = record.touched
-    span = f" ({days[0]} .. {days[-1]})" if days else ""
-    typer.echo(f"touched: {len(days)} snapshot_date partition{'' if len(days) == 1 else 's'}{span}")
-    _version_line(result.version, result.published)
-
-
-def _version_line(version: str | None, published: bool) -> None:
-    """Which version of the source's tables the run wrote, and whether it published it."""
-    if version is not None:
-        typer.echo(f"version: {version}{' (published)' if published else ''}")
-
-
 def _as_of(text: str | None) -> datetime:
     if text is None:
         return datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
@@ -1488,16 +1269,6 @@ def _as_of(text: str | None) -> datetime:
 
 def _iso(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _counts_line(counts: Mapping[str, Any]) -> str:
-    quarantined = counts["quarantined"]
-    reasons = ", ".join(f"{code} {n:,}" for code, n in quarantined.items())
-    return (
-        f"objects: {counts['objects']:,} · lines: {counts['lines']:,} · written: "
-        f"{counts['written']:,} · duplicates: {counts['duplicates']:,} · quarantined: "
-        f"{sum(quarantined.values()):,}{f' ({reasons})' if reasons else ''}"
-    )
 
 
 @app.command("doctor")
