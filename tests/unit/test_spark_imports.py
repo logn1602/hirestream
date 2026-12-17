@@ -13,11 +13,12 @@ from importlib.metadata import packages_distributions
 from pathlib import Path
 
 ROOT = Path(__file__).parents[2]
-# The Spark code, and the job layer both modes run (ADR-0060).
+# The Spark code, the job layer both modes run, and EMR Serverless's entry point (ADR-0060).
 SPARK_PACKAGES = (
     "hirestream.transforms",
     "hirestream.dq",
     "hirestream.jobs",
+    "hirestream.emr_main",
 )
 ALWAYS_ALLOWED = frozenset({"pyspark", "__future__"})
 
@@ -109,6 +110,7 @@ def test_spark_code_imports_only_what_emr_ships() -> None:
     )
     assert violations == []
     assert {"hirestream", "hirestream.transforms.common.lake", "hirestream.jobs"} <= checked
+    assert "hirestream.emr_main" in checked
 
 
 def test_the_check_follows_imports_into_helpers(tmp_path: Path) -> None:
