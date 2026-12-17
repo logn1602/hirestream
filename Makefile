@@ -2,7 +2,7 @@
 .DEFAULT_GOAL := help
 .PHONY: help setup fmt lint test e2e smoke up down ps generate live-tail calibrate pipeline \
 	dashboards airflow-build airflow-test airflow-up airflow-check airflow-daily airflow-backfill \
-	airflow-live-tail airflow-cli airflow-down equality drills
+	airflow-live-tail airflow-cli airflow-down equality drills infra infra-lint infra-test infra-synth
 
 PRESET ?= tiny
 # Test processes (pytest-xdist): each starts its own Spark session. 0 runs in one process.
@@ -12,6 +12,11 @@ COMPOSE := docker compose -f docker/docker-compose.yml --env-file .env
 AIRFLOW := $(COMPOSE) -f docker/docker-compose.airflow.yml
 AIRFLOW_IMAGE := hirestream-airflow:local
 AIRFLOW_SERVICES := airflow-apiserver airflow-scheduler airflow-dag-processor airflow-init airflow-db
+# The CDK CLI, pinned (ADR-0058); aws-cdk-lib is pinned by uv.lock in the infra group.
+CDK_VERSION := 2.1151.0
+CDK := npx --yes aws-cdk@$(CDK_VERSION)
+# The CDK app needs the dev tools and aws-cdk-lib, not pyspark: CI's infra job never installs it.
+INFRA := uv run --no-default-groups --group dev --group infra
 
 help: ## List targets
 	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -140,3 +145,15 @@ airflow-cli: ## Run hirestream ARGS inside the scheduler, as a task does (needs 
 
 airflow-down: ## Stop Airflow, leaving the stack up (its volumes are kept)
 	$(AIRFLOW) rm --stop --force $(AIRFLOW_SERVICES)
+
+# --- Infra (T4.1, ADR-0058): no target here calls AWS; the billable ones are make cloud-* ---
+infra: infra-lint infra-test infra-synth ## The CDK app: mypy, the stack tests, then cdk synth (needs Node)
+
+infra-lint: ## Type-check the CDK app (strict)
+	$(INFRA) mypy infra
+
+infra-test: ## The stack tests: every template checked against SPEC §16
+	$(INFRA) pytest infra/tests -p no:cacheprovider
+
+infra-synth: ## Synthesize the six stacks into infra/cdk.out, with no credentials and no lookups
+	cd infra && $(CDK) synth --quiet
