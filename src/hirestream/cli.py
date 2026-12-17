@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Annotated, cast
 
 import typer
 
+from hirestream.cloud.cli import cloud_app
 from hirestream.generator import calibration, report
 from hirestream.generator.ats_db import AtsDbError, describe, resolve_ats_dsn
 from hirestream.generator.config import INCIDENT_NAMES, load_config, preset_names
@@ -26,7 +27,7 @@ from hirestream.generator.run import (
 )
 from hirestream.generator.workforce import EventKind
 from hirestream.generator.world import WorldBuildError
-from hirestream.jobs import DQ_LAYERS, HASHED_SOURCES, SILVER_MODES, SILVER_SOURCES
+from hirestream.jobs import DQ_LAYERS, HASHED_SOURCES, SILVER_MODES, SILVER_SOURCES, parse_as_of
 
 if TYPE_CHECKING:  # Spark modules are imported inside the commands that use them
     from hirestream.dq.spec import Layer
@@ -50,6 +51,7 @@ metrics_app = typer.Typer(no_args_is_help=True, help="The warehouse's metrics (S
 app.add_typer(metrics_app, name="metrics")
 dashboards_app = typer.Typer(no_args_is_help=True, help="The Metabase dashboards (SPEC §14).")
 app.add_typer(dashboards_app, name="dashboards")
+app.add_typer(cloud_app, name="cloud")
 
 
 @app.callback()
@@ -1258,13 +1260,10 @@ def _copy_dq_results(dsn: str, paths: LakePaths) -> bool:
 
 
 def _as_of(text: str | None) -> datetime:
-    if text is None:
-        return datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
     try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parse_as_of(text)
     except ValueError as exc:
-        raise typer.BadParameter(f"not an ISO-8601 time: {text!r}", param_hint="--as-of") from exc
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+        raise typer.BadParameter(str(exc), param_hint="--as-of") from exc
 
 
 def _iso(moment: datetime) -> str:

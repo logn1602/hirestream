@@ -1,11 +1,18 @@
 # Pipeline settings for HIRESTREAM_ENV=cloud (SPEC §5.2). Nothing account-specific is committed:
-# the lake bucket (s3a://hirestream-lake-<account>-<region>) comes from HIRESTREAM_LAKE_ROOT, set
-# from the CDK outputs, and the EMR application, release and role arrive with T4.3.
+# the lake bucket (s3a://hirestream-lake-<account>-<region>), the EMR application and its job role
+# come from the stacks' outputs, which `hirestream cloud submit` reads (ADR-0060).
 lake_root: null
 reprocess_days: 7
 listing_window_hours: 48
 interviewer_weekly_soft_cap: 4
 dq_checks: config/dq/checks.yaml
 spark:
-  shuffle_partitions: 64 # four waves on the 16-vCPU default quota (ADR-0003 G9); revisit in T4.3
+  shuffle_partitions: 48 # four waves on the executors' 12 vCPU (ADR-0060)
   conf: {}
+emr: # inside the application's cap, 16 vCPU and 64 GB (ADR-0059); a test checks the sum
+  driver_cores: 2
+  driver_memory: 7g # 8 GB with EMR's overhead
+  executor_cores: 4
+  executor_memory: 14g # 16 GB with EMR's overhead
+  max_executors: 3
+  timeout_minutes: 60

@@ -356,6 +356,18 @@ def _version_line(version: str | None, published: bool, echo: Echo) -> None:
         echo(f"version: {version}{' (published)' if published else ''}")
 
 
+def parse_as_of(text: str | None) -> datetime:
+    """A run's as-of time from ISO-8601, UTC when it names no zone; now, to the hour, for None.
+    Raises ValueError on anything else."""
+    if text is None:
+        return datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"not an ISO-8601 time: {text!r}") from exc
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
 def iso(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
 

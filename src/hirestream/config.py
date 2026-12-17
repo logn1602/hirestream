@@ -54,6 +54,19 @@ class SparkConfig(_Strict):
     conf: dict[str, str] = Field(default_factory=dict)
 
 
+class EmrConfig(_Strict):
+    """What a job asks EMR Serverless for (ADR-0060). The defaults fit the application's cap,
+    16 vCPU and 64 GB (ADR-0059): a 2-vCPU driver and three 4-vCPU executors, 14 vCPU and,
+    with EMR's memory overhead, 56 GB."""
+
+    driver_cores: PositiveInt = 2
+    driver_memory: StrictStr = "7g"
+    executor_cores: PositiveInt = 4
+    executor_memory: StrictStr = "14g"
+    max_executors: PositiveInt = 3
+    timeout_minutes: PositiveInt = 60  # EMR cancels a run that takes longer
+
+
 class PipelineConfig(_Strict):
     env: Environment
     lake_root: str
@@ -64,6 +77,7 @@ class PipelineConfig(_Strict):
     interviewer_weekly_soft_cap: PositiveInt = 4
     dq_checks: Path
     spark: SparkConfig = SparkConfig()
+    emr: EmrConfig | None = None  # cloud only: how `hirestream cloud submit` sizes a job
 
     @model_validator(mode="after")
     def _spark_settings_are_valid(self) -> PipelineConfig:
