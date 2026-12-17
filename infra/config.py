@@ -33,5 +33,13 @@ LAKE_EXPIRY_DAYS: Final = 30
 
 EMR_IDLE_STOP_MINUTES: Final = 15
 
+EMR_ACCOUNT_VCPU_QUOTA: Final = 16
+"""Service Quotas L-D05C8A75, "Max concurrent vCPUs per account", read on 2026-12-17 (the
+default). The application's cap may not exceed it (ADR-0003 G9); raising it is Shubh's call."""
+EMR_MAX_VCPU: Final = 16
+EMR_MAX_MEMORY_GB: Final = 64
+EMR_MAX_DISK_GB: Final = 200
+"""The cap on everything the application runs at once: about $0.97 an hour on ARM64 at most."""
+
 REDSHIFT_BASE_RPU: Final = 4
 REDSHIFT_MAX_RPU: Final = 8

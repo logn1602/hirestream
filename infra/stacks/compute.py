@@ -1,7 +1,4 @@
-"""HirestreamCompute: the EMR Serverless Spark application and its job role (SPEC §16).
-
-T4.2 adds the maximum capacity, at or below the account's vCPU quota (ADR-0003 G9).
-"""
+"""HirestreamCompute: the EMR Serverless Spark application and its job role (SPEC §16)."""
 
 from typing import Any
 
@@ -12,7 +9,13 @@ from aws_cdk import aws_s3 as s3
 from constructs import Construct
 
 from hirestream.versions import EMR_RELEASE_LABEL
-from infra.config import EMR_IDLE_STOP_MINUTES, PIPELINE_ROLE_PREFIX
+from infra.config import (
+    EMR_IDLE_STOP_MINUTES,
+    EMR_MAX_DISK_GB,
+    EMR_MAX_MEMORY_GB,
+    EMR_MAX_VCPU,
+    PIPELINE_ROLE_PREFIX,
+)
 
 READ_ONLY_PREFIXES = ("bronze/*", "_runs/*")
 """What jobs only read: the landed sources and the generator's run manifest."""
@@ -46,6 +49,13 @@ class ComputeStack(cdk.Stack):
             ),
             auto_stop_configuration=emr.CfnApplication.AutoStopConfigurationProperty(
                 enabled=True, idle_timeout_minutes=EMR_IDLE_STOP_MINUTES
+            ),
+            # Everything the application runs at once, within the account's vCPU quota
+            # (ADR-0003 G9): a runaway job queues instead of billing more workers.
+            maximum_capacity=emr.CfnApplication.MaximumAllowedResourcesProperty(
+                cpu=f"{EMR_MAX_VCPU} vCPU",
+                memory=f"{EMR_MAX_MEMORY_GB} GB",
+                disk=f"{EMR_MAX_DISK_GB} GB",
             ),
             monitoring_configuration=emr.CfnApplication.MonitoringConfigurationProperty(
                 s3_monitoring_configuration=emr.CfnApplication.S3MonitoringConfigurationProperty(
