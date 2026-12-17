@@ -2,7 +2,8 @@
 .DEFAULT_GOAL := help
 .PHONY: help setup fmt lint test e2e smoke up down ps generate live-tail calibrate pipeline \
 	dashboards airflow-build airflow-test airflow-up airflow-check airflow-daily airflow-backfill \
-	airflow-live-tail airflow-cli airflow-down equality drills infra infra-lint infra-test infra-synth
+	airflow-live-tail airflow-cli airflow-down equality drills infra infra-lint infra-test infra-synth \
+	cloud-bootstrap cloud-guardrails cloud-deploy cloud-destroy aws-status
 
 PRESET ?= tiny
 # Test processes (pytest-xdist): each starts its own Spark session. 0 runs in one process.
@@ -19,7 +20,7 @@ CDK := npx --yes aws-cdk@$(CDK_VERSION)
 INFRA := uv run --no-default-groups --group dev --group infra
 
 help: ## List targets
-	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
+	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-17s %s\n", $$1, $$2}'
 
 setup: ## Install the environment and git hooks
 	uv sync
@@ -157,3 +158,34 @@ infra-test: ## The stack tests: every template checked against SPEC §16
 
 infra-synth: ## Synthesize the six stacks into infra/cdk.out, with no credentials and no lookups
 	cd infra && $(CDK) synth --quiet
+
+# --- Cloud (T4.2, ADR-0059): every cloud-* target acts on the billable AWS account. Ask Shubh
+# first, saying what it creates or removes, its cost and its teardown. aws-status only reads. ---
+CLOUD_PROFILE ?= hirestream
+CLOUD_CDK := cd infra && $(CDK) --profile $(CLOUD_PROFILE)
+CLOUD_AWS := aws --profile $(CLOUD_PROFILE) --region us-east-1
+SESSION_STACKS := HirestreamLake HirestreamStreaming HirestreamCompute HirestreamWarehouse
+GUARDRAILS_UP = $(CLOUD_AWS) cloudformation describe-stacks --stack-name HirestreamMonitoring \
+	>/dev/null 2>&1
+
+cloud-bootstrap: ## Bootstrap CDK in us-east-1, once (CDKToolkit stays after cloud-destroy)
+	$(CLOUD_CDK) bootstrap --tags project=hirestream --tags owner=logn1602 --tags env=demo
+
+cloud-guardrails: ## Deploy HirestreamMonitoring: budgets and alerts (ALERT_EMAIL=... the first time)
+	@$(GUARDRAILS_UP) || test -n "$(ALERT_EMAIL)" \
+		|| { echo "the first deploy needs the address: make cloud-guardrails ALERT_EMAIL=..."; exit 2; }
+	@echo "cdk deploy HirestreamMonitoring$(if $(ALERT_EMAIL), with the alert address given)"
+	@$(CLOUD_CDK) deploy HirestreamMonitoring --require-approval never \
+		$(if $(ALERT_EMAIL),--parameters HirestreamMonitoring:AlertEmail=$(ALERT_EMAIL))
+
+cloud-deploy: ## Deploy STACKS="HirestreamLake ..." and what they need, once the budgets are up
+	@test -n "$(STACKS)" || { echo 'name them: make cloud-deploy STACKS="HirestreamCompute"'; exit 2; }
+	@$(GUARDRAILS_UP) || { echo "the budgets come first: make cloud-guardrails"; exit 2; }
+	$(CLOUD_CDK) deploy $(STACKS) --require-approval never
+
+cloud-destroy: ## Destroy a session's stacks (STACKS=..., default all four), then aws-status
+	$(CLOUD_CDK) destroy $(or $(STACKS),$(SESSION_STACKS)) --force
+	./infra/status.sh $(CLOUD_PROFILE)
+
+aws-status: ## Read-only: HireStream's stacks, budgets' spend, strays in any Region (exit 1)
+	./infra/status.sh $(CLOUD_PROFILE)
