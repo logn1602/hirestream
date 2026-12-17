@@ -1068,6 +1068,66 @@ Metabase's HireStream WBR and Pipeline Health dashboards, built over the `metric
   2. Delete `state/pii/salt.json`.
   3. Rebuild every hashed silver table with `--mode bulk` (`--source ats` and `--source hris`),
      then gold.
+  4. In the cloud, `make cloud-salt` refuses the new salt: run
+     `AWS_PROFILE=hirestream uv run --env-file .env hirestream cloud put-salt --replace`, then
+     delete the cloud lake's `state/pii/salt.json` and rebuild there too.
+
+## Cloud
+Every command here bills or writes to the AWS account: ask Shubh first, stating what it creates
+or runs, the expected cost (COST.md) and how it stops. After a session, `make cloud-destroy`,
+then `make aws-status`.
+
+### Jobs on EMR Serverless (T4.3; ADR-0060)
+Before the first job:
+
+1. Sign in: `aws login --profile hirestream`. Every `hirestream cloud` command runs as
+   `AWS_PROFILE` and refuses without it.
+2. Deploy the lake and the application: `make cloud-deploy STACKS="HirestreamLake
+   HirestreamCompute"`.
+3. Put the PII salt into SSM once per lake: `make cloud-salt`. It prints
+   `/hirestream/pii-salt created (salt fingerprint …)`, then `unchanged` on later runs. It never
+   prints the salt; the parameter stays after `make cloud-destroy`, free.
+
+Then land data locally and copy it up:
+
+```bash
+make generate PRESET=tiny
+uv run --env-file .env hirestream ingest ats --full
+AWS_PROFILE=hirestream uv run hirestream cloud upload --dry-run   # what would go
+AWS_PROFILE=hirestream uv run hirestream cloud upload
+```
+
+`upload` copies `bronze/`, `_runs/` and then `state/ats_watermarks/`, skipping what the bucket
+already holds. **"N objects … differ from the local lake":** the bucket holds another lake's
+files, from another seed or preset. Destroy and redeploy the lake for a fresh one, or pass
+`--replace` if overwriting is what you want.
+
+Run the jobs, one at a time, in the chain's order, giving the day after `sim_end` as the as-of
+for a backfilled lake:
+
+```bash
+export AWS_PROFILE=hirestream AS_OF=<day after sim_end>T00:00:00Z
+for source in scheduling jobboard ats hris; do
+  uv run hirestream cloud submit silver --source "$source" --mode bulk --as-of "$AS_OF" --run-id cloud-1
+done
+uv run hirestream cloud submit dq --layer silver --as-of "$AS_OF" --run-id cloud-1
+uv run hirestream cloud submit gold --mode full --as-of "$AS_OF" --run-id cloud-1
+uv run hirestream cloud submit dq --layer gold --as-of "$AS_OF" --run-id cloud-1
+```
+
+Each prints the application, the role, the package zip and the sizing first, then each state
+the run passes through, the driver's output (it starts with `emr_main:` and the versions it ran
+on), and `job run <id>: SUCCESS; billed … vCPU-hours …`. It exits 1 unless the run succeeded.
+
+- **"HirestreamLake is not deployed":** deploy it (step 2).
+- **"AWS_PROFILE is not set"**, or an expired sign-in: `aws login --profile hirestream`.
+- **A FAILED run:** the driver's stderr is printed after the states. The full logs are under
+  `s3://<artifacts bucket>/emr-logs/applications/<application id>/jobs/<job run id>/`.
+- **Ctrl-C, or the laptop stops waiting** (EMR's 60-minute timeout plus 10): the run is
+  cancelled. If the cancel fails, EMR's timeout still ends it; to see runs still going, read-only:
+  `aws emr-serverless list-job-runs --application-id <id> --states RUNNING --profile hirestream`.
+- **"the PII salt is required" or "the spec names no salt":** only `--source ats` and `hris` need
+  it; run `make cloud-salt` first.
 
 ## DQ alerts
 `hirestream dq run` checks one gate's checks from `config/dq/checks.yaml` against the live tables

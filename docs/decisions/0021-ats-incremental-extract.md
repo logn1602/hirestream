@@ -122,7 +122,8 @@ What was open:
   extract lives in `hirestream.ingest`, outside the Spark import guard. Only the table schemas and
   records it shares with silver live in `transforms/common/ats.py`.
 - **Parity gap:** a local Spark writing to S3 needs the s3a connector and credentials on the
-  Airflow host. T4.3 owns that (ADR-0003).
+  Airflow host. T4.3 owns that (ADR-0003). Resolved by ADR-0060: the extract writes the local
+  lake as before, and `hirestream cloud upload` copies it to S3.
 
 ## Results (T2.4a)
 | Preset | Rows | First extract (wall, incl. Spark start) | Second extract, no source changes |

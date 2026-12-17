@@ -3,7 +3,7 @@
 .PHONY: help setup fmt lint test e2e smoke up down ps generate live-tail calibrate pipeline \
 	dashboards airflow-build airflow-test airflow-up airflow-check airflow-daily airflow-backfill \
 	airflow-live-tail airflow-cli airflow-down equality drills infra infra-lint infra-test infra-synth \
-	cloud-bootstrap cloud-guardrails cloud-deploy cloud-destroy aws-status
+	cloud-bootstrap cloud-guardrails cloud-deploy cloud-destroy cloud-salt aws-status
 
 PRESET ?= tiny
 # Test processes (pytest-xdist): each starts its own Spark session. 0 runs in one process.
@@ -186,6 +186,11 @@ cloud-deploy: ## Deploy STACKS="HirestreamLake ..." and what they need, once the
 cloud-destroy: ## Destroy a session's stacks (STACKS=..., default all four), then aws-status
 	$(CLOUD_CDK) destroy $(or $(STACKS),$(SESSION_STACKS)) --force
 	./infra/status.sh $(CLOUD_PROFILE)
+
+# The salt never appears in the command, the output or a template: `put-salt` reads it from the
+# environment `.env` gives it and prints only its fingerprint (ADR-0060).
+cloud-salt: ## Put .env's PII salt into SSM as a SecureString for EMR's jobs (free; stays)
+	@AWS_PROFILE=$(CLOUD_PROFILE) uv run --env-file .env hirestream cloud put-salt
 
 aws-status: ## Read-only: HireStream's stacks, budgets' spend, strays in any Region (exit 1)
 	./infra/status.sh $(CLOUD_PROFILE)

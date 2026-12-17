@@ -78,7 +78,7 @@ Facts checked on 2026-12-17:
   - that the custom resource's Lambda runtime has the Redshift Serverless SDK client;
   - that the EMR application takes the cap.
 
-  The first is checked by HirestreamMonitoring's first deploy, the second in T4.4 and the third in T4.3.
+  The first is checked by HirestreamMonitoring's first deploy, the second in T4.4 and the third in T4.3b (ADR-0060).
 
 ## References
 - [AWS Budgets: creating a cost budget](https://docs.aws.amazon.com/cost-management/latest/userguide/create-cost-budget.html)

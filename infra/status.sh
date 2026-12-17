@@ -65,6 +65,9 @@ for region in $regions; do
     esac
     case " $PERSISTENT " in *" $stack "*) continue ;; esac
     case "$arn" in arn:aws:budgets::*) continue ;; esac
+    # The PII salt (`make cloud-salt`, ADR-0060): a standard parameter, free, kept between
+    # sessions like the budgets, since a lake keeps one salt forever.
+    case "$arn" in arn:aws:ssm:*:parameter/hirestream/pii-salt) continue ;; esac
     found+=("tagged: $arn ($stack)")
   done <<<"$tagged"
   for service in \
@@ -105,4 +108,4 @@ if [ ${#left[@]} -gt 0 ]; then
   echo "== LEFT BEHIND (${#left[@]}): make cloud-destroy, then check again"
   exit 1
 fi
-echo "== nothing of a session left; what stays: $PERSISTENT, free while idle"
+echo "== nothing of a session left; what stays: $PERSISTENT and the PII salt parameter, free while idle"
