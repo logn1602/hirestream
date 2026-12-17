@@ -40,6 +40,10 @@ dev = [
     "types-jsonschema>=4.26.0.20261006",
     "types-pyyaml>=6.0.12.20260906",
 ]
+infra = [
+    "aws-cdk-lib>=2.279.0",
+    "constructs>=10.8.1",
+]
 # Exact pin to the Spark version of EMR_RELEASE_LABEL (ADR-0002). EMR provides its own pyspark,
 # so this group is never shipped to the cluster; tests/unit/test_versions.py guards drift.
 spark = [
