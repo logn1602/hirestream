@@ -1,7 +1,4 @@
-"""HirestreamWarehouse: a VPC without NAT and Redshift Serverless (SPEC §16).
-
-T4.2 adds the usage limit on RPU-hours.
-"""
+"""HirestreamWarehouse: a VPC without NAT and Redshift Serverless (SPEC §16)."""
 
 from typing import Any
 
@@ -10,9 +7,15 @@ from aws_cdk import aws_ec2 as ec2
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_redshiftserverless as redshift
 from aws_cdk import aws_s3 as s3
+from aws_cdk import custom_resources as cr
 from constructs import Construct
 
-from infra.config import AVAILABILITY_ZONES, REDSHIFT_BASE_RPU, REDSHIFT_MAX_RPU
+from infra.config import (
+    AVAILABILITY_ZONES,
+    REDSHIFT_BASE_RPU,
+    REDSHIFT_DAILY_RPU_HOURS,
+    REDSHIFT_MAX_RPU,
+)
 
 
 class WarehouseStack(cdk.Stack):
@@ -76,6 +79,64 @@ class WarehouseStack(cdk.Stack):
             security_group_ids=[security_group.security_group_id],
         )
 
+        self._usage_limit(workgroup)
+
         cdk.CfnOutput(self, "WorkgroupName", value=workgroup.workgroup_name)
         cdk.CfnOutput(self, "NamespaceName", value=namespace.namespace_name)
         cdk.CfnOutput(self, "CopyRoleArn", value=self.copy_role.role_arn)
+
+    def _usage_limit(self, workgroup: redshift.CfnWorkgroup) -> None:
+        """SPEC §16's usage limit: past the day's RPU-hours, the workgroup refuses queries.
+
+        CloudFormation has no resource for it, so a custom resource calls the API: create on
+        deploy, update when the amount changes, delete before the workgroup goes.
+        """
+        limit = {
+            "amount": REDSHIFT_DAILY_RPU_HOURS,
+            "breachAction": "deactivate",  # stops user queries until the period resets
+        }
+        this_limit = cr.PhysicalResourceIdReference()
+        arns = [
+            workgroup.attr_workgroup_workgroup_arn,
+            f"arn:{self.partition}:redshift-serverless:{self.region}:{self.account}:usagelimit/*",
+        ]
+        cr.AwsCustomResource(
+            self,
+            "DailyUsageLimit",
+            install_latest_aws_sdk=False,
+            on_create=cr.AwsSdkCall(
+                service="redshift-serverless",
+                action="createUsageLimit",
+                parameters={
+                    "resourceArn": workgroup.attr_workgroup_workgroup_arn,
+                    "usageType": "serverless-compute",
+                    "period": "daily",
+                    **limit,
+                },
+                physical_resource_id=cr.PhysicalResourceId.from_response("usageLimit.usageLimitId"),
+            ),
+            on_update=cr.AwsSdkCall(
+                service="redshift-serverless",
+                action="updateUsageLimit",
+                parameters={"usageLimitId": this_limit, **limit},
+                physical_resource_id=cr.PhysicalResourceId.from_response("usageLimit.usageLimitId"),
+            ),
+            on_delete=cr.AwsSdkCall(
+                service="redshift-serverless",
+                action="deleteUsageLimit",
+                parameters={"usageLimitId": this_limit},
+                ignore_error_codes_matching="ResourceNotFoundException",
+            ),
+            policy=cr.AwsCustomResourcePolicy.from_statements(
+                [
+                    iam.PolicyStatement(
+                        actions=[
+                            "redshift-serverless:CreateUsageLimit",
+                            "redshift-serverless:UpdateUsageLimit",
+                            "redshift-serverless:DeleteUsageLimit",
+                        ],
+                        resources=arns,
+                    )
+                ]
+            ),
+        )

@@ -43,3 +43,6 @@ EMR_MAX_DISK_GB: Final = 200
 
 REDSHIFT_BASE_RPU: Final = 4
 REDSHIFT_MAX_RPU: Final = 8
+REDSHIFT_DAILY_RPU_HOURS: Final = 5
+"""Past this, the workgroup refuses queries until the next UTC day: $1.88 at $0.375 an RPU-hour,
+above T4.4's stop point (1.5 times its 3 RPU-hour estimate) and every other session's need."""

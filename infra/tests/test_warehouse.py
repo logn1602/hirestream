@@ -1,8 +1,14 @@
 """HirestreamWarehouse: a private workgroup in three isolated subnets, COPY reading gold only."""
 
+import json
 from typing import Any
 
-from infra.config import AVAILABILITY_ZONES, REDSHIFT_BASE_RPU, REDSHIFT_MAX_RPU
+from infra.config import (
+    AVAILABILITY_ZONES,
+    REDSHIFT_BASE_RPU,
+    REDSHIFT_DAILY_RPU_HOURS,
+    REDSHIFT_MAX_RPU,
+)
 from infra.tests.conftest import as_list, joined, resources, statements, template
 
 STACK = "HirestreamWarehouse"
@@ -44,12 +50,65 @@ def test_redshift_manages_the_admin_password(templates: dict[str, dict[str, Any]
 
 def test_copy_role_reads_gold_only(templates: dict[str, dict[str, Any]]) -> None:
     roles = resources(template(templates, STACK).find_resources("AWS::IAM::Role"))
-    # The other role is CDK's, for the Lambda that empties the default security group's rules.
+    # The other two are CDK's, for the Lambdas that empty the default security group's rules and
+    # manage the usage limit.
     trusts = [r["AssumeRolePolicyDocument"]["Statement"] for r in roles]
     principals = sorted(s["Principal"]["Service"] for found in trusts for s in found)
-    assert principals == ["lambda.amazonaws.com", "redshift.amazonaws.com"]
-    for statement in statements(templates, STACK):
+    assert principals == ["lambda.amazonaws.com", "lambda.amazonaws.com", "redshift.amazonaws.com"]
+    found = statements(templates, STACK, role="CopyRole")
+    assert found
+    for statement in found:
         actions = as_list(statement["Action"])
         assert all(a.startswith(("s3:GetObject", "s3:GetBucket", "s3:List")) for a in actions)
         objects = [joined(r) for r in as_list(statement["Resource"]) if "/" in joined(r)]
         assert all(r.endswith("/gold/*") for r in objects), objects
+
+
+def _calls(templates: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The usage limit's API call for each lifecycle event, tokens written as {LogicalId.Attr}."""
+    found = template(templates, STACK).find_resources("Custom::AWS")
+    (properties,) = resources(found)
+    return {
+        event: json.loads(joined(properties[event])) for event in ("Create", "Update", "Delete")
+    }
+
+
+def test_a_daily_usage_limit_stops_queries(templates: dict[str, dict[str, Any]]) -> None:
+    calls = _calls(templates)
+    create = calls["Create"]
+    assert (create["service"], create["action"]) == ("redshift-serverless", "createUsageLimit")
+    assert create["parameters"] == {
+        "resourceArn": "{Workgroup.Workgroup.WorkgroupArn}",
+        "usageType": "serverless-compute",
+        "period": "daily",
+        "amount": REDSHIFT_DAILY_RPU_HOURS,
+        "breachAction": "deactivate",
+    }
+    assert create["physicalResourceId"] == {"responsePath": "usageLimit.usageLimitId"}
+    update = calls["Update"]
+    assert update["action"] == "updateUsageLimit"
+    assert update["parameters"]["amount"] == REDSHIFT_DAILY_RPU_HOURS
+    assert update["parameters"]["breachAction"] == "deactivate"
+    delete = calls["Delete"]
+    assert delete["action"] == "deleteUsageLimit"
+    assert delete["parameters"] == {"usageLimitId": "PHYSICAL:RESOURCEID:"}
+
+
+def test_usage_limit_custom_resource_may_only_manage_usage_limits(
+    templates: dict[str, dict[str, Any]],
+) -> None:
+    custom = [
+        s for s in statements(templates, STACK) if any(":" in a for a in as_list(s["Action"]))
+    ]
+    managing = [s for s in custom if not as_list(s["Action"])[0].startswith("s3:")]
+    assert managing
+    for statement in managing:
+        assert set(as_list(statement["Action"])) == {
+            "redshift-serverless:CreateUsageLimit",
+            "redshift-serverless:UpdateUsageLimit",
+            "redshift-serverless:DeleteUsageLimit",
+        }
+        assert sorted(joined(r) for r in as_list(statement["Resource"])) == [
+            "arn:aws:redshift-serverless:us-east-1:{AWS::AccountId}:usagelimit/*",
+            "{Workgroup.Workgroup.WorkgroupArn}",
+        ]
