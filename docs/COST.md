@@ -51,8 +51,7 @@ per billed minute, and a run of the daily chain is 7 Spark jobs. The dev lake is
 | **Phase 4** | | **about 5.80** (3.90 to 8.50) | |
 
 T4.6: the bulk EMR run $0.21; the Redshift load, checks and metrics $0.48; three live-tail days
-$0.72; seven drain-day runs, one for each later day that late lines arrive on, $1.68 (whether to keep
-them is Shubh's call; without them T4.6 is about $2.00); Kinesis and Firehose $0.16; S3 and the rest
+$0.72; seven drain-day runs, one for each later day that late lines arrive on, $1.68 (kept, Shubh's call on 2026-12-17; without them T4.6 would be about $2.00); Kinesis and Firehose $0.16; S3 and the rest
 $0.40.
 
 Not counted: EMR Serverless Flex (executors at 60% off, later starts), tried in T4.3, would cut EMR
@@ -61,3 +60,4 @@ by about 45%.
 ## Actual cost per session
 | Date | Session | Duration | Services | Actual (USD) | Estimate (USD) | Notes |
 |---|---|---|---|---|---|---|
+| 2026-12-17 | T4.2b: `cdk bootstrap` and HirestreamMonitoring, which stay deployed | 3 min | CloudFormation, S3 (one 7.7 KB template), SNS, Budgets, EventBridge | logged 2026-12-18 | 0 | Both budgets read $0.001 of actual spend right after the deploy: the console's own usage from before |
