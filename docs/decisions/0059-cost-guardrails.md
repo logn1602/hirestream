@@ -73,6 +73,12 @@ Facts checked on 2026-12-17:
 - The usage limit's Lambda and the buckets' auto-delete Lambda leave log groups behind after a destroy. `aws-status` lists them.
 - The first deploy of HirestreamMonitoring needs the alert address. Shubh confirms the topic's subscription from the email, and until then the budgets still email him directly.
 - `make aws-status` takes about 2.5 minutes across 17 Regions.
+- Only a deploy can check:
+  - that Budgets accepts a custom period that started before the deploy day (if it doesn't, the start moves to that day);
+  - that the custom resource's Lambda runtime has the Redshift Serverless SDK client;
+  - that the EMR application takes the cap.
+
+  The first is checked by HirestreamMonitoring's first deploy, the second in T4.4 and the third in T4.3.
 
 ## References
 - [AWS Budgets: creating a cost budget](https://docs.aws.amazon.com/cost-management/latest/userguide/create-cost-budget.html)
