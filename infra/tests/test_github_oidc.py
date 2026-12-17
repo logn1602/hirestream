@@ -35,6 +35,6 @@ def test_deploy_role_may_only_assume_the_bootstrap_roles(
     (statement,) = statements(templates, STACK)
     assert as_list(statement["Action"]) == ["sts:AssumeRole"]
     assert joined(statement["Resource"]) == (
-        f"arn:{{AWS::Partition}}:iam::{{AWS::AccountId}}:role/"
+        f"arn:aws:iam::{{AWS::AccountId}}:role/"
         f"cdk-{CDK_QUALIFIER}-*-role-{{AWS::AccountId}}-us-east-1"
     )

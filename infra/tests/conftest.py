@@ -22,10 +22,16 @@ STACKS = (
 )
 
 
+CDK_JSON = Path(__file__).parents[1] / "cdk.json"
+
+
 @pytest.fixture(scope="session")
 def assembly(tmp_path_factory: pytest.TempPathFactory) -> CloudAssembly:
+    # The feature flags `cdk synth` reads from cdk.json, so the tests check the same templates
+    # (cross-stack references, for one, differ without them).
+    context = json.loads(CDK_JSON.read_text())["context"]
     outdir = tmp_path_factory.mktemp("cdk.out")
-    return build(cdk.App(outdir=str(outdir))).synth()
+    return build(cdk.App(outdir=str(outdir), context=context)).synth()
 
 
 @pytest.fixture(scope="session")
@@ -69,6 +75,6 @@ def joined(value: Any) -> str:
         return "{" + str(value["Ref"]) + "}"
     if isinstance(value, dict) and "Fn::GetAtt" in value:
         return "{" + ".".join(value["Fn::GetAtt"]) + "}"
-    if isinstance(value, dict) and "Fn::ImportValue" in value:
-        return "{import}"
+    if isinstance(value, dict) and "Fn::GetStackOutput" in value:
+        return "{" + str(value["Fn::GetStackOutput"]["StackName"]) + "}"  # another stack's output
     return json.dumps(value)

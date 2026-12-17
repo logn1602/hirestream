@@ -104,4 +104,4 @@ def test_only_pipeline_roles_may_read_bronze(templates: dict[str, dict[str, Any]
     assert set(as_list(deny["Action"])) == {"s3:GetObject", "s3:GetObjectVersion"}
     assert joined(deny["Resource"]).endswith("/bronze/*")
     pattern = joined(deny["Condition"]["ArnNotLike"]["aws:PrincipalArn"])
-    assert pattern == f"arn:{{AWS::Partition}}:iam::{{AWS::AccountId}}:role/{PIPELINE_ROLE_PREFIX}*"
+    assert pattern == f"arn:aws:iam::{{AWS::AccountId}}:role/{PIPELINE_ROLE_PREFIX}*"

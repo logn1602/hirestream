@@ -43,9 +43,11 @@ def test_redshift_manages_the_admin_password(templates: dict[str, dict[str, Any]
 
 
 def test_copy_role_reads_gold_only(templates: dict[str, dict[str, Any]]) -> None:
-    (role,) = resources(template(templates, STACK).find_resources("AWS::IAM::Role"))
-    (trust,) = role["AssumeRolePolicyDocument"]["Statement"]
-    assert trust["Principal"] == {"Service": "redshift.amazonaws.com"}
+    roles = resources(template(templates, STACK).find_resources("AWS::IAM::Role"))
+    # The other role is CDK's, for the Lambda that empties the default security group's rules.
+    trusts = [r["AssumeRolePolicyDocument"]["Statement"] for r in roles]
+    principals = sorted(s["Principal"]["Service"] for found in trusts for s in found)
+    assert principals == ["lambda.amazonaws.com", "redshift.amazonaws.com"]
     for statement in statements(templates, STACK):
         actions = as_list(statement["Action"])
         assert all(a.startswith(("s3:GetObject", "s3:GetBucket", "s3:List")) for a in actions)
