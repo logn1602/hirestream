@@ -276,6 +276,24 @@ jobs:
         if: always() && steps.changed.outputs.run == 'true'
         run: make down
 
+  # SPEC §17: the CDK app (T4.1, ADR-0058): mypy, the stack tests, then `cdk synth` of the six
+  # stacks. No AWS credentials and no lookups: the stacks fix the Region and leave the account to
+  # deploy time. Without pyspark, it takes under 2 minutes, so it always runs and is required.
+  infra:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      # jsii runs aws-cdk-lib in Node, and the CDK CLI is an npm package (Makefile CDK_VERSION).
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          enable-cache: true
+      - run: uv sync --locked --no-default-groups --group dev --group infra
+      - run: make infra
+
   secrets:
     runs-on: ubuntu-latest
     timeout-minutes: 10

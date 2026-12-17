@@ -28,7 +28,8 @@
           { "context": "secrets", "integration_id": 15368 },
           { "context": "stack", "integration_id": 15368 },
           { "context": "e2e-tiny", "integration_id": 15368 },
-          { "context": "airflow", "integration_id": 15368 }
+          { "context": "airflow", "integration_id": 15368 },
+          { "context": "infra", "integration_id": 15368 }
         ]
       }
     }
