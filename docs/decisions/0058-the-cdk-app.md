@@ -29,15 +29,15 @@ Facts checked on 2026-12-17:
 |---|---|
 | `infra/` is a package beside `src/`: `app.py`, `config.py`, one module per stack in `stacks/`, `tests/`, `cdk.json`. It imports `hirestream.versions`, so ADR-0002's EMR release has one source | `infra/` |
 | `aws-cdk-lib` and `constructs` sit in a dependency group `infra`, outside the default groups, so `uv sync`, the test job and the Airflow image never install them. The CLI is pinned once, as `CDK_VERSION`, and runs through `npx` | `pyproject.toml`, `Makefile` |
-| `cdk.json` holds the feature flags `cdk init` writes for CLI 2.1151.0, `versionReporting: false` (no metadata resource and no CLI telemetry) and `notices: false`. The app runs from `infra/` with the repository root on `PYTHONPATH`, because the CLI hands the app a relative output folder | `infra/cdk.json` |
+| `cdk.json` holds the feature flags `cdk init` writes for CLI 2.1151.0, `versionReporting: false` (no metadata resource and no CLI telemetry) and `notices: false`. The tests synthesize with the same flags: without them, the templates differ (cross-stack references, partitions, the VPC's default security group). Among the flags, `defaultCrossStackReferences: weak` makes a stack read another's outputs (`Fn::GetStackOutput`) instead of importing exports, so no export ties two stacks together. The app runs from `infra/` with the repository root on `PYTHONPATH`, because the CLI hands the app a relative output folder | `infra/cdk.json`, `infra/tests/conftest.py` |
 | The Region is fixed and the account is not. Without lookups, synth needs no credentials, and `cdk deploy` takes the account from the profile. The tests require the manifest to have no missing context, and every stack's environment to be `aws://unknown-account/us-east-1` | `infra/app.py`, `test_app.py` |
 | The VPC names its AZs: us-east-1a, b and c. cfn-lint's W3010 notes it at synth, suppressed by default | `infra/config.py` |
 | Bronze stays readable only by pipeline roles. The lake's bucket policy denies `s3:GetObject` on `bronze/*` unless `aws:PrincipalArn` matches `role/hirestream-pipeline-*`, and EMR's job role is `hirestream-pipeline-emr`. A name pattern, because the job role's grants already make Compute depend on Lake, so Lake can't refer to the role. Neither the admin user nor the GitHub deploy role can read bronze | `stacks/lake.py`, `stacks/compute.py` |
-| Firehose adds the `AppendDelimiterToRecord` processor and writes `.jsonl.gz`, so objects are JSON Lines named like `FileSink`'s. Its errors go to `bronze/_firehose_errors/<source>/!{firehose:error-output-type}/<hour>/`, where they expire with bronze | `stacks/streaming.py` |
+| Each Firehose is the CloudFormation resource itself, with a role of its own. The L2 `DeliveryStream` would grant read, write and delete on the whole lake bucket; this role may only put objects under `bronze/<source>/` and `bronze/_firehose_errors/<source>/`. Firehose adds the `AppendDelimiterToRecord` processor and writes `.jsonl.gz`, so objects are JSON Lines named like `FileSink`'s, and its errors expire with bronze | `stacks/streaming.py` |
 | The alert address is the CloudFormation parameter `AlertEmail` (NoEcho), given at deploy. It never reaches a template, commit or log | `stacks/monitoring.py` |
 | GitHub OIDC uses the native `AWS::IAM::OIDCProvider`: no Lambda and no pinned thumbprint. The deploy role's trust requires, by `StringEquals`, the audience `sts.amazonaws.com` and the subject `repo:logn1602/hirestream:environment:aws-demo`. The role may only `sts:AssumeRole` the `cdk-hnb659fds-*` bootstrap roles, for one hour at most | `stacks/github_oidc.py` |
 | `RemovalPolicies.of(app).destroy()` marks every resource `Delete`, buckets delete their objects, and the namespace takes no final snapshot | `infra/app.py` |
-| CI's `infra` job (Node 22, uv without pyspark) runs `make infra`: strict mypy on `infra/`, the 29 stack tests, then `cdk synth`. It takes 6 s on the laptop. It always runs, so it is a required check from this PR, and the ruleset is reapplied after the merge | `ci.yml`, `.github/rulesets/main.json` |
+| CI's `infra` job (Node 22, uv without pyspark) runs `make infra`: strict mypy on `infra/`, the 31 stack tests, then `cdk synth` of the 49 resources. It takes under 10 s on the laptop. It always runs, so it is a required check from this PR, and the ruleset is reapplied after the merge | `ci.yml`, `.github/rulesets/main.json` |
 
 T4.1 builds everything in SPEC §16's table except three items whose numbers depend on the
 account, which T4.2 adds:
@@ -61,6 +61,8 @@ from SPEC and Shubh, so they are in T4.1.
 - **`Fn::GetAZs` with `Fn::Select` for three AZs.** Equivalent at deploy, but named AZs make the
   template and the tests concrete. Either choice can land in an AZ that Redshift Serverless
   doesn't support in this account, and T4.4's deploy is where that shows.
+- **The L2 `DeliveryStream`.** Rejected. Its S3 destination grants read, write and delete on the
+  whole bucket, and passing a role of our own doesn't stop that grant.
 - **The custom-resource `OpenIdConnectProvider`.** Rejected. It runs a Lambda for something
   CloudFormation does natively.
 - **`StringLike` on `repo:logn1602/hirestream:*`.** Rejected. Any branch, pull request or tag of
@@ -80,6 +82,11 @@ from SPEC and Shubh, so they are in T4.1.
   - Redshift Serverless in us-east-1a, b and c (T4.4).
   - `AppendDelimiterToRecord` without dynamic partitioning (T4.6).
   - The provider without a thumbprint and the role from GitHub (T4.5).
+- **With weak references, CloudFormation doesn't stop the lake's stack being deleted while
+  Compute, Streaming or Warehouse still read its outputs.** `cdk destroy --all` deletes in
+  dependency order; deleting one stack by hand must start with the dependents.
+- **The VPC adds CDK's custom resource that removes the default security group's rules,** a
+  small Lambda that runs only at deploy.
 - **`cdk destroy --all` doesn't remove `cdk bootstrap`'s `CDKToolkit` stack,** or its bucket and
   ECR repository. T4.5's destroy and T4.6's final check must cover them.
 - **ADR-0003 G11's "SSO profile" now means the `hirestream` profile of `aws login`,** and
