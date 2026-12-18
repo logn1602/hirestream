@@ -1,7 +1,14 @@
 # COST: HireStream
 
 Cloud cost: a written estimate before the first deploy (T4.2), then the actual cost of every cloud
-session from Cost Explorer, logged the next day. Rules: `CLAUDE.md` → Cloud and cost guardrails.
+session, logged once AWS has settled the day. Rules: `CLAUDE.md` → Cloud and cost guardrails.
+
+Actuals come from the daily tripwire's own history, which is free: `aws budgets
+describe-budget-performance-history --budget-name hirestream-daily-tripwire --account-id <id>`
+gives each UTC day's actual spend, credits and refunds excluded, once AWS has billed it (a day
+or so later). A day with two sessions is split by what each one measured: EMR's billed usage per
+run, the PUTs of its uploads, Redshift's RPU-seconds. Print only the dates and the rounded
+amounts: the account id must not reach a log.
 
 ## Guardrails
 All of them are in place before anything billable is deployed (ADR-0059). Budgets are alarms: billing
@@ -34,7 +41,7 @@ Prices for us-east-1, from AWS's Price List API on 2026-12-07:
 | S3 | $0.023 per GB-month, $0.005 per 1,000 PUT or LIST requests, $0.0004 per 1,000 GETs |
 | Secrets Manager | $0.40 per secret-month, prorated (Redshift's managed admin password) |
 | Budgets without actions, SNS email, EventBridge rules on AWS events, IAM and OIDC, the S3 gateway endpoint, CloudFormation | Free |
-| Cost Explorer API | $0.01 per request: read the actual cost in the console instead |
+| Cost Explorer API | $0.01 per request: the daily budget's history gives the actuals free instead |
 
 Assumptions: each EMR job runs a 2 vCPU / 8 GB driver and two 4 vCPU / 16 GB executors, about $0.01
 per billed minute, and a run of the daily chain is 7 Spark jobs. The dev lake is 191 MB of bronze
@@ -48,7 +55,8 @@ per billed minute, and a run of the daily chain is 7 Spark jobs. The dev lake is
 | T4.3b | About 20 tiny debug jobs, a tiny run and a dev bulk run on EMR, S3 | 1.00 | 1.50 |
 | T4.3c | Nothing (code only) | 0 | |
 | T4.3d | The storage check on S3, standard and Flex; the dev lake uploaded again; the dev chain's seven jobs on Flex and one silver source rebuilt again; S3 | 0.40 | 0.60 |
-| T4.4 | About 45 active minutes at 4 RPU; gold uploaded from the local lake, so no EMR | 1.10 | 1.65 |
+| T4.4 | Nothing (code only; read-only calls) | 0 | |
+| T4.4b | About 45 active minutes at 4 RPU; gold uploaded from the local lake, so no EMR | 1.10 | 1.65 |
 | T4.5 | Deploy and destroy twice, idle | 0.05 | |
 | T4.6 | The dev demo, one session of about 5 hours | 3.65 | 5.45 |
 | **Phase 4** | | **about 6.20** (4.20 to 9.10) | |
@@ -76,6 +84,6 @@ the estimate gives T4.6's bulk run.
 ## Actual cost per session
 | Date | Session | Duration | Services | Actual (USD) | Estimate (USD) | Notes |
 |---|---|---|---|---|---|---|
-| 2026-12-17 | T4.2b: `cdk bootstrap` and HirestreamMonitoring, which stay deployed | 3 min | CloudFormation, S3 (one 7.7 KB template), SNS, Budgets, EventBridge | logged 2026-12-18 | 0 | Both budgets read $0.001 of actual spend right after the deploy: the console's own usage from before |
-| 2026-12-17 | T4.3b: the first EMR session: HirestreamLake and HirestreamCompute, the salt, the chain's seven jobs on a tiny lake and on the dev lake, destroyed | 2 h 15 min | EMR Serverless, S3, CloudFormation, SSM, CloudWatch Logs | EMR $0.26 as billed per run; S3 and the rest logged 2026-12-19 | 1.00 | 15 job runs, one refused before it started a worker: tiny $0.08, dev $0.18. 21,183 files uploaded ($0.11 in PUTs), plus the jobs' own requests: about $0.45 in all, under the $1.50 stop |
-| 2026-12-18 | T4.3d: HirestreamLake and HirestreamCompute, the storage check twice, the dev lake uploaded, the dev chain's seven jobs on Flex, ATS silver rebuilt, destroyed | 13 h 30 min, about 1.5 h of it awake (NOTES 2026-12-18) | EMR Serverless, S3, CloudFormation, SSM, CloudWatch Logs | EMR $0.20 at the standard rate, an upper bound for Flex; the bill, with S3 and the rest, logged 2026-12-19 | 0.40 | 10 job runs, all succeeded: the checks $0.012, the chain $0.180, the rebuild $0.006. 17,494 files uploaded ($0.09 in PUTs) plus the jobs' requests: about $0.34 in all, under the $0.60 stop. Flex's real saving shows on the bill, about $0.08 if the 60% applies to everything but the driver |
+| 2026-12-17 | T4.2b: `cdk bootstrap` and HirestreamMonitoring, which stay deployed | 3 min | CloudFormation, S3 (one 7.7 KB template), SNS, Budgets, EventBridge | from the budget's history once 2026-12-17 settles | 0 | Both budgets read $0.001 of actual spend right after the deploy: the console's own usage from before |
+| 2026-12-17 | T4.3b: the first EMR session: HirestreamLake and HirestreamCompute, the salt, the chain's seven jobs on a tiny lake and on the dev lake, destroyed | 2 h 15 min | EMR Serverless, S3, CloudFormation, SSM, CloudWatch Logs | EMR $0.26 as billed per run; the rest from the budget's history once 2026-12-18 settles | 1.00 | 15 job runs, one refused before it started a worker: tiny $0.08, dev $0.18. 21,183 files uploaded ($0.11 in PUTs), plus the jobs' own requests: about $0.45 in all, under the $1.50 stop |
+| 2026-12-18 | T4.3d: HirestreamLake and HirestreamCompute, the storage check twice, the dev lake uploaded, the dev chain's seven jobs on Flex, ATS silver rebuilt, destroyed | 13 h 30 min, about 1.5 h of it awake (NOTES 2026-12-18) | EMR Serverless, S3, CloudFormation, SSM, CloudWatch Logs | EMR $0.20 at the standard rate, an upper bound for Flex; the rest from the budget's history once 2026-12-18 settles | 0.40 | 10 job runs, all succeeded: the checks $0.012, the chain $0.180, the rebuild $0.006. 17,494 files uploaded ($0.09 in PUTs) plus the jobs' requests: about $0.34 in all, under the $0.60 stop. Flex's real saving shows on the bill, about $0.08 if the 60% applies to everything but the driver |

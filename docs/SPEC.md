@@ -432,7 +432,7 @@ Gold rebuilds the affected partitions: touched partitions reported by silver ∪
   3. Upsert into `gold.<table>`: `MERGE` on the grain key for dimensions and `fct_application_pipeline`; delete + insert over the touched date range for date-partitioned facts.
   4. Verify row counts (and a column checksum) against the Parquet and write `ops.load_audit`. A mismatch fails the run (X-04).
   5. `ANALYZE` the changed tables.
-- Redshift is reached only through the Data API (IAM auth, no public endpoint).
+- Redshift is reached only through the Data API (no public endpoint), signed in with the namespace's managed admin secret; IAM decides who may call it and read the secret (ADR-0062).
 - `metrics` views implement M01–M11 in portable SQL. Dialect-specific variants only when unavoidable, and tested on Postgres in CI.
 
 ## 12. Data quality
@@ -545,7 +545,7 @@ Every resource is tagged `project=hirestream`, `owner=logn1602`, `env=demo`. `Re
 | `HirestreamLake` | Lake bucket (block public access, SSE-S3, TLS-only policy; lifecycle expires `bronze/` and `quarantine/` after 30 days; bronze readable only by pipeline roles) and an artifacts bucket |
 | `HirestreamStreaming` | Kinesis Data Streams `hirestream-interview-events` and `hirestream-jobboard-events` (provisioned, 1 shard, 24 h retention). A Firehose per stream into `bronze/<source>/yyyy=!{timestamp:yyyy}/mm=!{timestamp:MM}/dd=!{timestamp:dd}/hh=!{timestamp:HH}/`, error prefix using `!{firehose:error-output-type}`, GZIP, buffering 64 MiB / 300 s |
 | `HirestreamCompute` | EMR Serverless Spark application (release from ADR-0002; ARM64 if the release supports it; auto-start; auto-stop after 15 min idle; maximum capacity at or below the account's vCPU quota, 16 vCPU / 64 GB by default (ADR-0059); no pre-initialized capacity) and its job execution role |
-| `HirestreamWarehouse` | Minimal VPC (isolated subnets in 3 AZs, an S3 gateway endpoint, no NAT); Redshift Serverless namespace + workgroup (not publicly accessible, minimum base capacity, managed admin password); a **usage limit** on RPU-hours whose breach action stops user queries (5 a day, ADR-0059); an IAM role for `COPY` from `gold/` |
+| `HirestreamWarehouse` | Minimal VPC (isolated subnets in 3 AZs, an S3 gateway endpoint, no NAT); Redshift Serverless namespace + workgroup (not publicly accessible, minimum base capacity, managed admin password); a **usage limit** on RPU-hours whose breach action stops user queries (5 a day, ADR-0059); an IAM role for `COPY` from `gold/` and the load's manifests under `loads/` (ADR-0062) |
 | `HirestreamMonitoring` | SNS topic + email subscription (address passed at deploy time, never committed); two AWS Budgets cost budgets, credits excluded: $15 over a custom period alerting at 50/80/100%, and a $1/day tripwire (ADR-0059); EventBridge rule routing EMR Serverless job failures to SNS |
 
 Cost rules: every billable action goes through `hirestream cloud …` or `make cloud-*`; a written estimate in COST.md precedes the first deploy; every cloud session ends with destroying its stacks (`make cloud-destroy`) and a check that nothing of it remains (`make aws-status`), and the actual cost from Cost Explorer is logged the next day. `HirestreamMonitoring` and `HirestreamGithubOidc` stay deployed between sessions, so the tripwire can see what a session left running (ADR-0059).

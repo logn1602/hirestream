@@ -1,6 +1,6 @@
 """What a load reloads (ADR-0032): from what the warehouse holds and the live version's files."""
 
-from pathlib import Path
+import pyarrow.fs as pafs
 
 from hirestream.warehouse import load
 from hirestream.warehouse.gold_files import WHOLE, GoldTable, Partition
@@ -8,8 +8,8 @@ from hirestream.warehouse.load import Strategy
 
 
 def table(name: str, version: str, prints: dict[str, str], by: str | None = None) -> GoldTable:
-    parts = {v: Partition(v, (), 1, fp) for v, fp in prints.items()}
-    return GoldTable(name, version, Path("/lake"), by, parts)
+    parts = {v: Partition(v, (), (), 1, fp) for v, fp in prints.items()}
+    return GoldTable(name, version, "/lake", by, parts, pafs.LocalFileSystem())
 
 
 def test_a_whole_table_reloads_when_its_files_change() -> None:

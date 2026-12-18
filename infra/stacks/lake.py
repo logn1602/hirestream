@@ -7,7 +7,13 @@ from aws_cdk import aws_iam as iam
 from aws_cdk import aws_s3 as s3
 from constructs import Construct
 
-from infra.config import LAKE_EXPIRING_PREFIXES, LAKE_EXPIRY_DAYS, PIPELINE_ROLE_PREFIX
+from infra.config import (
+    LAKE_EXPIRING_PREFIXES,
+    LAKE_EXPIRY_DAYS,
+    LOADS_EXPIRY_DAYS,
+    LOADS_PREFIX,
+    PIPELINE_ROLE_PREFIX,
+)
 
 
 def _bucket(scope: Construct, construct_id: str, name: str) -> s3.Bucket:
@@ -42,6 +48,11 @@ class LakeStack(cdk.Stack):
                 prefix=prefix,
                 expiration=cdk.Duration.days(LAKE_EXPIRY_DAYS),
             )
+        self.lake_bucket.add_lifecycle_rule(
+            id="expire-loads",
+            prefix=LOADS_PREFIX,
+            expiration=cdk.Duration.days(LOADS_EXPIRY_DAYS),
+        )
         # Bronze holds the HRIS export's names and emails before silver hashes them, so only the
         # pipeline's roles may read it: not the admin user, not the GitHub deploy role.
         pipeline_roles = f"arn:{self.partition}:iam::{self.account}:role/{PIPELINE_ROLE_PREFIX}*"

@@ -28,7 +28,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "boto3-stubs[cloudformation,emr-serverless,kinesis,s3,ssm]>=1.45.3",
+    "boto3-stubs[cloudformation,emr-serverless,kinesis,redshift-data,s3,ssm]>=1.45.3",
     "jsonschema>=4.26.0",
     "moto[kinesis,s3,ssm]>=5.2.3",
     "mypy>=2.3.1",

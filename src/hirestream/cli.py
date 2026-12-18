@@ -901,7 +901,8 @@ def _step_ended(result: StepResult) -> None:
 @app.command("load")
 def load_warehouse(
     target: Annotated[
-        str, typer.Option(help="postgres, the local warehouse; Redshift comes with Phase 4.")
+        str,
+        typer.Option(help="postgres, the local warehouse; Redshift is `hirestream cloud load`."),
     ] = "postgres",
     tables: Annotated[
         str | None, typer.Option(help="Comma-separated gold tables, e.g. dim_date. Default: all.")
@@ -920,22 +921,17 @@ def load_warehouse(
     .env`)."""
     if target != "postgres":
         raise typer.BadParameter(
-            "choose postgres; Redshift comes with Phase 4", param_hint="--target"
+            "choose postgres; Redshift loads with `hirestream cloud load` (ADR-0062)",
+            param_hint="--target",
         )
     # Spark's types come with the gold schemas, but no session starts.
     from hirestream.config import PipelineConfigError, load_pipeline_config
-    from hirestream.transforms import gold
     from hirestream.warehouse import connect, gold_files, load
 
-    names = list(gold.TABLES)
-    if tables is not None:
-        names = [t.strip() for t in tables.split(",") if t.strip()]
-        if unknown := [n for n in names if n not in gold.TABLES]:
-            raise typer.BadParameter(
-                f"no such gold table: {', '.join(unknown)}; choose from {', '.join(gold.TABLES)}",
-                param_hint="--tables",
-            )
-        names = [n for n in gold.TABLES if n in names]  # gold's order, each once
+    try:
+        names = load.chosen(tables)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--tables") from exc
     try:
         lake = gold_files.LocalLake.at(load_pipeline_config().lake_paths())
     except (PipelineConfigError, gold_files.GoldFilesError) as exc:
@@ -961,16 +957,7 @@ def load_warehouse(
         raise typer.Exit(code=1) from exc
     typer.echo(f"run_id={rid} target=postgres warehouse={connect.describe(dsn)}")
     for t in result.tables:
-        rows = f"{t.rows:,} row{'' if t.rows == 1 else 's'}"
-        if t.status == "unchanged":
-            typer.echo(f"{t.table}: unchanged, {rows} (version {t.version})")
-            continue
-        if t.strategy == "partitions":
-            loaded, dropped = t.partitions_loaded, t.partitions_dropped
-            how = f"{loaded:,} date{'' if loaded == 1 else 's'} loaded, {dropped:,} dropped"
-        else:
-            how = "merged" if t.strategy == "merge" else "replaced"
-        typer.echo(f"{t.table}: {how}, {rows} (version {t.version}) · verified")
+        typer.echo(load.describe(t))
     attempts = result.dq_attempts
     typer.echo(f"dq results: {attempts:,} attempt{'' if attempts == 1 else 's'} loaded")
 

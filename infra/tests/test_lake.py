@@ -83,6 +83,22 @@ def test_bronze_and_quarantine_expire_after_30_days(templates: dict[str, dict[st
     )
 
 
+def test_the_loads_manifests_expire_after_a_day(templates: dict[str, dict[str, Any]]) -> None:
+    template(templates, STACK).has_resource_properties(
+        "AWS::S3::Bucket",
+        {
+            "BucketName": Match.object_like(
+                {"Fn::Join": ["", Match.array_with(["hirestream-lake-"])]}
+            ),
+            "LifecycleConfiguration": {
+                "Rules": Match.array_with(
+                    [Match.object_like({"Prefix": "loads/", "ExpirationInDays": 1})]
+                )
+            },
+        },
+    )
+
+
 def test_incomplete_uploads_are_aborted(templates: dict[str, dict[str, Any]]) -> None:
     for properties in resources(template(templates, STACK).find_resources("AWS::S3::Bucket")):
         rules = properties["LifecycleConfiguration"]["Rules"]

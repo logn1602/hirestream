@@ -61,6 +61,71 @@ def test_the_deployment_comes_from_the_stacks_outputs(
     assert found.job_role_name == "hirestream-pipeline-emr"
 
 
+WAREHOUSE = {
+    "WorkgroupName": "hirestream",
+    "NamespaceName": "hirestream",
+    "DatabaseName": "hirestream",
+    "CopyRoleArn": "arn:aws:iam::000000000000:role/copy",
+}
+SECRET = "arn:aws:secretsmanager:us-east-1:000000000000:secret:redshift!hirestream-admin-ab12"
+
+
+def serverless(namespace: dict[str, Any]) -> Any:
+    """A redshift-serverless client whose GetNamespace returns `namespace`."""
+    client = boto3.client("redshift-serverless", region_name="us-east-1")
+    stubber = Stubber(client)
+    stubber.add_response("get_namespace", {"namespace": namespace}, {"namespaceName": "hirestream"})
+    stubber.activate()
+    return client
+
+
+def test_the_warehouse_needs_the_lake_and_the_warehouse_but_not_compute(
+    stubbed: tuple["CloudFormationClient", Stubber],
+) -> None:
+    client, stubber = stubbed
+    stubber.add_response(
+        "describe_stacks", stack("HirestreamLake", LAKE), {"StackName": "HirestreamLake"}
+    )
+    stubber.add_response(
+        "describe_stacks",
+        stack("HirestreamWarehouse", WAREHOUSE),
+        {"StackName": "HirestreamWarehouse"},
+    )
+    found = aws.resolve_warehouse(client, serverless({"adminPasswordSecretArn": SECRET}))
+    assert found == aws.WarehouseDeployment(
+        lake_bucket=DEPLOYMENT.lake_bucket,
+        workgroup="hirestream",
+        namespace="hirestream",
+        database="hirestream",
+        copy_role_arn=WAREHOUSE["CopyRoleArn"],
+        secret_arn=SECRET,
+    )
+
+
+def test_a_namespace_without_its_admin_secret_is_refused(
+    stubbed: tuple["CloudFormationClient", Stubber],
+) -> None:
+    client, stubber = stubbed
+    for name, outputs in (("HirestreamLake", LAKE), ("HirestreamWarehouse", WAREHOUSE)):
+        stubber.add_response("describe_stacks", stack(name, outputs), {"StackName": name})
+    with pytest.raises(CloudError, match="the namespace hirestream has no admin secret"):
+        aws.resolve_warehouse(client, serverless({"namespaceName": "hirestream"}))
+
+
+def test_a_namespace_it_cannot_read_is_named(
+    stubbed: tuple["CloudFormationClient", Stubber],
+) -> None:
+    client, stubber = stubbed
+    for name, outputs in (("HirestreamLake", LAKE), ("HirestreamWarehouse", WAREHOUSE)):
+        stubber.add_response("describe_stacks", stack(name, outputs), {"StackName": name})
+    refusing = boto3.client("redshift-serverless", region_name="us-east-1")
+    stub = Stubber(refusing)
+    stub.add_client_error("get_namespace", "AccessDeniedException", "not allowed")
+    stub.activate()
+    with pytest.raises(CloudError, match=r"cannot read the namespace hirestream: .*not allowed"):
+        aws.resolve_warehouse(client, refusing)
+
+
 def test_a_stack_not_deployed_is_named(stubbed: tuple["CloudFormationClient", Stubber]) -> None:
     client, stubber = stubbed
     stubber.add_client_error(

@@ -1,15 +1,17 @@
-"""`hirestream cloud`: the pipeline's jobs on AWS (SPEC §5.3, ADR-0060).
+"""`hirestream cloud`: the pipeline's jobs on AWS (SPEC §5.3, ADR-0060, ADR-0062).
 
 `submit` runs silver, gold or a gate on EMR Serverless, `upload` copies a local lake's landed
-files into the lake bucket, and `put-salt` puts the PII salt into SSM Parameter Store. Each one
-bills or writes to the account, so this repository's rules have each one approved before it runs
-(CLAUDE.md), and each prints what it will do first. boto3 is imported inside the commands, so the
-rest of the CLI doesn't pay for it.
+files (or its live gold) into the lake bucket, `load` loads gold into Redshift Serverless, and
+`put-salt` puts the PII salt into SSM Parameter Store. Each one bills or writes to the account,
+so this repository's rules have each one approved before it runs (CLAUDE.md), and each prints
+what it will do first. boto3 is imported inside the commands, so the rest of the CLI doesn't pay
+for it.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import re
 import secrets
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -49,6 +51,7 @@ Flex = Annotated[
     ),
 ]
 FLEX_MIN_EXECUTOR_CORES = 4  # EMR refuses Flex executors of 1 or 2 vCPU
+RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 
 
 @submit_app.command("silver")
@@ -261,25 +264,35 @@ def _submit(
 @cloud_app.command("upload")
 def upload(
     lake: Annotated[Path, typer.Option(help="The local lake to copy from.")] = Path("data/lake"),
+    gold: Annotated[
+        bool,
+        typer.Option(
+            "--gold",
+            help="Copy gold's live versions and their pointers instead, for `cloud load`.",
+        ),
+    ] = False,
     dry_run: Annotated[bool, typer.Option(help="Say what would be sent; send nothing.")] = False,
     replace: Annotated[
         bool, typer.Option(help="Overwrite objects that differ from the local files.")
     ] = False,
 ) -> None:
-    """Copy a local lake's bronze/, _runs/ and state/ats_watermarks/ to the lake bucket, skipping
-    what is already there (ADR-0060). Standard S3 requests: well under a cent for a dev lake."""
+    """Copy a local lake's bronze/, _runs/ and state/ats_watermarks/ to the lake bucket, or with
+    --gold its live gold versions and then their pointers, skipping what is already there
+    (ADR-0060, ADR-0062). Standard S3 requests: well under a cent for a dev lake."""
     from hirestream.cloud import upload as uploads
     from hirestream.cloud.aws import CloudError
 
-    session, deployment = _connect()
+    session, bucket = _lake_bucket()
     s3 = session.client("s3")
     try:
-        found = uploads.plan(s3, deployment.lake_bucket, lake)
+        groups = uploads.live_gold(lake) if gold else None
+        found = uploads.plan(s3, bucket, lake, groups)
     except CloudError as exc:
         _fail(f"cloud upload: {exc}")
     files = len(found.new) + len(found.different)
+    what = "live gold" if gold else "landed files"
     typer.echo(
-        f"cloud upload: {lake} to s3://{deployment.lake_bucket}: {len(found.new):,} new, "
+        f"cloud upload: {lake}'s {what} to s3://{bucket}: {len(found.new):,} new, "
         f"{len(found.different):,} different, {found.same:,} already there; "
         f"{files:,} file{'' if files == 1 else 's'}, {found.bytes_to_send / 2**20:,.1f} MiB to send"
     )
@@ -288,10 +301,83 @@ def upload(
             typer.echo(f"would send {key}")
         return
     try:
-        sent = uploads.upload(s3, deployment.lake_bucket, found, replace=replace, echo=typer.echo)
+        sent = uploads.upload(s3, bucket, found, replace=replace, echo=typer.echo)
     except CloudError as exc:
         _fail(f"cloud upload: {exc}")
     typer.echo(f"cloud upload: sent {sent:,} file{'' if sent == 1 else 's'}")
+
+
+@cloud_app.command("load")
+def load(
+    tables: Annotated[
+        str | None, typer.Option(help="Comma-separated gold tables, e.g. dim_date. Default: all.")
+    ] = None,
+    run_id: Annotated[str | None, typer.Option(help="Default: <UTC time>-load-<4 hex>.")] = None,
+    full: Annotated[
+        bool,
+        typer.Option(
+            "--full", help="Replace every table from its Parquet, whatever the warehouse holds."
+        ),
+    ] = False,
+) -> None:
+    """Load gold's live versions from the lake bucket into Redshift Serverless (SPEC §11,
+    ADR-0062), as `hirestream load` does into Postgres: only what changed, each table copied
+    into staging, checked against its Parquet, then published in one transaction that checks it
+    again. Bills the workgroup's RPU-seconds while statements run (docs/COST.md)."""
+    from hirestream.cloud import aws, redshift, redshift_load
+    from hirestream.warehouse import load as loads
+
+    try:
+        names = loads.chosen(tables)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--tables") from exc
+    started = datetime.now(UTC)
+    rid = run_id or f"{started:%Y%m%dT%H%M%SZ}-load-{secrets.token_hex(2)}"
+    if not RUN_ID.fullmatch(rid):  # it names the manifests' folder and goes into SQL literals
+        raise typer.BadParameter(
+            "letters, digits, '.', '_', ':' and '-', starting with a letter or digit",
+            param_hint="--run-id",
+        )
+    try:
+        session = aws.session()
+        found = aws.resolve_warehouse(
+            session.client("cloudformation"), session.client("redshift-serverless")
+        )
+    except aws.CloudError as exc:
+        _fail(f"cloud load: {exc}")
+    count = len(names)
+    typer.echo(
+        f"cloud load: {count} gold table{'' if count == 1 else 's'} from s3://{found.lake_bucket}"
+        f" into workgroup {found.workgroup}, database {found.database}, run {rid}"
+        f"{', every table in full' if full else ''}"
+    )
+    api = redshift.DataApi(
+        session.client("redshift-data"),
+        redshift.Warehouse(found.workgroup, found.database, found.secret_arn),
+        echo=lambda line: typer.echo(line, err=True),
+    )
+    try:
+        result = redshift_load.load(
+            api,
+            session.client("s3"),
+            redshift_load.s3_lake(session, found.lake_bucket),
+            names,
+            rid,
+            redshift_load.Target(found.lake_bucket, found.copy_role_arn),
+            full=full,
+            echo=typer.echo,
+        )
+    except (loads.LoadError, aws.CloudError, OSError) as exc:  # OSError: pyarrow's S3 reads
+        _fail(f"cloud load: {exc}")
+    except KeyboardInterrupt:
+        typer.echo(
+            "cloud load: interrupted; the statement it was waiting on is cancelled, and a "
+            "table's publish step commits whole or not at all",
+            err=True,
+        )
+        raise typer.Exit(code=130) from None
+    for t in result.tables:
+        typer.echo(loads.describe(t))
 
 
 @cloud_app.command("put-salt")
@@ -316,6 +402,20 @@ def put_salt(
     except aws.CloudError as exc:
         _fail(f"cloud put-salt: {exc}")
     typer.echo(f"cloud put-salt: {salt.PARAMETER} {outcome} (salt fingerprint {key.fingerprint})")
+
+
+def _lake_bucket() -> tuple[boto3.Session, str]:
+    """The session and the lake bucket, which HirestreamLake alone gives."""
+    from hirestream.cloud import aws
+
+    try:
+        session = aws.session()
+        outputs = aws.stack_outputs(session.client("cloudformation"), "HirestreamLake")
+    except aws.CloudError as exc:
+        _fail(f"cloud: {exc}")
+    if "LakeBucketName" not in outputs:
+        _fail("cloud: HirestreamLake has no output LakeBucketName: deploy it again")
+    return session, outputs["LakeBucketName"]
 
 
 def _connect() -> tuple[boto3.Session, Deployment]:

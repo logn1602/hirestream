@@ -77,6 +77,31 @@ class Run:
     dq_attempts: int = 0  # the DQ attempts loaded into ops.dq_results
 
 
+def chosen(tables: str | None) -> list[str]:
+    """`--tables`: comma-separated gold tables, in gold's order, each once; all by default."""
+    if tables is None:
+        return list(gold.TABLES)
+    names = [t.strip() for t in tables.split(",") if t.strip()]
+    if unknown := [n for n in names if n not in gold.TABLES]:
+        raise ValueError(
+            f"no such gold table: {', '.join(unknown)}; choose from {', '.join(gold.TABLES)}"
+        )
+    return [n for n in gold.TABLES if n in names]
+
+
+def describe(t: TableLoad) -> str:
+    """A table's line in a load's report."""
+    rows = f"{t.rows:,} row{'' if t.rows == 1 else 's'}"
+    if t.status == "unchanged":
+        return f"{t.table}: unchanged, {rows} (version {t.version})"
+    if t.strategy == "partitions":
+        loaded, dropped = t.partitions_loaded, t.partitions_dropped
+        how = f"{loaded:,} date{'' if loaded == 1 else 's'} loaded, {dropped:,} dropped"
+    else:
+        how = "merged" if t.strategy == "merge" else "replaced"
+    return f"{t.table}: {how}, {rows} (version {t.version}) · verified"
+
+
 def strategy(name: str) -> Strategy:
     if name in GRAIN:
         return "merge"

@@ -1,4 +1,5 @@
-"""HirestreamWarehouse: a private workgroup in three isolated subnets, COPY reading gold only."""
+"""HirestreamWarehouse: a private workgroup in three isolated subnets, COPY reading gold and the
+load's manifests only."""
 
 import json
 from typing import Any
@@ -48,7 +49,9 @@ def test_redshift_manages_the_admin_password(templates: dict[str, dict[str, Any]
     assert "AdminUserPassword" not in namespace
 
 
-def test_copy_role_reads_gold_only(templates: dict[str, dict[str, Any]]) -> None:
+def test_copy_role_reads_gold_and_the_loads_manifests_only(
+    templates: dict[str, dict[str, Any]],
+) -> None:
     roles = resources(template(templates, STACK).find_resources("AWS::IAM::Role"))
     # The other two are CDK's, for the Lambdas that empty the default security group's rules and
     # manage the usage limit.
@@ -61,7 +64,17 @@ def test_copy_role_reads_gold_only(templates: dict[str, dict[str, Any]]) -> None
         actions = as_list(statement["Action"])
         assert all(a.startswith(("s3:GetObject", "s3:GetBucket", "s3:List")) for a in actions)
         objects = [joined(r) for r in as_list(statement["Resource"]) if "/" in joined(r)]
-        assert all(r.endswith("/gold/*") for r in objects), objects
+        assert all(r.endswith(("/gold/*", "/loads/*")) for r in objects), objects
+    read = {joined(r) for s in found for r in as_list(s["Resource"]) if "/" in joined(r)}
+    assert {r.rpartition("/")[0].rpartition("/")[2] for r in read} == {"gold", "loads"}
+
+
+def test_the_load_finds_the_database_through_the_outputs(
+    templates: dict[str, dict[str, Any]],
+) -> None:
+    outputs = template(templates, STACK).find_outputs("*")
+    assert {"WorkgroupName", "NamespaceName", "DatabaseName", "CopyRoleArn"} <= set(outputs)
+    assert outputs["DatabaseName"]["Value"] == "hirestream"
 
 
 def _calls(templates: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
