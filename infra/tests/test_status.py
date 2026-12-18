@@ -1,6 +1,6 @@
-"""infra/status.sh (`make aws-status`) on what a destroyed EMR Serverless application leaves in
-the tagging index: the application, TERMINATED, and its job runs (T4.3b). A stub `aws` on PATH
-answers the calls; every other service reports nothing."""
+"""infra/status.sh (`make aws-status`) on what a destroyed stack leaves behind: an EMR Serverless
+application, TERMINATED, and its job runs in the tagging index, and the log groups its Lambdas made
+(T4.3b). A stub `aws` on PATH answers the calls; every other service reports nothing."""
 
 import os
 import subprocess
@@ -17,6 +17,7 @@ case "$*" in
   *"sts get-caller-identity"*) echo "arn:aws:iam::$STUB_ACCOUNT:user/test" ;;
   *"ec2 describe-regions"*) echo us-east-1 ;;
   *"get-resources"*) cat "$STUB_TAGGED" ;;
+  *"describe-log-groups"*) cat "$STUB_LOGS" ;;
   *"emr-serverless get-application"*)
     state=$(sed -n "s/^$app //p" "$STUB_APPS")
     case "$state" in
@@ -34,19 +35,23 @@ def app_arn(app: str, run: str | None = None) -> str:
     return arn if run is None else f"{arn}/jobruns/{run}"
 
 
-def status(tmp_path: Path, tagged: list[str], apps: dict[str, str]) -> tuple[int, str]:
+def status(
+    tmp_path: Path, tagged: list[str], apps: dict[str, str], logs: tuple[str, ...] = ()
+) -> tuple[int, str]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "aws").write_text(STUB)
     (bin_dir / "aws").chmod(0o755)
     (tmp_path / "tagged").write_text("".join(f"{arn}\tNone\n" for arn in tagged))
     (tmp_path / "apps").write_text("".join(f"{a} {s}\n" for a, s in apps.items()))
+    (tmp_path / "logs").write_text("\t".join(logs) or "None")
     env = {
         **os.environ,
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "STUB_ACCOUNT": ACCOUNT,
         "STUB_TAGGED": str(tmp_path / "tagged"),
         "STUB_APPS": str(tmp_path / "apps"),
+        "STUB_LOGS": str(tmp_path / "logs"),
     }
     done = subprocess.run(
         ["bash", str(SCRIPT), "test-profile"], env=env, capture_output=True, text=True, check=False
@@ -70,3 +75,22 @@ def test_a_live_application_and_one_it_cannot_look_up_are_left_behind(tmp_path: 
     assert "== LEFT BEHIND (3)" in out
     assert "tagged: arn:aws:emr-serverless:us-east-1:<account>:/applications/00live " in out
     assert ACCOUNT not in out
+
+
+def test_a_session_stacks_log_groups_are_left_behind_and_a_persistent_ones_listed(
+    tmp_path: Path,
+) -> None:
+    lake = "/aws/lambda/HirestreamLake-CustomS3AutoDeleteObjectsCustomReso-abc"
+    oidc = "/aws/lambda/HirestreamGithubOidc-CustomAWSCDKOpenIdConnect-def"
+    code, out = status(tmp_path, [], {}, logs=(lake, oidc))
+    assert code == 1
+    assert f"   log groups: {lake}\n" in out
+    assert f"-- us-east-1: log groups: {oidc}\n" in out
+    assert "== LEFT BEHIND (1)" in out
+
+
+def test_a_persistent_stacks_log_groups_alone_leave_nothing_behind(tmp_path: Path) -> None:
+    oidc = "/aws/lambda/HirestreamGithubOidc-CustomAWSCDKOpenIdConnect-def"
+    code, out = status(tmp_path, [], {}, logs=(oidc,))
+    assert code == 0, out
+    assert "== nothing of a session left" in out
