@@ -34,10 +34,11 @@ def submitted(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     monkeypatch.setattr(aws, "resolve", lambda client: DEPLOYMENT)
 
     def run(s3: str, client: str, deployment: Any, spec: JobSpec, *args: Any, **kw: Any) -> JobRun:
-        calls.append({"s3": s3, "emr": client, "spec": spec, "args": args})
+        calls.append({"s3": s3, "emr": client, "spec": spec, "args": args, "kw": kw})
         state = "FAILED" if spec.run_id == "fails" else "SUCCESS"
         details = "Job failed" if state == "FAILED" else ""
-        return JobRun("jr1", state, details, "driver says hi\n", "driver warns\n", BILLED)
+        out, err = "driver says hi\n", "driver warns\n"
+        return JobRun("jr1", state, details, out, err, BILLED, kw.get("flex", False))
 
     monkeypatch.setattr(emr, "run", run)
     return calls
@@ -67,6 +68,42 @@ def test_submit_silver_sends_a_spec_that_names_the_salt(
     assert "driver says hi" in out and "driver warns" in out
     assert "job run jr1: SUCCESS; billed 0.123 vCPU-hours, 0.500 GB-hours" in out
     assert TEST_SALT not in result.output
+
+
+def test_jobs_run_standard_unless_flex_is_asked_for(submitted: list[dict[str, Any]]) -> None:
+    result = runner.invoke(app, ["cloud", "submit", "gold"])
+    assert result.exit_code == 0, result.output
+    assert submitted[0]["kw"]["flex"] is False
+    assert "Flex" not in plain(result.output)
+    result = runner.invoke(app, ["cloud", "submit", "silver", "--source", "jobboard", "--flex"])
+    assert result.exit_code == 0, result.output
+    assert submitted[1]["kw"]["flex"] is True
+    out = plain(result.output)
+    assert "up to 2 executors of 4 vCPU 14g on Flex capacity" in out
+    assert "job run jr1: SUCCESS, executors on Flex; billed" in out
+
+
+def test_flex_needs_executors_of_4_vcpu(
+    submitted: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hirestream.cloud import cli
+    from hirestream.config import EmrConfig, load_pipeline_config
+
+    small = EmrConfig(executor_cores=2, executor_memory="7g")
+    config = load_pipeline_config("cloud", environ={"HIRESTREAM_LAKE_ROOT": "s3a://b"})
+    monkeypatch.setattr(cli, "_cloud_config", lambda deployment: (config, small))
+    result = runner.invoke(app, ["cloud", "submit", "gold", "--flex"])
+    assert result.exit_code == 2
+    assert "Flex executors need 4 vCPU or more; cloud.yaml gives 2" in plain(result.output)
+    assert submitted == []
+
+
+def test_submit_check_sends_a_check_with_no_arguments(submitted: list[dict[str, Any]]) -> None:
+    result = runner.invoke(app, ["cloud", "submit", "check", "--run-id", "check-1"])
+    assert result.exit_code == 0, result.output
+    spec: JobSpec = submitted[0]["spec"]
+    assert (spec.job, spec.name, spec.run_id, dict(spec.args)) == ("check", "check", "check-1", {})
+    assert spec.pii_salt_parameter is None
 
 
 def test_a_stream_source_needs_no_salt(submitted: list[dict[str, Any]]) -> None:

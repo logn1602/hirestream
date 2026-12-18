@@ -156,6 +156,18 @@ def test_gold_runs_from_a_spec(
     assert "dim_source_channel: 6 rows · version emr-gold (published)" in out
 
 
+def test_the_storage_check_runs_from_a_spec(
+    spark: SparkSession, lake: Lake, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(spark, lake, "check", {}, run_id="emr-check") == 0
+    out = capsys.readouterr().out
+    assert "/lake; " in out and "LocalFileSystem, conditional create absent" in out
+    assert "ok: a second create of a key is refused" in out
+    assert "skipped: conditional replaces; a local lake has one writer (ADR-0061)" in out
+    assert out.rstrip().endswith("storage check: passed")
+    assert not lake.exists(lake.paths.state("checks", "emr-check"))
+
+
 def checks(layer: str, *ids: str) -> list[dict[str, Any]]:
     specs = load_dq_checks(Path("config/dq/checks.yaml"))
     return [dataclasses.asdict(s) for s in specs if s.layer == layer and (not ids or s.id in ids)]

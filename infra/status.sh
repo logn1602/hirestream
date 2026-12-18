@@ -107,11 +107,23 @@ for region in $regions; do
     out=$(call --region "$region" $service --output text)
     if [ -n "$out" ] && [ "$out" != "None" ]; then found+=("${service%% --query*}: $out"); fi
   done
-  # Log groups a Lambda made at run time outlive their stack; they cost cents a year, so they are
-  # listed, not counted.
+  # Log groups a Lambda made at run time outlive their stack. A session stack's count as left
+  # behind (`make cloud-destroy` sweeps them, infra/sweep-logs.sh); a persistent stack's are
+  # listed, since its Lambdas may write again.
   logs=$(call logs describe-log-groups --region "$region" \
     --log-group-name-prefix /aws/lambda/Hirestream --query 'logGroups[].logGroupName' --output text)
-  if [ -n "$logs" ] && [ "$logs" != "None" ]; then echo "-- $region: log groups to sweep: $logs"; fi
+  session_logs=()
+  other_logs=()
+  for group in $logs; do # Lambda log group names hold no spaces
+    [ "$group" = None ] && continue
+    owner=${group#/aws/lambda/} && owner=${owner%%-*}
+    case " $SESSION " in
+      *" $owner "*) session_logs+=("$group") ;;
+      *) other_logs+=("$group") ;;
+    esac
+  done
+  if [ ${#session_logs[@]} -gt 0 ]; then found+=("log groups: ${session_logs[*]}"); fi
+  if [ ${#other_logs[@]} -gt 0 ]; then echo "-- $region: log groups: ${other_logs[*]}"; fi
   if [ ${#found[@]} -gt 0 ]; then
     echo "-- $region"
     for line in "${found[@]}"; do

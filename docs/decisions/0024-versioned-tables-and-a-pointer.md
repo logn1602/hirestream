@@ -134,6 +134,7 @@ Dev, seed 1602, Spark's default 1 GB heap, run on the lake #32 had left in the o
   - If it doesn't, publish the pointer through the AWS SDK. A PUT with `If-Match` on the
     pointer's ETag (`If-None-Match: *` for a source's first) makes publishing a real
     compare-and-swap instead of check-then-replace.
+  - Answered in T4.3c: S3A 3.4.2 has both, and publishing uses them (ADR-0061).
 - **Gold:** gold's tables (T2.6 onward) should be versioned the same way.
 
 ## References

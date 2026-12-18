@@ -12,12 +12,13 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Final
 
 SPEC_VERSION: Final = 1
-JOBS: Final = ("silver", "gold", "dq")
+JOBS: Final = ("silver", "gold", "dq", "check")  # check: the store's writes (ADR-0061)
 EMR_DQ_LAYERS: Final = ("silver", "gold")  # the warehouse gate counts the warehouse, not the lake
 _REQUIRED: Final[Mapping[str, frozenset[str]]] = {
     "silver": frozenset({"source", "mode", "window_hours"}),
     "gold": frozenset({"tables", "mode", "reprocess_days", "interviewer_soft_cap"}),
     "dq": frozenset({"layer", "checks"}),
+    "check": frozenset(),
 }
 
 

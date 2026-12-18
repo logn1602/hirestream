@@ -29,6 +29,9 @@ def test_a_spec_survives_json_and_names_its_job() -> None:
     assert spec(job="dq", args={"layer": "gold", "checks": []}).name == "dq-gold"
     gold = {"tables": None, "mode": "full", "reprocess_days": 7, "interviewer_soft_cap": 4}
     assert spec(job="gold", args=gold).name == "gold"
+    check = spec(job="check", args={}, pii_salt_parameter=None)
+    assert JobSpec.from_json(check.to_json()) == check
+    assert check.name == "check"
 
 
 def test_the_json_is_sorted_and_compact() -> None:

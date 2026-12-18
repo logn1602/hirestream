@@ -16,7 +16,7 @@ data lags by hours. The brakes that act at once are the Redshift limit and the E
 | S3 lifecycle | `bronze/` and `quarantine/` expire after 30 days; incomplete uploads after 1 | Storage growing between sessions | `infra/stacks/lake.py` |
 | Tags | `project=hirestream`, `owner=logn1602`, `env=demo` on every resource that takes tags, budgets included; a stack test fails on a billable type without them. Activate `project` as a cost allocation tag in the Billing console once (free; it counts from that day) | Spend no one can attribute | `infra/app.py`, `test_app.py` |
 | No NAT gateway, internet gateway, Elastic IP, interface endpoint or customer-managed KMS key | A stack test fails on any of them | Hourly charges that never stop | `test_app.py` |
-| Teardown | `make cloud-destroy` removes a session's stacks (Lake, Streaming, Compute, Warehouse) and then runs `make aws-status`, which exits 1 if anything of a session is left in any Region. HirestreamMonitoring, HirestreamGithubOidc and `CDKToolkit` stay, free while idle | A forgotten deployment: about $0.75 a day, $0.72 of it Kinesis | `Makefile`, `infra/status.sh` |
+| Teardown | `make cloud-destroy` stops the EMR application, removes a session's stacks (Lake, Streaming, Compute, Warehouse), deletes the log groups their Lambdas made (`infra/sweep-logs.sh`), and then runs `make aws-status`, which exits 1 if anything of a session is left in any Region. HirestreamMonitoring, HirestreamGithubOidc and `CDKToolkit` stay, free while idle | A forgotten deployment: about $0.75 a day, $0.72 of it Kinesis | `Makefile`, `infra/status.sh` |
 | Approval and the stop rule | Every `make cloud-*` target asks Shubh first, with what it creates or removes, the cost and the teardown. A session that reaches 1.5 times its estimate stops and is re-planned with him | Surprises | `CLAUDE.md` |
 
 The worst a guardrail lets through: an hour of EMR at the cap ($0.97) plus a day of Redshift at the
@@ -46,18 +46,28 @@ per billed minute, and a run of the daily chain is 7 Spark jobs. The dev lake is
 | T4.2 | `cdk bootstrap`, HirestreamMonitoring (the topic, the rule, the budgets) | 0 | |
 | T4.3 | Nothing (code only; the salt parameter, when written, is free) | 0 | |
 | T4.3b | About 20 tiny debug jobs, a tiny run and a dev bulk run on EMR, S3 | 1.00 | 1.50 |
+| T4.3c | Nothing (code only) | 0 | |
+| T4.3d | The storage check on S3, standard and Flex; the dev lake uploaded again; the dev chain's seven jobs on Flex and one silver source rebuilt again; S3 | 0.40 | 0.60 |
 | T4.4 | About 45 active minutes at 4 RPU; gold uploaded from the local lake, so no EMR | 1.10 | 1.65 |
 | T4.5 | Deploy and destroy twice, idle | 0.05 | |
 | T4.6 | The dev demo, one session of about 5 hours | 3.65 | 5.45 |
-| **Phase 4** | | **about 5.80** (3.90 to 8.50) | |
+| **Phase 4** | | **about 6.20** (4.20 to 9.10) | |
 
 T4.6: the bulk EMR run $0.21; the Redshift load, checks and metrics $0.48; three live-tail days
 $0.72; seven drain-day runs, one for each later day that late lines arrive on, $1.68 (kept, Shubh's call on 2026-12-17; without them T4.6 would be about $2.00); Kinesis and Firehose $0.16; S3 and the rest
 $0.40.
 
-Not counted: EMR Serverless Flex (executors at 60% off, later starts), which would cut EMR by about
-45%. T4.3b didn't try it: it wasn't in the session's plan, and `cloud submit` has no option for it
-yet.
+EMR Serverless Flex runs the executors on spare capacity at about 60% off, the driver staying on
+standard, and may start them later: about 45% off a job at our sizing. Since T4.3c it is an option,
+`cloud submit --flex`, not the default (ADR-0060), and the estimates above assume standard. T4.3d
+measures it on the dev chain. A run's billed usage doesn't say what ran on Flex, so the session
+tally prices a Flex run at the standard rate, an upper bound; the bill gives the real figure.
+
+T4.3d's estimate: the two check jobs $0.02, the dev chain on Flex at most $0.20 at the standard
+rate (T4.3b's standard run billed $0.18), the silver rebuild $0.03; the upload's 17,494 PUTs $0.09
+and the jobs' own requests about $0.05; CloudWatch Logs, SSM and CloudFormation about $0.01. A Flex
+job that waits for executors bills its driver, about $0.12 an hour, for up to the 20 minutes EMR
+waits before failing it.
 
 Measured in T4.3b: a small job bills EMR's minimum, a minute of the driver and one executor (0.100
 vCPU-hours and 0.400 GB-hours, $0.006); the dev chain's seven jobs billed $0.18, against the $0.21

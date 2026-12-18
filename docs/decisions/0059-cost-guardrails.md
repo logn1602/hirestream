@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-17
-- **Task:** T4.2
+- **Task:** T4.2 (amended by T4.3c, the log group sweep)
 - **Deviates from:** SPEC §16 (HirestreamMonitoring's budget, the compute cap's example, which stacks a session destroys)
 
 ## Context
@@ -70,7 +70,7 @@ Facts checked on 2026-12-17:
 - Kinesis has no brake: two shards cost $0.72 a day whether or not anything is sent. HirestreamStreaming is deployed only for T4.6's session, and `aws-status` fails while it exists.
 - T4.6's Redshift use may pass 5 RPU-hours in a day. Raising the limit for that session is a change to `REDSHIFT_DAILY_RPU_HOURS` and a redeploy, with Shubh's OK.
 - If the workgroup were ever replaced (a new name), the custom resource would update the old workgroup's limit and leave the new one without a limit. Nothing renames it, and sessions deploy it fresh.
-- The usage limit's Lambda and the buckets' auto-delete Lambda leave log groups behind after a destroy. `aws-status` lists them.
+- The usage limit's Lambda and the buckets' auto-delete Lambda leave log groups behind after a destroy: Lambda makes them at run time, so CloudFormation never deletes them. Amended in T4.3c (2026-12-17), after T4.3b left two: `make cloud-destroy` runs `infra/sweep-logs.sh` after `cdk destroy`, which deletes the `/aws/lambda/<stack>-` log groups of each session stack that no longer exists, and `aws-status` counts a session stack's log groups as left behind. A retention period was the other way: it would only empty them.
 - The first deploy of HirestreamMonitoring needs the alert address. Shubh confirms the topic's subscription from the email, and until then the budgets still email him directly.
 - `make aws-status` takes about 2.5 minutes across 17 Regions.
 - Only a deploy can check:

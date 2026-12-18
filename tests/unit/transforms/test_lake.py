@@ -10,7 +10,7 @@ from pyspark.sql import Observation, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import DateType, LongType, StringType, StructField, StructType
 
-from hirestream.transforms.common.lake import LINE_SCHEMA, FileInfo, Lake, LakePaths
+from hirestream.transforms.common.lake import LINE_SCHEMA, FileInfo, Lake, LakePaths, Tagged
 from hirestream.transforms.common.lineage import ARRIVAL_TS, SOURCE_FILE, SOURCE_LINE
 from hirestream.transforms.common.observed import observed_metrics
 
@@ -150,6 +150,18 @@ def test_a_writer_that_loses_the_race_clobbers_nothing(
     monkeypatch.undo()
     assert lake.read_json(key) == {"winner": True}
     assert [f.key for f in lake.list_files(lake.paths.state())] == [key]
+
+
+def test_a_local_lake_reads_without_a_tag_and_swaps_unconditionally(lake: Lake) -> None:
+    key = lake.paths.state("current", "scheduling.json")
+    assert lake.read_json_tagged(key) is None
+    lake.swap_json(key, {"version": "v1"}, expected=None)
+    first = lake.read_json_tagged(key)
+    assert first == Tagged({"version": "v1"}, None)
+    lake.swap_json(key, {"version": "v2"}, expected=first)
+    # One writer locally: the caller compares, and the replace isn't conditional (ADR-0061).
+    lake.swap_json(key, {"version": "v3"}, expected=first)
+    assert lake.read_json(key) == {"version": "v3"}
 
 
 # -- tables -----------------------------------------------------------------------------------

@@ -29,6 +29,13 @@ from hirestream.transforms.common.session import jvm
 LAYERS: Final = ("bronze", "silver", "gold", "quarantine", "state", "ops")  # ops: DQ results
 DELETABLE: Final = ("silver", "gold", "quarantine", "state")  # never bronze (SPEC §8)
 FILE_NAME: Final = "_file_name"  # read_parquet_partitions: the file a row came from
+# S3A's conditional writes (Hadoop 3.4.2, HADOOP-19256; ADR-0061): a create sends
+# `If-None-Match: *`, a replace `If-Match: <etag>`, and S3 refuses either with a 412 that S3A
+# raises on close as RemoteFileChangedException.
+IF_ABSENT: Final = "fs.option.create.conditional.overwrite"
+IF_ETAG: Final = "fs.option.create.conditional.overwrite.etag"
+REFUSED: Final = "org.apache.hadoop.fs.s3a.RemoteFileChangedException"
+CONFLICT: Final = "ConditionalRequestConflict"  # a 409: another conditional write was in flight
 LINE_SCHEMA: Final = StructType(
     [
         StructField("value", StringType()),
@@ -103,6 +110,19 @@ class FileInfo:
     mtime_ms: int  # file mtime locally, LastModified on S3: the object's arrival (ADR-0012)
 
 
+class PreconditionFailed(RuntimeError):
+    """A conditional write on S3 found the object other than expected: another writer had
+    created or replaced it first (ADR-0061)."""
+
+
+@dataclass(frozen=True)
+class Tagged:
+    """A small JSON file and, on S3, the ETag it was read at, for a conditional replace."""
+
+    value: Any
+    etag: str | None  # None on a local lake, which has one writer and no conditions
+
+
 class Lake:
     """The lake seen from a Spark job: listings, small state files, and table reads and writes."""
 
@@ -156,11 +176,19 @@ class Lake:
 
     def write_new_text(self, key: str, text: str) -> None:
         """Write a small file that must not exist yet (state is append-only, like bronze).
+        Raises FileExistsError if the key exists, before or during the write.
 
-        The bytes go to a hidden temp file beside the target, which is then renamed into place,
-        so a reader sees either nothing or the whole file. Raises FileExistsError if the key
-        exists, before or during the write.
+        - **S3:** one PUT with `If-None-Match: *`, so S3 itself refuses a key that exists: two
+          writers racing for a key can't both win (ADR-0061). The object appears whole.
+        - **Local:** the bytes go to a hidden temp file beside the target, which is then renamed
+          into place, so a reader sees either nothing or the whole file.
         """
+        if self.paths.root.startswith("s3a:"):
+            try:
+                self._put(key, text, if_absent=True)
+            except PreconditionFailed:
+                raise FileExistsError(key) from None
+            return
         fs, path = self._resolve(key)
         if fs.exists(path):
             raise FileExistsError(key)
@@ -193,6 +221,70 @@ class Lake:
         except FileExistsError:
             if self.read_text(key) != _json_text(value):
                 raise
+
+    def store(self, key: str) -> str:
+        """The file system behind `key`, and whether it offers conditional creates (ADR-0061)."""
+        fs, path = self._resolve(key)
+        offers = bool(fs.hasPathCapability(path, IF_ABSENT))
+        return f"{fs.getClass().getName()}, conditional create {'offered' if offers else 'absent'}"
+
+    def read_json_tagged(self, key: str) -> Tagged | None:
+        """The JSON at `key` with, on S3, the ETag it was read at; None when there is none.
+
+        The ETag is read before the content: a change in between leaves an ETag older than the
+        content, so the replace that names it is refused, never a replace of content unseen.
+        """
+        fs, path = self._resolve(key)
+        try:
+            status = fs.getFileStatus(path)
+        except Exception as exc:  # py4j's error; Spark code may not import py4j (ADR-0018)
+            if _java_class(exc) == "java.io.FileNotFoundException":
+                return None
+            raise
+        etag = str(status.getEtag()) if self.paths.root.startswith("s3a:") else None
+        return Tagged(self.read_json(key), etag)
+
+    def swap_json(self, key: str, value: Any, *, expected: Tagged | None) -> None:
+        """Replace `key` only if it is still what `expected` read (None: only if absent).
+
+        - **S3:** one PUT with `If-Match` on `expected`'s ETag, or `If-None-Match: *`; S3
+          refuses it when another writer got there first, and this raises PreconditionFailed.
+          A true compare-and-swap: the version pointer's publish (ADR-0024, ADR-0061).
+        - **Local:** `replace_json`, unconditionally: a local lake has one writer (Airflow runs
+          a source's jobs one at a time), and the caller has already compared.
+        """
+        if not self.paths.root.startswith("s3a:"):
+            self.replace_json(key, value)
+            return
+        if expected is None:
+            self._put(key, _json_text(value), if_absent=True)
+            return
+        if not expected.etag:
+            raise ValueError(f"{key}: a conditional replace on S3 needs the ETag it was read at")
+        self._put(key, _json_text(value), etag=expected.etag)
+
+    def _put(
+        self, key: str, text: str, *, if_absent: bool = False, etag: str | None = None
+    ) -> None:
+        """One conditional PUT through S3A's `createFile` builder. `must`, not `opt`: a file
+        system without conditional writes refuses the build instead of writing anyway."""
+        fs, path = self._resolve(key)
+        builder = fs.createFile(path).overwrite(not if_absent)
+        if if_absent:
+            builder = builder.must(IF_ABSENT, True)
+        if etag is not None:
+            builder = builder.must(IF_ETAG, etag)
+        try:
+            out = builder.build()
+            try:
+                out.write(bytearray(text.encode("utf-8")))
+            finally:
+                out.close()  # the PUT, and its precondition, happen here
+        except Exception as exc:  # py4j's error; Spark code may not import py4j (ADR-0018)
+            if _java_class(exc) == REFUSED or CONFLICT in _java_message(exc):
+                condition = "absent" if if_absent else f"at ETag {etag}"
+                raise PreconditionFailed(f"{key}: no longer {condition}") from None
+            raise
 
     def replace_json(self, key: str, value: Any) -> None:
         """Replace a small file so that a reader sees the old content or the new, never a mix
@@ -436,6 +528,17 @@ def _checked(key: str) -> str:
 
 def _json_text(value: Any) -> str:
     return json.dumps(value, indent=2, sort_keys=True) + "\n"
+
+
+def _java_class(exc: Exception) -> str:
+    """The Java class of a py4j error, "" for any other exception."""
+    java = getattr(exc, "java_exception", None)
+    return "" if java is None else str(java.getClass().getName())
+
+
+def _java_message(exc: Exception) -> str:
+    java = getattr(exc, "java_exception", None)
+    return "" if java is None else str(java.getMessage() or "")
 
 
 def _sorted_within(df: DataFrame, columns: Sequence[str]) -> DataFrame:

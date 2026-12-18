@@ -27,7 +27,7 @@ from typing import Any, Final, Protocol
 from pyspark.sql import DataFrame
 from pyspark.sql.types import StructType
 
-from hirestream.transforms.common.lake import Lake, LakePaths
+from hirestream.transforms.common.lake import Lake, LakePaths, PreconditionFailed
 
 PREFIX: Final = "_v_"
 
@@ -121,26 +121,33 @@ def publish(lake: Lake, source: str, version: Version, *, replacing: Version | N
     """Make `version` the live one, the commit point of a run that filled a new version.
 
     Refuses if the live version is no longer `replacing`, the one live when the run started:
-    another writer published in between. The check and the replace are two steps, so this
-    catches a second writer rather than locking one out; one writer per source is the rule
-    (Airflow runs a source's jobs one at a time), and S3's conditional writes would make it a
-    true compare-and-swap (T4.3).
+    another writer published in between. On S3 the pointer is replaced with `If-Match` on the
+    ETag it was read at (`If-None-Match: *` for a source's first), so a writer that publishes
+    between this read and this write makes S3 refuse it: a compare-and-swap (ADR-0061). A local
+    lake keeps one writer per source (Airflow runs a source's jobs one at a time), and there the
+    check and the replace are two steps.
     """
-    found = live(lake, source)
+    key = pointer_key(lake, source)
+    current = lake.read_json_tagged(key)
+    found = None if current is None else Version(str(current.value["version"]))
     if found != replacing:
         raise VersionConflictError(
             f"{source}: the live version is {found.name if found else None!r}, not "
             f"{replacing.name if replacing else None!r} as when this run started; not publishing "
             f"{version.name!r}"
         )
-    lake.replace_json(
-        pointer_key(lake, source),
-        {
-            "source": source,
-            "version": version.name,
-            "previous": None if replacing is None else replacing.name,
-        },
-    )
+    record = {
+        "source": source,
+        "version": version.name,
+        "previous": None if replacing is None else replacing.name,
+    }
+    try:
+        lake.swap_json(key, record, expected=current)
+    except PreconditionFailed as exc:
+        raise VersionConflictError(
+            f"{source}: another run published while this one did; not publishing "
+            f"{version.name!r} ({exc})"
+        ) from None
 
 
 def prune(lake: Lake, roots: Sequence[str], keep: Iterable[Version | None]) -> None:

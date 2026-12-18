@@ -58,6 +58,7 @@ class JobRun:
     stdout: str
     stderr: str
     billed: Mapping[str, Any]
+    flex: bool = False  # as the run itself reports it
 
 
 class WaitTimeout(CloudError):
@@ -94,6 +95,7 @@ def run(
     sizing: Sizing,
     *,
     echo: Echo,
+    flex: bool = False,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> JobRun:
@@ -111,6 +113,7 @@ def run(
         entry_uri=f"s3://{bucket}/{entry_key}",
         package_uri=f"s3://{bucket}/{package_key}",
         sizing=sizing,
+        flex=flex,
         # One token per submit: botocore's retries of this call can't start a second run, and
         # submitting the same job spec again (after a failure, say) starts a new one.
         client_token=uuid.uuid4().hex,
@@ -131,7 +134,9 @@ def run(
         raise
     stdout, stderr = driver_output(s3, deployment, job_run_id, sleep=sleep)
     billed = billed_usage(emr, deployment.application_id, job_run_id, found, sleep=sleep)
-    return JobRun(job_run_id, found["state"], found.get("stateDetails", ""), stdout, stderr, billed)
+    flexed = bool(found.get("flexExecution", {}).get("enabled", False))
+    details = found.get("stateDetails", "")
+    return JobRun(job_run_id, found["state"], details, stdout, stderr, billed, flexed)
 
 
 def start(
@@ -143,7 +148,11 @@ def start(
     package_uri: str,
     sizing: Sizing,
     client_token: str,
+    flex: bool = False,
 ) -> str:
+    """Start the run. `flex` puts its executors on EMR's spare capacity, at a discount: they can
+    be reclaimed (Spark reruns their tasks), and the run fails if none joins within 20 minutes;
+    the driver stays on standard capacity (ADR-0061)."""
     response = _call(
         "start the job run",
         emr.start_job_run,
@@ -165,6 +174,7 @@ def start(
             }
         },
         executionTimeoutMinutes=sizing.timeout_minutes,
+        flexExecution={"enabled": flex},
         tags=dict(TAGS),
     )
     return str(response["jobRunId"])

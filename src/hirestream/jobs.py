@@ -356,6 +356,56 @@ def _version_line(version: str | None, published: bool, echo: Echo) -> None:
         echo(f"version: {version}{' (published)' if published else ''}")
 
 
+def storage_check(lake: Lake, run_id: str, echo: Echo) -> list[str]:
+    """Check what publishing relies on in the lake's store (ADR-0061): a second create of a key
+    is refused, and on S3 a replace of an object that changed since it was read is refused too.
+    Writes only under state/checks/<run_id>/, deleted afterwards. Returns what failed."""
+    from hirestream.transforms.common.lake import PreconditionFailed
+
+    folder = lake.paths.state("checks", run_id)
+    key = f"{folder}/probe.json"
+    failures: list[str] = []
+    echo(f"storage check: {lake.paths.root}; {lake.store(key)}")
+
+    def expect(ok: bool, what: str) -> None:
+        echo(f"{'ok' if ok else 'FAILED'}: {what}")
+        if not ok:
+            failures.append(what)
+
+    def refused(write: Callable[[], None], *errors: type[Exception]) -> bool:
+        try:
+            write()
+        except errors:
+            return True
+        return False
+
+    try:
+        lake.write_new_json(key, {"n": 1})
+        second = refused(lambda: lake.write_new_json(key, {"n": 2}), FileExistsError)
+        expect(second and lake.read_json(key) == {"n": 1}, "a second create of a key is refused")
+        first = lake.read_json_tagged(key)
+        lake.swap_json(key, {"n": 3}, expected=first)
+        expect(lake.read_json(key) == {"n": 3}, "a replace of what was read goes through")
+        if lake.paths.root.startswith("s3a:"):
+            stale = refused(
+                lambda: lake.swap_json(key, {"n": 4}, expected=first), PreconditionFailed
+            )
+            expect(
+                stale and lake.read_json(key) == {"n": 3},
+                "a replace of what changed since it was read is refused",
+            )
+            taken = refused(
+                lambda: lake.swap_json(key, {"n": 5}, expected=None), PreconditionFailed
+            )
+            expect(taken, "a first publish onto an existing pointer is refused")
+        else:
+            echo("skipped: conditional replaces; a local lake has one writer (ADR-0061)")
+    finally:
+        lake.delete_tree(folder)
+    echo(f"storage check: {'passed' if not failures else f'{len(failures)} failed'}")
+    return failures
+
+
 def parse_as_of(text: str | None) -> datetime:
     """A run's as-of time from ISO-8601, UTC when it names no zone; now, to the hour, for None.
     Raises ValueError on anything else."""

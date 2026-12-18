@@ -40,6 +40,15 @@ AsOf = Annotated[
     str | None,
     typer.Option(help="The UTC time the run is for, ISO-8601. Default: now, to the hour."),
 ]
+Flex = Annotated[
+    bool,
+    typer.Option(
+        "--flex/--standard",
+        help="Run the executors on EMR's spare capacity, at a discount: they can be reclaimed, "
+        "and the run fails if none joins in 20 minutes. The driver stays standard (ADR-0061).",
+    ),
+]
+FLEX_MIN_EXECUTOR_CORES = 4  # EMR refuses Flex executors of 1 or 2 vCPU
 
 
 @submit_app.command("silver")
@@ -52,6 +61,7 @@ def submit_silver(
     run_id: Annotated[
         str | None, typer.Option(help="Default: <UTC time>-silver-<source>-<4 hex>.")
     ] = None,
+    flex: Flex = False,
 ) -> None:
     """Build a source's silver tables on EMR Serverless, as `run silver` does locally."""
     if source not in SILVER_SOURCES:
@@ -69,6 +79,7 @@ def submit_silver(
         run_id=run_id,
         kind=f"silver-{source}",
         hashes=source in HASHED_SOURCES,
+        flex=flex,
     )
 
 
@@ -86,6 +97,7 @@ def submit_gold(
     ] = None,
     as_of: AsOf = None,
     run_id: Annotated[str | None, typer.Option(help="Default: <UTC time>-gold-<4 hex>.")] = None,
+    flex: Flex = False,
 ) -> None:
     """Build gold tables on EMR Serverless, as `run gold` does locally."""
     from hirestream.transforms import gold
@@ -109,6 +121,7 @@ def submit_gold(
         as_of=as_of,
         run_id=run_id,
         kind="gold",
+        flex=flex,
     )
 
 
@@ -123,6 +136,7 @@ def submit_dq(
     run_id: Annotated[
         str | None, typer.Option(help="The pipeline run's id. Default: <UTC time>-dq-<4 hex>.")
     ] = None,
+    flex: Flex = False,
 ) -> None:
     """Run a gate's checks on EMR Serverless, as `dq run` does locally. The warehouse gate
     counts the warehouse, so it runs where the warehouse is reachable, not here."""
@@ -148,7 +162,17 @@ def submit_dq(
             specs = [s for s in specs if s.id in wanted]
         return {"layer": layer, "checks": [dataclasses.asdict(s) for s in specs]}
 
-    _submit("dq", args, as_of=as_of, run_id=run_id, kind="dq")
+    _submit("dq", args, as_of=as_of, run_id=run_id, kind="dq", flex=flex)
+
+
+@submit_app.command("check")
+def submit_check(
+    run_id: Annotated[str | None, typer.Option(help="Default: <UTC time>-check-<4 hex>.")] = None,
+    flex: Flex = False,
+) -> None:
+    """Check the lake's conditional writes on EMR Serverless, which publishing relies on
+    (ADR-0061). It writes only under state/checks/<run id>/ and deletes that."""
+    _submit("check", lambda config: {}, as_of=None, run_id=run_id, kind="check", flex=flex)
 
 
 def _submit(
@@ -159,6 +183,7 @@ def _submit(
     run_id: str | None,
     kind: str,
     hashes: bool = False,
+    flex: bool = False,
 ) -> None:
     from hirestream.cloud import emr, package
     from hirestream.cloud.aws import CloudError
@@ -171,6 +196,12 @@ def _submit(
         raise typer.BadParameter(str(exc), param_hint="--as-of") from exc
     session, deployment = _connect()
     config, sizing = _cloud_config(deployment)
+    if flex and sizing.executor_cores < FLEX_MIN_EXECUTOR_CORES:
+        raise typer.BadParameter(
+            f"Flex executors need {FLEX_MIN_EXECUTOR_CORES} vCPU or more; cloud.yaml gives "
+            f"{sizing.executor_cores}",
+            param_hint="--flex",
+        )
     try:
         built = package.build()
     except package.PackagingError as exc:
@@ -194,7 +225,8 @@ def _submit(
     typer.echo(
         f"package {built.name}; driver {sizing.driver_cores} vCPU {sizing.driver_memory}, up to "
         f"{sizing.max_executors} executors of {sizing.executor_cores} vCPU "
-        f"{sizing.executor_memory}; EMR stops it after {sizing.timeout_minutes} min"
+        f"{sizing.executor_memory}{' on Flex capacity' if flex else ''}; EMR stops it after "
+        f"{sizing.timeout_minutes} min"
     )
     try:
         result = emr.run(
@@ -205,6 +237,7 @@ def _submit(
             built,
             emr.Sizing(**sizing.model_dump()),
             echo=typer.echo,
+            flex=flex,
         )
     except CloudError as exc:
         _fail(f"cloud submit: {exc}")
@@ -216,7 +249,8 @@ def _submit(
     billed = result.billed
     typer.echo(
         f"job run {result.job_run_id}: {result.state}"
-        f"{f' ({result.details})' if result.details else ''}; billed "
+        f"{f' ({result.details})' if result.details else ''}"
+        f"{', executors on Flex' if result.flex else ''}; billed "
         f"{billed.get('vCPUHour', 0):.3f} vCPU-hours, {billed.get('memoryGBHour', 0):.3f} "
         f"GB-hours, {billed.get('storageGBHour', 0):.3f} storage GB-hours"
     )
