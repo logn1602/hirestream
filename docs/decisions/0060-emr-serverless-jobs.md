@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-17
-- **Task:** T4.3 (amended by T4.3b, the first session)
+- **Task:** T4.3 (amended by T4.3b, the first session, and T4.3c, Flex)
 - **Deviates from:** SPEC §5.3 (`hirestream cloud upload` and `put-salt` instead of `upload-artifacts`)
 
 ## Context
@@ -135,6 +135,29 @@ Billing: a small job bills EMR's minimum, a minute of the driver and one executo
 $0.18, near COST.md's $0.21 for T4.6's bulk run; job board silver, the largest, took 1.06
 vCPU-hours. The session's actual cost is in COST.md.
 
+## Amendment: Flex as an option (T4.3c, 2026-12-17)
+Shubh asked for EMR Serverless Flex as an opt-in on `cloud submit`, standard staying the default.
+`--flex` sets `flexExecution.enabled` on `StartJobRun` (botocore 1.45 and later; the bump came
+with it), and the result line says whether EMR ran the job on Flex, from `GetJobRun`. What Flex
+is, from AWS's documentation read on 2026-12-17:
+
+- Executors run on spare capacity at about 60% off; the driver stays on standard capacity.
+- An executor can be reclaimed with two minutes' notice, and Spark reruns its tasks.
+- A job fails if no executor joins within 20 minutes; EMR never falls back to standard.
+- Flex executors must have 4 vCPU or more. `cloud submit --flex` refuses smaller ones before
+  calling AWS (ours have 4).
+- `billedResourceUtilization` doesn't separate Flex usage from standard, so the session tally
+  prices every vCPU-hour at the standard rate: an upper bound for a Flex run.
+- Flex counts against the account's maximum concurrent Flex vCPUs (L-1F2073CE, 16), and the
+  application's maximum capacity covers both kinds.
+
+Standard stays the default because a chain's jobs run one after another, and a job waiting 20
+minutes for spare capacity and then failing costs more time than Flex saves money at this size.
+T4.3d runs the dev chain on Flex to compare time and cost with T4.3b's standard run.
+
+The storage check job (`cloud submit check`, ADR-0061) joins silver, gold and dq: it takes no
+arguments and needs no salt.
+
 ## Alternatives considered
 - **Arguments instead of a spec file.** `entryPointArguments` could carry the options, but the
   checks of a gate are a nested structure, and a gate's arguments would then need quoting rules.
@@ -181,6 +204,7 @@ vCPU-hours. The session's actual cost is in COST.md.
   Stubber, and the entry point in process on the shared Spark session; no test reaches AWS.
 
 ## References
+- [EMR Serverless: Flex execution](https://docs.aws.amazon.com/emr/latest/EMR-Serverless-UserGuide/jobs-flex-execution.html)
 - [EMR Serverless: using Python libraries](https://docs.aws.amazon.com/emr/latest/EMR-Serverless-UserGuide/using-python-libraries.html)
 - [EMR Serverless API: StartJobRun](https://docs.aws.amazon.com/emr-serverless/latest/APIReference/API_StartJobRun.html)
 - [EMR Serverless: Spark jobs and their default properties](https://docs.aws.amazon.com/emr/latest/EMR-Serverless-UserGuide/jobs-spark.html)

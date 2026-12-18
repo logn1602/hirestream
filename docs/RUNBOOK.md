@@ -1103,6 +1103,14 @@ already holds. **"N objects … differ from the local lake":** the bucket holds 
 files, from another seed or preset. Destroy and redeploy the lake for a fresh one, or pass
 `--replace` if overwriting is what you want.
 
+First check the store (ADR-0061): `AWS_PROFILE=hirestream uv run hirestream cloud submit check`.
+The job writes only under `state/checks/<run id>/` and deletes it, and prints a line per
+expectation: a second create of a key refused, a replace of what was read accepted, a replace of
+what changed since refused, a first publish onto an existing pointer refused. It ends with
+`storage check: passed`, or `N failed` and exit 1. **A failure:** don't publish anything to that
+bucket. Publishing would fall back to check-then-replace, which two writers can race; the first
+line names the file system and whether it offers conditional creates.
+
 Run the jobs, one at a time, in the chain's order, giving the day after `sim_end` as the as-of
 for a backfilled lake:
 
@@ -1124,7 +1132,17 @@ minute for it. Add up the session's spend from those lines (vCPU-hours at $0.042
 $0.004628; COST.md): Cost Explorer lags a day. In T4.3b each job took a few minutes from submit to
 its last line, the dev job board silver about 8.
 
+**Flex:** `--flex` on any `cloud submit` runs the executors on EMR's spare capacity, about 60% off;
+the driver stays on standard. The sizing line ends `on Flex capacity`, and the result line
+`executors on Flex` when EMR ran it so. A Flex job can wait up to 20 minutes for an executor and
+then fails, with no fallback to standard; submit it again without `--flex`. Flex needs executors
+of 4 vCPU or more, and refuses a smaller `executor_cores` in `config/pipeline/cloud.yaml` before
+calling AWS. The billed line counts Flex at the standard rate (ADR-0060).
+
 - **"HirestreamLake is not deployed":** deploy it (step 2).
+- **"another run published while this one did":** two jobs published the same table; S3 refused
+  the second's pointer (ADR-0061). The live version is the first's; run the second again if its
+  input has changed since.
 - **"AWS_PROFILE is not set"**, or an expired sign-in: `aws login --profile hirestream`.
 - **A FAILED run:** the driver's stderr is printed after the states. The full logs are under
   `s3://<artifacts bucket>/emr-logs/applications/<application id>/jobs/<job run id>/`.
@@ -1144,8 +1162,12 @@ the EMR application first (`infra/stop-emr.sh`) and waits: CloudFormation can't 
 application, and one stays started for 15 idle minutes after a job. It refuses while a job runs:
 cancel the job, or wait for it. **HirestreamCompute in DELETE_FAILED** (an older destroy, or a
 job that started in between): run `make cloud-destroy` again. `aws-status` skips the destroyed
-application and its job runs, which the tagging index lists, TERMINATED, for a while; it lists
-the auto-delete Lambda's log groups to sweep without counting them (cents a year).
+application and its job runs, which the tagging index lists, TERMINATED, for a while. After the
+destroy, `infra/sweep-logs.sh` deletes the log groups the stacks' Lambdas made (the buckets'
+auto-delete handler, Redshift's usage limit), which CloudFormation never made and so never
+deletes; it keeps the log groups of a stack still deployed, and exits 1 when it can't tell. A
+session stack's log group left over counts in `aws-status`: run `./infra/sweep-logs.sh` once its
+stack is gone. A persistent stack's are only listed.
 
 ## DQ alerts
 `hirestream dq run` checks one gate's checks from `config/dq/checks.yaml` against the live tables
