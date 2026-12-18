@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from pyspark.sql import SparkSession
 
+from hirestream.jobs import storage_check
 from hirestream.transforms.common import lake as lake_module
 from hirestream.transforms.common.lake import (
     IF_ABSENT,
@@ -56,6 +57,7 @@ class FakeS3:
         self.puts: list[dict[str, Any]] = []
         self.fail_next: JavaError | None = None
         self.status_error: JavaError | None = None
+        self.ignores_conditions = False  # a store that takes every PUT
         self._etags = (f'"etag-{n}"' for n in itertools.count(1))
 
     def put(self, key: str, text: str) -> None:
@@ -65,7 +67,19 @@ class FakeS3:
         return Builder(self, path)
 
     def exists(self, path: str) -> bool:
-        return path in self.objects
+        return path in self.objects or any(k.startswith(f"{path}/") for k in self.objects)
+
+    def delete(self, path: str, recursive: bool) -> bool:
+        gone = [k for k in self.objects if k == path or k.startswith(f"{path}/")]
+        for key in gone:
+            del self.objects[key]
+        return bool(gone)
+
+    def getClass(self) -> "_Java":
+        return _Java("org.apache.hadoop.fs.s3a.S3AFileSystem", "")
+
+    def hasPathCapability(self, path: str, capability: str) -> bool:
+        return capability == IF_ABSENT and not self.ignores_conditions
 
     def getFileStatus(self, path: str) -> "Status":
         if self.status_error is not None:
@@ -115,6 +129,9 @@ class Stream:
             error, s3.fail_next = s3.fail_next, None
             raise error
         found = s3.objects.get(key)
+        if s3.ignores_conditions:
+            found = None
+            options = {}
         if options.get(IF_ABSENT) and found is not None:
             raise JavaError(REFUSED, "PreconditionFailed: At least one of the preconditions failed")
         if IF_ETAG in options and (found is None or found[1] != options[IF_ETAG]):
@@ -211,3 +228,38 @@ def test_publish_is_a_compare_and_swap_on_s3(
         publish(s3_lake, "scheduling", Version("r5"), replacing=Version("r2"))
     monkeypatch.setattr(s3_lake, "read_json_tagged", reading)
     assert live(s3_lake, "scheduling") == Version("r4")  # the other run's publish stands
+
+
+def test_the_storage_check_passes_on_a_store_that_honors_conditions(
+    s3_lake: Lake, s3: FakeS3
+) -> None:
+    lines: list[str] = []
+    assert storage_check(s3_lake, "check-1", lines.append) == []
+    assert lines[0] == (
+        "storage check: s3a://hirestream-lake-test; org.apache.hadoop.fs.s3a.S3AFileSystem, "
+        "conditional create offered"
+    )
+    assert [line for line in lines if line.startswith("ok: ")] == [
+        "ok: a second create of a key is refused",
+        "ok: a replace of what was read goes through",
+        "ok: a replace of what changed since it was read is refused",
+        "ok: a first publish onto an existing pointer is refused",
+    ]
+    assert lines[-1] == "storage check: passed"
+    assert s3.objects == {}  # state/checks/check-1/ is deleted
+
+
+def test_the_storage_check_fails_on_a_store_that_ignores_conditions(
+    s3_lake: Lake, s3: FakeS3
+) -> None:
+    s3.ignores_conditions = True
+    lines: list[str] = []
+    failures = storage_check(s3_lake, "check-1", lines.append)
+    assert failures == [
+        "a second create of a key is refused",
+        "a replace of what changed since it was read is refused",
+        "a first publish onto an existing pointer is refused",
+    ]
+    assert "conditional create absent" in lines[0]
+    assert lines[-1] == "storage check: 3 failed"
+    assert s3.objects == {}

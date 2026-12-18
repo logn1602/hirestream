@@ -56,7 +56,9 @@ def test_submit_parameters_carry_the_package_the_jvm_settings_and_the_sizing() -
         emr.submit_parameters("s3://a/p.zip", Sizing(2, "7 g", 4, "14g", 3, 60))
 
 
-def test_start_sends_the_whole_job_configuration(fake_aws: None) -> None:
+@pytest.mark.parametrize("flex", [False, True])
+def test_start_sends_the_whole_job_configuration(fake_aws: None, flex: bool) -> None:
+    """botocore's Stubber checks the request against the API model, Flex's field included."""
     client = boto3.client("emr-serverless", region_name="us-east-1")
     with Stubber(client) as stubber:
         stubber.add_response(
@@ -85,6 +87,7 @@ def test_start_sends_the_whole_job_configuration(fake_aws: None) -> None:
                     }
                 },
                 "executionTimeoutMinutes": 60,
+                "flexExecution": {"enabled": flex},
                 "tags": {"project": "hirestream", "owner": "logn1602", "env": "demo"},
             },
         )
@@ -96,6 +99,7 @@ def test_start_sends_the_whole_job_configuration(fake_aws: None) -> None:
             package_uri="s3://b/p.zip",
             sizing=SIZING,
             client_token="token",
+            flex=flex,
         )
         stubber.assert_no_pending_responses()
     assert job_run_id == "jr1"
@@ -127,8 +131,14 @@ class FakeEmr:
         if state in emr.FINAL_STATES and self.billed_lag > 0:
             self.billed_lag -= 1
             billed = {}
+        flex = self.started[-1].get("flexExecution", {}) if self.started else {}
         return {
-            "jobRun": {"state": state, "stateDetails": details, "billedResourceUtilization": billed}
+            "jobRun": {
+                "state": state,
+                "stateDetails": details,
+                "billedResourceUtilization": billed,
+                "flexExecution": flex,
+            }
         }
 
     def cancel_job_run(self, **kwargs: Any) -> dict[str, Any]:
@@ -198,7 +208,7 @@ def put_logs(s3: "S3Client", prefix: str, stdout: str, stderr: str) -> None:
         )
 
 
-def submit(fake: FakeEmr, clock: Clock, lines: list[str]) -> JobRun:
+def submit(fake: FakeEmr, clock: Clock, lines: list[str], *, flex: bool = False) -> JobRun:
     return emr.run(
         s3_client(),
         fake.client(),
@@ -207,9 +217,21 @@ def submit(fake: FakeEmr, clock: Clock, lines: list[str]) -> JobRun:
         PACKAGE,
         SIZING,
         echo=lines.append,
+        flex=flex,
         sleep=clock.sleep,
         clock=clock,
     )
+
+
+def test_a_flex_run_asks_for_flex_and_reports_it(fake_aws: None) -> None:
+    s3 = s3_client()
+    fake = FakeEmr(["RUNNING", "SUCCESS"], lambda: put_logs(s3, LOGS, "", ""))
+    found = submit(fake, Clock(), [], flex=True)
+    assert fake.started[0]["flexExecution"] == {"enabled": True}
+    assert found.flex
+    standard = FakeEmr(["SUCCESS"], lambda: put_logs(s3, LOGS, "", ""))
+    assert not submit(standard, Clock(), []).flex
+    assert standard.started[0]["flexExecution"] == {"enabled": False}
 
 
 def test_a_run_waits_for_emr_to_report_its_billed_usage(fake_aws: None) -> None:

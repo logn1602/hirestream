@@ -96,6 +96,8 @@ def _run(spec: JobSpec, lake: Any, context: Any, read_parameter: ParameterReader
             echo=print,
         )
         return 0
+    if spec.job == "check":
+        return 1 if jobs.storage_check(lake, context.run_id, echo=print) else 0
     if spec.job == "gold":
         tables = args["tables"]
         jobs.gold(

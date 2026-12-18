@@ -222,6 +222,12 @@ class Lake:
             if self.read_text(key) != _json_text(value):
                 raise
 
+    def store(self, key: str) -> str:
+        """The file system behind `key`, and whether it offers conditional creates (ADR-0061)."""
+        fs, path = self._resolve(key)
+        offers = bool(fs.hasPathCapability(path, IF_ABSENT))
+        return f"{fs.getClass().getName()}, conditional create {'offered' if offers else 'absent'}"
+
     def read_json_tagged(self, key: str) -> Tagged | None:
         """The JSON at `key` with, on S3, the ETag it was read at; None when there is none.
 
