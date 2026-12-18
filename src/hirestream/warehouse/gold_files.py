@@ -18,7 +18,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -36,6 +37,7 @@ from hirestream.transforms.common.lake import LakePaths
 
 WHOLE: Final = ""  # the partition of an unpartitioned table
 BATCH_ROWS: Final = 100_000
+FOOTER_THREADS: Final = 8
 BIGINT_BITS: Final = (1 << 20) - 1
 MICROS_BITS: Final = (1 << 30) - 1
 ARROW: Final[Mapping[str, pa.DataType]] = {
@@ -131,6 +133,9 @@ class Partition:
     sizes: tuple[int, ...]  # each file's bytes, as listed
     rows: int
     fingerprint: str
+    # The column names of its files, in their order: one tuple when they agree. Redshift's COPY
+    # matches Parquet columns by position (ADR-0062).
+    columns: frozenset[tuple[str, ...]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -167,13 +172,15 @@ def live_table(lake: GoldLake, name: str) -> GoldTable:
             for child in _listing(fs, folder)
             if child.type == pafs.FileType.Directory and child.base_name.startswith(f"{by}=")
         }
+    footers = _footers(fs, [f.path for files in groups.values() for f in files])
     partitions = {
         value: Partition(
             value,
             tuple(f.path for f in files),
             tuple(int(f.size or 0) for f in files),
-            _rows(fs, files),
+            sum(footers[f.path][0] for f in files),
             _fingerprint(folder, files),
+            frozenset(footers[f.path][1] for f in files),
         )
         for value, files in groups.items()
         if files or value == WHOLE
@@ -278,8 +285,16 @@ def _files(fs: pafs.FileSystem, folder: str) -> list[pafs.FileInfo]:
     ]
 
 
-def _rows(fs: pafs.FileSystem, files: Iterable[pafs.FileInfo]) -> int:
-    return sum(pq.read_metadata(f.path, filesystem=fs).num_rows for f in files)
+def _footers(fs: pafs.FileSystem, paths: Sequence[str]) -> dict[str, tuple[int, tuple[str, ...]]]:
+    """Each file's rows and column names, from its footer. In threads: on S3 each footer is a
+    round trip or two, and a partitioned table has a file per date."""
+
+    def read(path: str) -> tuple[int, tuple[str, ...]]:
+        meta = pq.read_metadata(path, filesystem=fs)
+        return meta.num_rows, tuple(meta.schema.to_arrow_schema().names)
+
+    with ThreadPoolExecutor(max_workers=FOOTER_THREADS) as pool:
+        return dict(zip(paths, pool.map(read, paths), strict=True))
 
 
 def _fingerprint(folder: str, files: Iterable[pafs.FileInfo]) -> str:

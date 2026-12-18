@@ -52,6 +52,9 @@ def test_a_partitioned_table_has_a_partition_per_date(tmp_path: Path) -> None:
     table = gold_files.live_table(lake(tmp_path), "fct_jobboard_event")
     assert table.partition_by == "event_date_key"
     assert {v: p.rows for v, p in table.partitions.items()} == {"20250301": 2, "20250302": 1}
+    # The files' own columns, in their order: the partition column is in the folder names.
+    files = tuple(c for c in table.columns if c != "event_date_key")
+    assert {p.columns for p in table.partitions.values()} == {frozenset({files})}
     batch = next(gold_files.batches(table, ["20250302"]))
     assert batch.schema.names == table.columns  # gold's order, the partition column filled in
     assert (
