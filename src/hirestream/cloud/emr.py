@@ -34,6 +34,7 @@ JOBS_PREFIX: Final = "jobs/"  # the job role reads it (HirestreamCompute)
 LOGS_PREFIX: Final = "emr-logs/"  # the application writes its logs here (HirestreamCompute)
 WAIT_MARGIN_MINUTES: Final = 10  # queueing and start-up beyond EMR's own timeout
 POLL_SECONDS: Final = (5.0, 30.0)  # first and longest pause between polls
+BILLED_TRIES: Final = 12  # reads of an ended run, POLL_SECONDS[0] apart, for its billed usage
 
 
 @dataclass(frozen=True)
@@ -129,14 +130,8 @@ def run(
         cancel(emr, deployment.application_id, job_run_id, echo)
         raise
     stdout, stderr = driver_output(s3, deployment, job_run_id, sleep=sleep)
-    return JobRun(
-        job_run_id,
-        found["state"],
-        found.get("stateDetails", ""),
-        stdout,
-        stderr,
-        dict(found.get("billedResourceUtilization", {})),
-    )
+    billed = billed_usage(emr, deployment.application_id, job_run_id, found, sleep=sleep)
+    return JobRun(job_run_id, found["state"], found.get("stateDetails", ""), stdout, stderr, billed)
 
 
 def start(
@@ -212,6 +207,29 @@ def wait(
             )
         sleep(pause)
         pause = min(pause * 2, longest)
+
+
+def billed_usage(
+    emr: EMRServerlessClient,
+    application_id: str,
+    job_run_id: str,
+    found: Mapping[str, Any],
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """The ended run's billed usage. EMR fills it in some seconds after the run ends, so the
+    poll that saw the final state can read zeros; a run that never started a worker stays at
+    zero after the last try. A failed read keeps what was read: the run is over either way."""
+    for attempt in range(BILLED_TRIES):
+        billed = dict(found.get("billedResourceUtilization") or {})
+        if any(billed.values()) or attempt == BILLED_TRIES - 1:
+            break
+        sleep(POLL_SECONDS[0])
+        try:
+            found = emr.get_job_run(applicationId=application_id, jobRunId=job_run_id)["jobRun"]
+        except (ClientError, BotoCoreError):
+            break
+    return billed
 
 
 def cancel(emr: EMRServerlessClient, application_id: str, job_run_id: str, echo: Echo) -> None:

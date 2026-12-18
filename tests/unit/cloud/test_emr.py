@@ -105,8 +105,11 @@ class FakeEmr:
     """Plays `states` one poll at a time, then stays in the last; `on_end` runs when a final
     state is first read (EMR writing the driver's logs)."""
 
-    def __init__(self, states: list[str], on_end: Callable[[], None] = lambda: None) -> None:
+    def __init__(
+        self, states: list[str], on_end: Callable[[], None] = lambda: None, billed_lag: int = 0
+    ) -> None:
         self.states, self.on_end = states, on_end
+        self.billed_lag = billed_lag  # reads of the final state that report no billed usage yet
         self.started: list[dict[str, Any]] = []
         self.cancelled: list[dict[str, Any]] = []
         self.cancel_error: Exception | None = None
@@ -121,6 +124,9 @@ class FakeEmr:
             self.on_end()
         details = "Job failed, please check complete logs" if state == "FAILED" else ""
         billed = {"vCPUHour": 0.25, "memoryGBHour": 1.0, "storageGBHour": 0.0}
+        if state in emr.FINAL_STATES and self.billed_lag > 0:
+            self.billed_lag -= 1
+            billed = {}
         return {
             "jobRun": {"state": state, "stateDetails": details, "billedResourceUtilization": billed}
         }
@@ -204,6 +210,19 @@ def submit(fake: FakeEmr, clock: Clock, lines: list[str]) -> JobRun:
         sleep=clock.sleep,
         clock=clock,
     )
+
+
+def test_a_run_waits_for_emr_to_report_its_billed_usage(fake_aws: None) -> None:
+    s3 = s3_client()
+    lagging = FakeEmr(["RUNNING", "SUCCESS"], lambda: put_logs(s3, LOGS, "", ""), billed_lag=3)
+    clock = Clock()
+    found = submit(lagging, clock, [])
+    assert found.billed == {"vCPUHour": 0.25, "memoryGBHour": 1.0, "storageGBHour": 0.0}
+    assert clock.sleeps[-3:] == [emr.POLL_SECONDS[0]] * 3
+    never = FakeEmr(["FAILED"], lambda: put_logs(s3, LOGS, "", ""), billed_lag=emr.BILLED_TRIES)
+    clock = Clock()
+    assert submit(never, clock, []).billed == {}  # a run refused before it started a worker
+    assert clock.sleeps.count(emr.POLL_SECONDS[0]) == emr.BILLED_TRIES - 1
 
 
 def test_a_run_uploads_starts_waits_and_reads_the_driver(fake_aws: None) -> None:
