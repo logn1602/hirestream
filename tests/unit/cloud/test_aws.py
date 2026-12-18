@@ -1,8 +1,10 @@
 from collections.abc import Iterator
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import boto3
 import pytest
+from botocore.exceptions import MissingDependencyException
 from botocore.stub import Stubber
 
 from hirestream.cloud import aws
@@ -93,6 +95,24 @@ def test_a_session_needs_a_profile(fake_aws: None) -> None:
         aws.session({})
     with pytest.raises(CloudError, match="profile nowhere: The config profile"):
         aws.session({"AWS_PROFILE": "nowhere"})  # the config file points nowhere in tests
+
+
+def test_a_session_signs_in_before_any_call(
+    fake_aws: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    config = tmp_path / "aws-config"
+    config.write_text("[profile empty]\nregion = us-east-1\n")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    with pytest.raises(CloudError, match="profile empty has no credentials: sign in with"):
+        aws.session({"AWS_PROFILE": "empty"})  # the profile wins over the environment's keys
+
+    def missing(self: boto3.Session) -> None:
+        raise MissingDependencyException(msg='pip install "botocore[crt]"')
+
+    monkeypatch.setattr(boto3.Session, "get_credentials", missing)
+    with pytest.raises(CloudError, match=r"profile empty: .*botocore\[crt\]"):
+        aws.session({"AWS_PROFILE": "empty"})
 
 
 def test_the_deployment_names_its_role() -> None:
