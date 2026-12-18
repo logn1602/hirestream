@@ -1081,7 +1081,8 @@ then `make aws-status`.
 Before the first job:
 
 1. Sign in: `aws login --profile hirestream`. Every `hirestream cloud` command runs as
-   `AWS_PROFILE` and refuses without it.
+   `AWS_PROFILE` and refuses without it. boto3 reads an `aws login` profile through awscrt, which
+   `boto3[crt]` installs with the package (T4.3b).
 2. Deploy the lake and the application: `make cloud-deploy STACKS="HirestreamLake
    HirestreamCompute"`.
 3. Put the PII salt into SSM once per lake: `make cloud-salt`. It prints
@@ -1118,6 +1119,10 @@ uv run hirestream cloud submit dq --layer gold --as-of "$AS_OF" --run-id cloud-1
 Each prints the application, the role, the package zip and the sizing first, then each state
 the run passes through, the driver's output (it starts with `emr_main:` and the versions it ran
 on), and `job run <id>: SUCCESS; billed … vCPU-hours …`. It exits 1 unless the run succeeded.
+EMR reports the billed usage some seconds after the run ends, so the last line can wait up to a
+minute for it. Add up the session's spend from those lines (vCPU-hours at $0.042094, GB-hours at
+$0.004628; COST.md): Cost Explorer lags a day. In T4.3b each job took a few minutes from submit to
+its last line, the dev job board silver about 8.
 
 - **"HirestreamLake is not deployed":** deploy it (step 2).
 - **"AWS_PROFILE is not set"**, or an expired sign-in: `aws login --profile hirestream`.
@@ -1128,6 +1133,19 @@ on), and `job run <id>: SUCCESS; billed … vCPU-hours …`. It exits 1 unless t
   `aws emr-serverless list-job-runs --application-id <id> --states RUNNING --profile hirestream`.
 - **"the PII salt is required" or "the spec names no salt":** only `--source ats` and `hris` need
   it; run `make cloud-salt` first.
+- **"profile hirestream: Missing Dependency … botocore[crt]":** the environment lacks awscrt:
+  `uv sync`.
+- **FAILED at once, "Maximum value of spark.executor.instances … must be between …":** a job's
+  starting executors exceed its `max_executors`. Submit starts one; a `spark.executor.instances`
+  or `initialExecutors` in `config/pipeline/cloud.yaml`'s `spark.conf` would override it.
+
+Tear down at the end of a session: `make cloud-destroy`, which ends with `aws-status`. It stops
+the EMR application first (`infra/stop-emr.sh`) and waits: CloudFormation can't delete a started
+application, and one stays started for 15 idle minutes after a job. It refuses while a job runs:
+cancel the job, or wait for it. **HirestreamCompute in DELETE_FAILED** (an older destroy, or a
+job that started in between): run `make cloud-destroy` again. `aws-status` skips the destroyed
+application and its job runs, which the tagging index lists, TERMINATED, for a while; it lists
+the auto-delete Lambda's log groups to sweep without counting them (cents a year).
 
 ## DQ alerts
 `hirestream dq run` checks one gate's checks from `config/dq/checks.yaml` against the live tables
