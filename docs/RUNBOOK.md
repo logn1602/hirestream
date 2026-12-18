@@ -1078,6 +1078,12 @@ or runs, the expected cost (COST.md) and how it stops. After a session, `make cl
 then `make aws-status`.
 
 ### Jobs on EMR Serverless (T4.3; ADR-0060)
+Keep the laptop on power with the lid open for the whole session. `cloud submit` waits for each
+job, and a laptop on battery with its lid closed sleeps whatever `caffeinate` says: the jobs still
+run on EMR, but each one ends unseen and the next starts late (NOTES 2026-12-18). An `aws login`
+session also expires after some hours; sign in again and carry on, since nothing on EMR depends
+on it.
+
 Before the first job:
 
 1. Sign in: `aws login --profile hirestream`. Every `hirestream cloud` command runs as
@@ -1107,9 +1113,12 @@ First check the store (ADR-0061): `AWS_PROFILE=hirestream uv run hirestream clou
 The job writes only under `state/checks/<run id>/` and deletes it, and prints a line per
 expectation: a second create of a key refused, a replace of what was read accepted, a replace of
 what changed since refused, a first publish onto an existing pointer refused. It ends with
-`storage check: passed`, or `N failed` and exit 1. **A failure:** don't publish anything to that
-bucket. Publishing would fall back to check-then-replace, which two writers can race; the first
-line names the file system and whether it offers conditional creates.
+`storage check: passed`, or `N failed` and exit 1. The driver's stderr then shows two S3A WARN
+lines for each of the three refusals ("Transfer failure of block", "Closing output stream
+statistics while data is still marked as pending upload"): that is S3 refusing the write, as it
+should (T4.3d). **A failure:** don't publish anything to that bucket. Publishing would fall back
+to check-then-replace, which two writers can race; the first line names the file system and
+whether it offers conditional creates.
 
 Run the jobs, one at a time, in the chain's order, giving the day after `sim_end` as the as-of
 for a backfilled lake:

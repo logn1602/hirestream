@@ -155,6 +155,26 @@ Standard stays the default because a chain's jobs run one after another, and a j
 minutes for spare capacity and then failing costs more time than Flex saves money at this size.
 T4.3d runs the dev chain on Flex to compare time and cost with T4.3b's standard run.
 
+**Measured in T4.3d (2026-12-18, around 08:00 UTC):** the dev chain's seven jobs on Flex against
+T4.3b's seven on standard, same lake, same sizing; times from EMR's `createdAt`, `startedAt` and
+`endedAt`:
+
+| | Standard (T4.3b) | Flex (T4.3d) |
+|---|---|---|
+| Every job's outputs | | The same counts, gold rows and gate results |
+| Running, all seven | 1,329 s | 1,346 s |
+| Submit to start, the first four (application started) | 57 to 158 s | 71 to 85 s |
+| Submit to end, all seven | 1,948 s | 2,118 s, three of them cold starts (below) |
+| Billed | 3.041 vCPU-h, 12.17 GB-h ($0.184) | 2.962 vCPU-h, 11.85 GB-h ($0.180 at the standard rate) |
+
+Flex found executors at once every time; nothing waited for capacity. The last three Flex jobs
+started cold, 144 to 161 s, because the laptop slept between jobs and the application stopped
+after its 15 idle minutes (NOTES 2026-12-18). The billed usage reads the same either way, so what
+Flex saved shows only on the bill: about $0.08 of the $0.18 if the 60% applies to everything but
+the driver (estimated from the driver's 2 vCPU over each job's running time). One morning's
+capacity says nothing about a busy afternoon, so standard stays the default; T4.6 decides whether
+its bulk run asks for Flex.
+
 The storage check job (`cloud submit check`, ADR-0061) joins silver, gold and dq: it takes no
 arguments and needs no salt.
 
