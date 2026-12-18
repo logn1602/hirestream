@@ -55,10 +55,16 @@ T4.6: the bulk EMR run $0.21; the Redshift load, checks and metrics $0.48; three
 $0.72; seven drain-day runs, one for each later day that late lines arrive on, $1.68 (kept, Shubh's call on 2026-12-17; without them T4.6 would be about $2.00); Kinesis and Firehose $0.16; S3 and the rest
 $0.40.
 
-Not counted: EMR Serverless Flex (executors at 60% off, later starts), tried in T4.3b, would cut EMR
-by about 45%.
+Not counted: EMR Serverless Flex (executors at 60% off, later starts), which would cut EMR by about
+45%. T4.3b didn't try it: it wasn't in the session's plan, and `cloud submit` has no option for it
+yet.
+
+Measured in T4.3b: a small job bills EMR's minimum, a minute of the driver and one executor (0.100
+vCPU-hours and 0.400 GB-hours, $0.006); the dev chain's seven jobs billed $0.18, against the $0.21
+the estimate gives T4.6's bulk run.
 
 ## Actual cost per session
 | Date | Session | Duration | Services | Actual (USD) | Estimate (USD) | Notes |
 |---|---|---|---|---|---|---|
 | 2026-12-17 | T4.2b: `cdk bootstrap` and HirestreamMonitoring, which stay deployed | 3 min | CloudFormation, S3 (one 7.7 KB template), SNS, Budgets, EventBridge | logged 2026-12-18 | 0 | Both budgets read $0.001 of actual spend right after the deploy: the console's own usage from before |
+| 2026-12-17 | T4.3b: the first EMR session: HirestreamLake and HirestreamCompute, the salt, the chain's seven jobs on a tiny lake and on the dev lake, destroyed | 2 h 15 min | EMR Serverless, S3, CloudFormation, SSM, CloudWatch Logs | EMR $0.26 as billed per run; S3 and the rest logged 2026-12-19 | 1.00 | 15 job runs, one refused before it started a worker: tiny $0.08, dev $0.18. 21,183 files uploaded ($0.11 in PUTs), plus the jobs' own requests: about $0.45 in all, under the $1.50 stop |

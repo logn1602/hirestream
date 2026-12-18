@@ -30,6 +30,7 @@ account=$(aws --profile "$PROFILE" sts get-caller-identity --query Account --out
   exit 2
 }
 left=()
+emr_seen="" # "<region> <application id> <state>" lines, one lookup per application
 
 echo "== identity"
 call sts get-caller-identity --query Arn --output text | mask
@@ -68,6 +69,27 @@ for region in $regions; do
     # The PII salt (`make cloud-salt`, ADR-0060): a standard parameter, free, kept between
     # sessions like the budgets, since a lake keeps one salt forever.
     case "$arn" in arn:aws:ssm:*:parameter/hirestream/pii-salt) continue ;; esac
+    # A deleted EMR Serverless application stays listed, TERMINATED, with its job runs, for a
+    # while after `cdk destroy` (T4.3b); neither costs anything. One lookup per application; an
+    # error other than not found keeps the resource listed.
+    case "$arn" in
+      arn:aws:emr-serverless:*:/applications/*)
+        app=${arn#*:/applications/} && app=${app%%/*}
+        state=$(grep -m1 "^$region $app " <<<"$emr_seen" | cut -d' ' -f3)
+        if [ -z "$state" ]; then
+          if state=$(aws --profile "$PROFILE" --region "$region" emr-serverless get-application \
+            --application-id "$app" --query application.state --output text 2>"$errors"); then
+            :
+          elif grep -q ResourceNotFound "$errors"; then
+            state=TERMINATED
+          else
+            state=unknown
+          fi
+          emr_seen+="$region $app $state"$'\n'
+        fi
+        if [ "$state" = TERMINATED ]; then continue; fi
+        ;;
+    esac
     found+=("tagged: $arn ($stack)")
   done <<<"$tagged"
   for service in \

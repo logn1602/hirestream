@@ -60,9 +60,17 @@ def session(environ: Mapping[str, str] | None = None) -> boto3.Session:
             f"with {PROFILE_ENV}=hirestream (ADR-0058)"
         )
     try:
-        return boto3.Session(profile_name=profile, region_name=REGION)
-    except BotoCoreError as exc:  # e.g. a profile that isn't configured
+        found = boto3.Session(profile_name=profile, region_name=REGION)
+        # Now, not at the first call: a profile that isn't configured, or a credential provider
+        # whose package is missing (`aws login` needs botocore's crt extra), is then one line.
+        credentials = found.get_credentials()
+    except BotoCoreError as exc:
         raise CloudError(f"profile {profile}: {exc}") from exc
+    if credentials is None:
+        raise CloudError(
+            f"profile {profile} has no credentials: sign in with `aws login --profile {profile}`"
+        )
+    return found
 
 
 def resolve(cloudformation: CloudFormationClient) -> Deployment:

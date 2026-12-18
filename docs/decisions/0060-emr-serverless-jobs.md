@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-17
-- **Task:** T4.3
+- **Task:** T4.3 (amended by T4.3b, the first session)
 - **Deviates from:** SPEC §5.3 (`hirestream cloud upload` and `put-salt` instead of `upload-artifacts`)
 
 ## Context
@@ -69,13 +69,14 @@ deny refuses `s3:GetObject`, which S3 also requires for a HEAD request.
    10 vCPU and, with EMR's memory overhead, 40 GB: the job COST.md's estimate prices, inside the
    application's 16 vCPU and 64 GB (`tests/unit/cloud/test_sizing.py`), and 32 shuffle
    partitions, four waves on 8 executor cores. A third executor is a change to `cloud.yaml` and
-   to the estimate, if T4.3b's runs ask for it. It passes the whole Spark configuration: `--py-files`, `LAUNCH_CONFS`, the driver's
-   `TZ`, the sizing, the log location. EMR stops a run after 60 minutes
-   (`executionTimeoutMinutes`); the laptop polls with pauses from 5 to 30 seconds, stops waiting
-   10 minutes later, and cancels the run then, on Ctrl-C, or when it can't read the run's state.
-   The client token is the entry script's hash, so a retried call can't start a second run. It
-   prints the driver's stdout and stderr (the last attempt's) and the billed vCPU-, GB- and
-   storage-hours, and exits 1 unless the run succeeded. `emr_main` exits 0, 1 on an expected error
+   to the estimate. It passes the whole Spark configuration: `--py-files`, `LAUNCH_CONFS`, the
+   driver's `TZ`, the sizing with one executor to start (T4.3b), the log location. EMR stops a run
+   after 60 minutes (`executionTimeoutMinutes`); the laptop polls with pauses from 5 to 30
+   seconds, stops waiting 10 minutes later, and cancels the run then, on Ctrl-C, or when it can't
+   read the run's state. Each submit has a client token of its own, so botocore's retries of the
+   call can't start a second run (T4.3b). It prints the driver's stdout and stderr (the last
+   attempt's) and the billed vCPU-, GB- and storage-hours once EMR reports them, and exits 1
+   unless the run succeeded. `emr_main` exits 0, 1 on an expected error
    or a failed blocking check, or 2 on a spec it can't read; EMR marks a run FAILED on anything
    but 0.
 7. **The silver and gold gates run on EMR.** The warehouse gate counts the warehouse, so it runs
@@ -90,6 +91,49 @@ deny refuses `s3:GetObject`, which S3 also requires for a HEAD request.
    `--replace`. `--dry-run` says what would go.
 9. **Every run prints what it ran on:** Python, Spark, Hadoop and AWS SDK versions and the
    driver's Java options, the evidence the first cloud run checks.
+
+## Amendment: the first session (T4.3b, 2026-12-17)
+Shubh approved the session: deploy HirestreamLake and HirestreamCompute, write the salt, run the
+chain's seven jobs on a tiny lake and then on the dev lake, destroy. Both chains ran, and the tiny
+chain's every count (silver, quarantine by reason, gold rows, movements, outcomes, the gates)
+matched the same steps run locally on the same lake. At dev both gates gave the local lake's
+results, X-03's one late move included. What the run answered:
+
+| Question (Consequences, below) | Answer |
+|---|---|
+| Python on `emr-spark-8.1.0` | 3.11.18, as ADR-0002 expects |
+| Spark, Hadoop, the AWS SDK | 4.1.1-amzn-0, 3.4.2-amzn-3, 2.44.5 |
+| EMR's `extraJavaOptions` and ours | Both: EMR's options come first, ours (`-Duser.timezone=UTC`) last |
+| `s3a://` roots | Work: every job read and wrote the lake through them |
+| SSM and Apache HTTP clients on the driver | Present: the ATS and HRIS jobs read the salt |
+| The cap and the sizing | Accepted, once a job starts with no more executors than its maximum |
+| boto3 through `aws login` | Only with botocore's `crt` extra (awscrt), now a dependency |
+| S3A conditional writes | Not tried; HADOOP-19256 lists them for 3.4.2: T4.3c |
+
+Five changes came out of it, each in its own commit:
+
+1. **`boto3[crt]`.** botocore signs in through an `aws login` profile only with awscrt; without it
+   every cloud command stopped before reaching AWS. Shubh approved it as a main dependency. The
+   session now resolves its credentials when it is made, so such a failure is one line.
+2. **One executor to start.** EMR Serverless starts three executors by default and refused the
+   first job: three is more than its maximum of two. Jobs now start with one, and dynamic
+   allocation adds the second when tasks wait.
+3. **A client token per submit.** The token was the entry script's hash, so the same spec submitted
+   again after that refusal would have got the refused run back.
+4. **Billed usage once reported.** EMR fills a run's billed usage in some seconds after the run
+   ends; submit printed zeros for the first run that worked. It now reads the run again until EMR
+   reports it, for up to a minute.
+5. **Stop the application before destroying it.** CloudFormation refuses to delete a started
+   application, and one stays started for its 15 idle minutes after a job: the reset between the
+   two chains left HirestreamCompute in DELETE_FAILED. `make cloud-destroy` now runs
+   `infra/stop-emr.sh` first, which stops it and waits, and refuses while a job runs. `aws-status`
+   also skips a TERMINATED application and its job runs, which the tagging index keeps listing for
+   a while after the destroy.
+
+Billing: a small job bills EMR's minimum, a minute of the driver and one executor (0.100 vCPU-hours,
+0.400 GB-hours, $0.006). The dev chain's seven jobs billed 3.04 vCPU-hours and 12.17 GB-hours,
+$0.18, near COST.md's $0.21 for T4.6's bulk run; job board silver, the largest, took 1.06
+vCPU-hours. The session's actual cost is in COST.md.
 
 ## Alternatives considered
 - **Arguments instead of a spec file.** `entryPointArguments` could carry the options, but the
@@ -111,8 +155,9 @@ deny refuses `s3:GetObject`, which S3 also requires for a HEAD request.
   should, and listing is one request per 1,000 keys.
 
 ## Consequences
-- **Nothing ran in AWS in T4.3.** T4.3b is the first cloud session, after Shubh's approval: it
-  checks what only a run can, each printed by the run itself or `cloud submit`:
+- **Nothing ran in AWS in T4.3.** T4.3b was the first cloud session (its answers are in the
+  amendment above): it checked what only a run can, each printed by the run itself or
+  `cloud submit`:
   - the Python version on `emr-spark-8.1.0` (ADR-0002 expects 3.11);
   - whether EMR's own `spark.driver.extraJavaOptions` survive ours (ADR-0018);
   - that `s3a://` roots work on EMR 8 (ADR-0018);
@@ -123,7 +168,8 @@ deny refuses `s3:GetObject`, which S3 also requires for a HEAD request.
 - **Publishing stays check-then-replace on S3** until that answer is in. One writer per source
   holds in T4.3b: each job runs alone. Before T4.6 runs the chain in the cloud, the pointer and
   the run register (ADR-0024, ADR-0054) publish with `If-None-Match` and `If-Match`, through S3A
-  if T4.3b finds it supports them, or through the JVM's S3 client if not.
+  if it supports them (HADOOP-19256 lists conditional create for 3.4.2, EMR's version), or through
+  the JVM's S3 client if not: T4.3c.
 - **Laptop steps that read bronze in the cloud** (ADR-0058: the HRIS landing check, the live
   tail's replay) are T4.6's, where they run. T4.3's commands never read bronze: upload compares by
   listing.

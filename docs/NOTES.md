@@ -1012,3 +1012,38 @@ Entry template:
 - **Lesson:** a test that shares a JVM across cases inherits the cases before it. Isolate by the
   unit that has to fit, here a drill, and run a target whole at the largest preset it claims
   before quoting its time.
+
+## 2026-12-17: four failures in the first EMR session (T4.3b)
+- **Symptom:** four, in order:
+  - `make cloud-salt` ended in a botocore traceback: `MissingDependencyException ... pip install
+    "botocore[crt]"`.
+  - The first job went from PENDING to FAILED with no worker started: "Maximum value of
+    spark.executor.instances, spark.dynamicAllocation.minExecutor and
+    spark.dynamicAllocation.initialExecutors: 3 must be between ... maxExecutors 2."
+  - The first job that ran printed `billed 0.000 vCPU-hours, 0.000 GB-hours`.
+  - The reset between the tiny and dev chains failed: HirestreamCompute went to DELETE_FAILED,
+    "Application ... must be in of the following statuses [STOPPED, CREATED]. Current status:
+    STARTED". After a destroy that worked, `aws-status` reported nine resources left behind.
+- **Root cause:**
+  - botocore reads an `aws login` profile only with awscrt. T4.3 had checked that botocore had
+    the login provider, without importing it; the client is created when first used, outside the
+    code that turns AWS errors into one line.
+  - EMR Serverless starts three executors unless told otherwise. Our sizing allows two, and
+    nothing in the job set a starting count, so EMR refused it.
+  - EMR fills a run's billed usage in some seconds after the run ends. Submit printed the poll
+    that first saw SUCCESS; `get-job-run` a few minutes later read 0.283 vCPU-hours.
+  - CloudFormation can't delete a started application, and the application auto-stops only
+    after 15 idle minutes. The tagging index then keeps a TERMINATED application and its job runs
+    listed for a while.
+- **Fix:** `boto3[crt]` as a main dependency (Shubh's call), and a session that resolves its
+  credentials as it is made. Jobs start with one executor. A client token per submit, since the
+  old one, the entry script's hash, would have handed back the refused run on a resubmit. Submit
+  reads an ended run again until EMR reports its usage. `make cloud-destroy` stops the application
+  and waits before CDK deletes it; `aws-status` skips a TERMINATED application. Each has a test,
+  and the stop ran against the account for the reset and the final teardown. Then both chains
+  ran; the tiny one's counts matched a local run of the same lake line for line. The session cost
+  about $0.45 of its $1.00 estimate.
+- **Lesson:** a fake proves what you modelled. The fake EMR had no default executor count, no
+  billing lag and no application state, and the sign-in check read an attribute instead of
+  signing in. Each of these took one real call to find, so a first session should be a cheap
+  one, on a tiny lake, with the teardown inside it.
