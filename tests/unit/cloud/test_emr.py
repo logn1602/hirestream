@@ -3,7 +3,7 @@ plays a run's states, or botocore's Stubber, which checks each request against t
 S3 is moto's."""
 
 import gzip
-import hashlib
+import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -49,6 +49,9 @@ def test_submit_parameters_carry_the_package_the_jvm_settings_and_the_sizing() -
     assert (confs["spark.driver.cores"], confs["spark.driver.memory"]) == ("2", "7g")
     assert (confs["spark.executor.cores"], confs["spark.executor.memory"]) == ("4", "14g")
     assert confs["spark.dynamicAllocation.maxExecutors"] == "3"
+    # EMR refuses a job whose starting executors (its default: 3) exceed the maximum
+    assert confs["spark.executor.instances"] == confs["spark.dynamicAllocation.initialExecutors"]
+    assert confs["spark.dynamicAllocation.initialExecutors"] == "1"
     with pytest.raises(ValueError, match=r"a space: \['spark.driver.memory'\]"):
         emr.submit_parameters("s3://a/p.zip", Sizing(2, "7 g", 4, "14g", 3, 60))
 
@@ -224,7 +227,7 @@ def test_a_run_uploads_starts_waits_and_reads_the_driver(fake_aws: None) -> None
     entry = "jobs/runs/r1/silver-scheduling.py"
     assert s3.get_object(Bucket=bucket, Key=entry)["Body"].read().decode() == script
     (started,) = fake.started
-    assert started["clientToken"] == hashlib.sha256(script.encode()).hexdigest()
+    assert re.fullmatch(r"[0-9a-f]{32}", started["clientToken"])
     assert started["jobDriver"]["sparkSubmit"]["entryPoint"] == f"s3://{bucket}/{entry}"
     assert (
         f"--py-files s3://{bucket}/{package} "
@@ -233,8 +236,11 @@ def test_a_run_uploads_starts_waits_and_reads_the_driver(fake_aws: None) -> None
     assert fake.cancelled == []
 
     again: list[str] = []
-    submit(FakeEmr(["SUCCESS"]), Clock(), again)
+    second = FakeEmr(["SUCCESS"])
+    submit(second, Clock(), again)
     assert not [line for line in again if line.startswith("uploaded")]  # the package is there
+    # the same spec submitted again is a new run, not the first one returned by its token
+    assert second.started[0]["clientToken"] != started["clientToken"]
 
 
 def test_the_last_attempts_logs_are_read(fake_aws: None) -> None:

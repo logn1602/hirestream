@@ -11,8 +11,8 @@ that started it unnoticed.
 from __future__ import annotations
 
 import gzip
-import hashlib
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
@@ -74,6 +74,10 @@ def submit_parameters(package_uri: str, sizing: Sizing) -> str:
         "spark.executor.cores": str(sizing.executor_cores),
         "spark.executor.memory": sizing.executor_memory,
         "spark.dynamicAllocation.maxExecutors": str(sizing.max_executors),
+        # EMR Serverless starts 3 executors unless told otherwise, and refuses a job whose
+        # maximum is lower. One to start; dynamic allocation adds the rest when tasks wait.
+        "spark.executor.instances": "1",
+        "spark.dynamicAllocation.initialExecutors": "1",
     }
     if spaced := sorted(k for k, v in confs.items() if not v or any(c.isspace() for c in v)):
         raise ValueError(f"Spark settings with an empty value or a space: {spaced}")
@@ -106,8 +110,9 @@ def run(
         entry_uri=f"s3://{bucket}/{entry_key}",
         package_uri=f"s3://{bucket}/{package_key}",
         sizing=sizing,
-        # The same job spec gets the same run: a retried call can't start a second one.
-        client_token=hashlib.sha256(script.encode("utf-8")).hexdigest(),
+        # One token per submit: botocore's retries of this call can't start a second run, and
+        # submitting the same job spec again (after a failure, say) starts a new one.
+        client_token=uuid.uuid4().hex,
     )
     echo(f"job run {job_run_id} started")
     try:
