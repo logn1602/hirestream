@@ -184,6 +184,7 @@ cloud-deploy: ## Deploy STACKS="HirestreamLake ..." and what they need, once the
 	$(CLOUD_CDK) deploy $(STACKS) --require-approval never
 
 cloud-destroy: ## Destroy a session's stacks (STACKS=..., default all four), then aws-status
+	./infra/stop-emr.sh $(CLOUD_PROFILE)
 	$(CLOUD_CDK) destroy $(or $(STACKS),$(SESSION_STACKS)) --force
 	./infra/status.sh $(CLOUD_PROFILE)
 
