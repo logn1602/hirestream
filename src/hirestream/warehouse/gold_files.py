@@ -1,5 +1,6 @@
 """The gold side of a load (SPEC §11, ADR-0032): each table's live version, found through its
-pointer (ADR-0024) and read from local files with pyarrow.
+pointer (ADR-0024) and read with pyarrow, from local files for Postgres or from S3 for Redshift
+(ADR-0062): the same code on any pyarrow file system.
 
 - A table's **partitions** are what a load reloads one at a time: each `<column>=<value>` folder
   of a partitioned table, or the whole table as the partition ''. A partition's **fingerprint**
@@ -20,12 +21,13 @@ import json
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.csv as pcsv
 import pyarrow.dataset as ds
+import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 
 from hirestream.transforms import gold
@@ -52,6 +54,23 @@ class GoldFilesError(RuntimeError):
     """The lake can't be loaded from: not local, or a table has no live version."""
 
 
+class GoldLake(Protocol):
+    """What reading gold needs of a lake: its paths, pointers (`exists`, `read_json`, as
+    `versions` reads them) and the file system its files are on."""
+
+    @property
+    def paths(self) -> LakePaths: ...
+
+    @property
+    def filesystem(self) -> pafs.FileSystem: ...
+
+    def location(self, key: str) -> str: ...
+
+    def exists(self, key: str) -> bool: ...
+
+    def read_json(self, key: str) -> Any: ...
+
+
 @dataclass(frozen=True)
 class LocalLake:
     """The files of a local lake, as `versions` reads pointers, with no Spark (ADR-0032)."""
@@ -70,6 +89,13 @@ class LocalLake:
     def path(self, key: str) -> Path:
         return Path(self.paths.uri(key).removeprefix("file:"))
 
+    @property
+    def filesystem(self) -> pafs.FileSystem:
+        return pafs.LocalFileSystem()
+
+    def location(self, key: str) -> str:
+        return str(self.path(key))
+
     def exists(self, key: str) -> bool:
         return self.path(key).exists()
 
@@ -78,9 +104,31 @@ class LocalLake:
 
 
 @dataclass(frozen=True)
+class FileSystemLake:
+    """A lake on any pyarrow file system: S3 for Redshift's load (ADR-0062), where `base` is the
+    bucket. Reads only gold and its pointers, never bronze."""
+
+    paths: LakePaths
+    filesystem: pafs.FileSystem
+    base: str  # the lake root's path on `filesystem`
+
+    def location(self, key: str) -> str:
+        return f"{self.base}/{key}"
+
+    def exists(self, key: str) -> bool:
+        found: pafs.FileInfo = self.filesystem.get_file_info(self.location(key))
+        return bool(found.type != pafs.FileType.NotFound)
+
+    def read_json(self, key: str) -> Any:
+        with self.filesystem.open_input_stream(self.location(key)) as handle:
+            return json.loads(handle.read().decode("utf-8"))
+
+
+@dataclass(frozen=True)
 class Partition:
     value: str  # the partition column's value, or WHOLE
-    files: tuple[Path, ...]
+    files: tuple[str, ...]  # paths on the table's file system
+    sizes: tuple[int, ...]  # each file's bytes, as listed
     rows: int
     fingerprint: str
 
@@ -89,9 +137,10 @@ class Partition:
 class GoldTable:
     name: str
     version: str
-    folder: Path
+    folder: str  # the live version's folder on `filesystem`
     partition_by: str | None
     partitions: Mapping[str, Partition]
+    filesystem: pafs.FileSystem
 
     @property
     def rows(self) -> int:
@@ -102,28 +151,34 @@ class GoldTable:
         return gold.TABLES[self.name].schema.fieldNames()
 
 
-def live_table(lake: LocalLake, name: str) -> GoldTable:
+def live_table(lake: GoldLake, name: str) -> GoldTable:
     """`name`'s live version, its partitions and their files."""
     version = versions.live(lake, gold.pointer(name))
     if version is None:
         raise GoldFilesError(f"gold.{name} has no live version: run `hirestream run gold` first")
-    folder = lake.path(version.key(lake.paths.gold(name)))
+    fs = lake.filesystem
+    folder = lake.location(version.key(lake.paths.gold(name)))
     by = gold.TABLES[name].partition_by
     if by is None:
-        groups = {WHOLE: _files(folder)}
-    else:
-        children = sorted(folder.iterdir()) if folder.is_dir() else []  # no rows, no folders
+        groups = {WHOLE: _files(fs, folder)}
+    else:  # a version with no rows has no partition folders
         groups = {
-            child.name.split("=", 1)[1]: _files(child)
-            for child in children
-            if child.is_dir() and child.name.startswith(f"{by}=")
+            child.base_name.split("=", 1)[1]: _files(fs, child.path)
+            for child in _listing(fs, folder)
+            if child.type == pafs.FileType.Directory and child.base_name.startswith(f"{by}=")
         }
     partitions = {
-        value: Partition(value, files, _rows(files), _fingerprint(folder, files))
+        value: Partition(
+            value,
+            tuple(f.path for f in files),
+            tuple(int(f.size or 0) for f in files),
+            _rows(fs, files),
+            _fingerprint(folder, files),
+        )
         for value, files in groups.items()
         if files or value == WHOLE
     }
-    return GoldTable(name, version.name, folder, by, partitions)
+    return GoldTable(name, version.name, folder, by, partitions, fs)
 
 
 def arrow_schema(name: str) -> pa.Schema:
@@ -139,7 +194,7 @@ def batches(
 ) -> Iterator[pa.RecordBatch]:
     """The rows of `values`' partitions (all of them by default), in gold's column order."""
     chosen = table.partitions if values is None else {v: table.partitions[v] for v in values}
-    files = [str(f) for p in chosen.values() for f in p.files]
+    files = [f for p in chosen.values() for f in p.files]
     if not files:
         return
     schema = arrow_schema(table.name)
@@ -151,7 +206,8 @@ def batches(
         schema=schema,
         format="parquet",
         partitioning=partitioning,
-        partition_base_dir=str(table.folder),
+        partition_base_dir=table.folder,
+        filesystem=table.filesystem,
     )
     yield from found.scanner(columns=schema.names, batch_size=rows).to_batches()
 
@@ -159,7 +215,7 @@ def batches(
 def dq_results(folder: Path, attempt: str) -> Iterator[pa.RecordBatch]:
     """A DQ attempt's results (`ops/dq_results/<run>/<layer>/<attempt>/`) as ops.dq_results'
     rows: the lake's columns in order, then the attempt."""
-    files = [str(f) for f in _files(folder)]
+    files = [str(f) for f in _local_files(folder)]
     if not files:
         return
     for batch in ds.dataset(files, format="parquet").to_batches(batch_size=BATCH_ROWS):
@@ -200,16 +256,34 @@ def _sum(column: pa.Array, kind: pa.DataType) -> Any:
     return 0 if total is None else total
 
 
-def _files(folder: Path) -> tuple[Path, ...]:
+def _local_files(folder: Path) -> tuple[Path, ...]:
     if not folder.is_dir():
         return ()
     return tuple(sorted(f for f in folder.glob("*.parquet") if not f.name.startswith((".", "_"))))
 
 
-def _rows(files: Iterable[Path]) -> int:
-    return sum(pq.read_metadata(f).num_rows for f in files)
+def _listing(fs: pafs.FileSystem, folder: str) -> list[pafs.FileInfo]:
+    found = fs.get_file_info(pafs.FileSelector(folder, allow_not_found=True))
+    return sorted(found, key=lambda info: info.path)
 
 
-def _fingerprint(folder: Path, files: Iterable[Path]) -> str:
-    listing = "\n".join(f"{f.relative_to(folder)}:{f.stat().st_size}" for f in files)
+def _files(fs: pafs.FileSystem, folder: str) -> list[pafs.FileInfo]:
+    """A folder's Parquet files, without Hadoop's hidden checksums and markers."""
+    return [
+        info
+        for info in _listing(fs, folder)
+        if info.type == pafs.FileType.File
+        and info.base_name.endswith(".parquet")
+        and not info.base_name.startswith((".", "_"))
+    ]
+
+
+def _rows(fs: pafs.FileSystem, files: Iterable[pafs.FileInfo]) -> int:
+    return sum(pq.read_metadata(f.path, filesystem=fs).num_rows for f in files)
+
+
+def _fingerprint(folder: str, files: Iterable[pafs.FileInfo]) -> str:
+    """The files' names under the version's folder and their sizes: the same on any file system,
+    so a table reads the same fingerprint locally and on S3."""
+    listing = "\n".join(f"{f.path.removeprefix(folder + '/')}:{f.size}" for f in files)
     return hashlib.sha256(listing.encode("utf-8")).hexdigest()[:32]
