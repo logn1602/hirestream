@@ -781,7 +781,7 @@ def cli_config(lake: Lake, checks: Path) -> PipelineConfig:
 @pytest.mark.parametrize(
     ("args", "message"),
     [
-        (["--target", "redshift"], "choose postgres; Redshift comes with Phase 4"),
+        (["--target", "redshift"], "choose postgres; Redshift loads with `hirestream cloud load`"),
         (["--tables", "dim_date,dim_colour"], "no such gold table: dim_colour"),
     ],
 )

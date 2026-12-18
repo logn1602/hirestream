@@ -2,6 +2,7 @@
 calls themselves are tested beside their modules."""
 
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -9,12 +10,14 @@ import boto3
 import pytest
 
 from hirestream.cli import app
-from hirestream.cloud import aws, emr
+from hirestream.cloud import aws, emr, redshift_load
 from hirestream.cloud.emr import JobRun
 from hirestream.cloud.jobspec import JobSpec
+from hirestream.warehouse.load import LoadError, Run, TableLoad
 from tests.cli import cli_runner, plain
 from tests.pii import TEST_KEY, TEST_SALT
 from tests.unit.cloud.conftest import DEPLOYMENT
+from tests.unit.warehouse.gold_lake import write_gold
 
 runner = cli_runner()
 BILLED = {"vCPUHour": 0.123, "memoryGBHour": 0.5, "storageGBHour": 0.0}
@@ -166,6 +169,8 @@ def test_without_a_profile_nothing_is_sent(monkeypatch: pytest.MonkeyPatch) -> N
 def moto_session(fake_aws: None, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(aws, "session", lambda: boto3.Session(region_name="us-east-1"))
     monkeypatch.setattr(aws, "resolve", lambda client: DEPLOYMENT)
+    lake = {"LakeBucketName": DEPLOYMENT.lake_bucket}
+    monkeypatch.setattr(aws, "stack_outputs", lambda client, stack: lake)
 
 
 def test_upload_says_what_it_would_send_then_sends_it(moto_session: None, tmp_path: Path) -> None:
@@ -181,6 +186,112 @@ def test_upload_says_what_it_would_send_then_sends_it(moto_session: None, tmp_pa
     assert "cloud upload: sent 1 file" in plain(result.output)
     again = plain(runner.invoke(app, args).output)
     assert "0 new, 0 different, 1 already there" in again
+
+
+def test_upload_gold_sends_the_live_versions_then_their_pointers(
+    moto_session: None, tmp_path: Path
+) -> None:
+    write_gold(tmp_path, "dim_source_channel", "v1", [{"channel_key": 1}])
+    write_gold(tmp_path, "dim_source_channel", "v0", [{"channel_key": 1}])  # live: v0
+    args = ["cloud", "upload", "--lake", str(tmp_path), "--gold"]
+    dry = plain(runner.invoke(app, [*args, "--dry-run"]).output)
+    assert "live gold to s3://hirestream-lake-test: 2 new, 0 different, 0 already there" in dry
+    assert "would send gold/dim_source_channel/_v_v0/part-0.parquet" in dry
+    assert "would send state/current/gold/dim_source_channel.json" in dry
+    assert "_v_v1" not in dry  # not live: not sent
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert plain(result.output).index("gold/dim_source_channel/_v_v0/: done") < plain(
+        result.output
+    ).index("state/current/gold/: done")
+
+
+def test_upload_gold_needs_a_built_table(moto_session: None, tmp_path: Path) -> None:
+    result = runner.invoke(app, ["cloud", "upload", "--lake", str(tmp_path), "--gold"])
+    assert result.exit_code == 1
+    assert "no gold table in" in plain(result.output)
+
+
+WAREHOUSE = aws.WarehouseDeployment(
+    lake_bucket="hirestream-lake-test",
+    workgroup="hirestream",
+    namespace="hirestream",
+    database="hirestream",
+    copy_role_arn="arn:aws:iam::000000000000:role/copy",
+    secret_arn="arn:aws:secretsmanager:us-east-1:000000000000:secret:redshift!hirestream-x",
+)
+
+
+@pytest.fixture
+def loaded(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """`cloud load` with the warehouse found and the load replaced: each load's arguments."""
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(aws, "session", lambda: FakeSession())
+    monkeypatch.setattr(aws, "resolve_warehouse", lambda cf, serverless: WAREHOUSE)
+    monkeypatch.setattr(redshift_load, "s3_lake", lambda session, bucket: f"lake {bucket}")
+
+    def load(api: Any, s3: Any, lake: Any, tables: Any, run_id: str, target: Any, **kw: Any) -> Run:
+        calls.append({"api": api, "s3": s3, "lake": lake, "tables": tables, "target": target})
+        calls[-1].update(run_id=run_id, **kw)
+        if run_id == "fails":
+            raise LoadError("gold.dim_date: staging.dim_date does not match its Parquet: x")
+        when = datetime(2025, 3, 2, tzinfo=UTC)
+        rows = (
+            TableLoad("dim_date", "v1", "merge", "loaded", 1, 0, 3, 3),
+            TableLoad("fct_jobboard_event", "v1", "partitions", "unchanged", 0, 0, 0, 5),
+        )
+        return Run(run_id, rows, when)
+
+    monkeypatch.setattr(redshift_load, "load", load)
+    return calls
+
+
+def test_load_says_what_it_loads_then_reports_each_table(loaded: list[dict[str, Any]]) -> None:
+    result = runner.invoke(
+        app, ["cloud", "load", "--tables", "fct_jobboard_event,dim_date", "--run-id", "r1"]
+    )
+    assert result.exit_code == 0, result.output
+    out = plain(result.output)
+    assert (
+        "cloud load: 2 gold tables from s3://hirestream-lake-test into workgroup hirestream, "
+        "database hirestream, run r1" in out
+    )
+    assert "dim_date: merged, 3 rows (version v1) · verified" in out
+    assert "fct_jobboard_event: unchanged, 5 rows (version v1)" in out
+    (call,) = loaded
+    assert call["tables"] == ["dim_date", "fct_jobboard_event"]  # gold's order
+    assert call["lake"] == "lake hirestream-lake-test"
+    assert call["target"] == redshift_load.Target("hirestream-lake-test", WAREHOUSE.copy_role_arn)
+    assert call["full"] is False and call["s3"] == "s3 client"
+    assert "secret" not in out  # the secret's ARN holds the account id
+    assert runner.invoke(app, ["cloud", "load", "--full"]).exit_code == 0
+    assert loaded[-1]["full"] is True and re.fullmatch(
+        r"\d{8}T\d{6}Z-load-[0-9a-f]{4}", loaded[-1]["run_id"]
+    )
+
+
+def test_a_failed_load_exits_1(loaded: list[dict[str, Any]]) -> None:
+    result = runner.invoke(app, ["cloud", "load", "--run-id", "fails"])
+    assert result.exit_code == 1
+    assert "cloud load: gold.dim_date: staging.dim_date does not match its Parquet" in plain(
+        result.output
+    )
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--tables", "dim_colour"], "no such gold table: dim_colour"),
+        (["--run-id", "../up"], "letters, digits"),
+        (["--run-id", "it's"], "letters, digits"),
+    ],
+)
+def test_load_refuses_bad_options_before_signing_in(
+    loaded: list[dict[str, Any]], args: list[str], message: str
+) -> None:
+    result = runner.invoke(app, ["cloud", "load", *args])
+    assert result.exit_code == 2 and message in plain(result.output)
+    assert loaded == []
 
 
 def test_put_salt_never_prints_the_salt(

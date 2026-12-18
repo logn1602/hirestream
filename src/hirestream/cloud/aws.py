@@ -1,9 +1,10 @@
-"""Signing in, and finding what the stacks deployed (ADR-0058, ADR-0060).
+"""Signing in, and finding what the stacks deployed (ADR-0058, ADR-0060, ADR-0062).
 
 Every command of `hirestream cloud` runs as the profile in `AWS_PROFILE`, the IAM user signed in
 with `aws login` (short-lived credentials; never access keys), in us-east-1. The buckets, the EMR
-application and the job role come from the stacks' outputs, so nothing account-specific is
-committed. Reading the outputs is free and changes nothing.
+application, the job role and the warehouse come from the stacks' outputs, and the warehouse's
+admin secret from its namespace, so nothing account-specific is committed. Reading them is free
+and changes nothing.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
@@ -25,6 +26,10 @@ TAGS: Final = {"project": "hirestream", "owner": "logn1602", "env": "demo"}  # i
 OUTPUTS: Final[Mapping[str, tuple[str, ...]]] = {
     "HirestreamLake": ("LakeBucketName", "ArtifactsBucketName"),
     "HirestreamCompute": ("ApplicationId", "JobRoleArn"),
+}
+WAREHOUSE_OUTPUTS: Final[Mapping[str, tuple[str, ...]]] = {
+    "HirestreamLake": ("LakeBucketName",),
+    "HirestreamWarehouse": ("WorkgroupName", "NamespaceName", "DatabaseName", "CopyRoleArn"),
 }
 
 
@@ -47,6 +52,19 @@ class Deployment:
     @property
     def job_role_name(self) -> str:
         return self.job_role_arn.rpartition("/")[2]
+
+
+@dataclass(frozen=True)
+class WarehouseDeployment:
+    """What `cloud load` needs: the lake bucket, the workgroup and its database, the role COPY
+    reads the lake as, and the admin secret the Data API signs in with."""
+
+    lake_bucket: str
+    workgroup: str
+    namespace: str
+    database: str
+    copy_role_arn: str
+    secret_arn: str
 
 
 def session(environ: Mapping[str, str] | None = None) -> boto3.Session:
@@ -75,12 +93,7 @@ def session(environ: Mapping[str, str] | None = None) -> boto3.Session:
 
 def resolve(cloudformation: CloudFormationClient) -> Deployment:
     """The deployment the stacks describe; refuses when one isn't deployed."""
-    found: dict[str, str] = {}
-    for stack, keys in OUTPUTS.items():
-        outputs = stack_outputs(cloudformation, stack)
-        if missing := [k for k in keys if k not in outputs]:
-            raise CloudError(f"{stack} has no output {', '.join(missing)}: deploy it again")
-        found.update({k: outputs[k] for k in keys})
+    found = _outputs(cloudformation, OUTPUTS)
     return Deployment(
         lake_bucket=found["LakeBucketName"],
         artifacts_bucket=found["ArtifactsBucketName"],
@@ -89,14 +102,51 @@ def resolve(cloudformation: CloudFormationClient) -> Deployment:
     )
 
 
+def resolve_warehouse(cloudformation: CloudFormationClient, serverless: Any) -> WarehouseDeployment:
+    """The warehouse the stacks describe, with its namespace's admin secret, which is no output:
+    CloudFormation has no attribute for it. `serverless` is a redshift-serverless client."""
+    found = _outputs(cloudformation, WAREHOUSE_OUTPUTS)
+    name = found["NamespaceName"]
+    try:
+        namespace = serverless.get_namespace(namespaceName=name)["namespace"]
+    except (ClientError, BotoCoreError) as exc:
+        raise CloudError(f"cannot read the namespace {name}: {exc}") from exc
+    secret = namespace.get("adminPasswordSecretArn")
+    if not secret:
+        raise CloudError(
+            f"the namespace {name} has no admin secret: HirestreamWarehouse sets "
+            "ManageAdminPassword; deploy it again"
+        )
+    return WarehouseDeployment(
+        lake_bucket=found["LakeBucketName"],
+        workgroup=found["WorkgroupName"],
+        namespace=name,
+        database=found["DatabaseName"],
+        copy_role_arn=found["CopyRoleArn"],
+        secret_arn=str(secret),
+    )
+
+
+def _outputs(
+    cloudformation: CloudFormationClient, wanted: Mapping[str, tuple[str, ...]]
+) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for stack, keys in wanted.items():
+        outputs = stack_outputs(cloudformation, stack)
+        if missing := [k for k in keys if k not in outputs]:
+            raise CloudError(f"{stack} has no output {', '.join(missing)}: deploy it again")
+        found.update({k: outputs[k] for k in keys})
+    return found
+
+
 def stack_outputs(cloudformation: CloudFormationClient, stack: str) -> dict[str, str]:
     try:
         stacks = cloudformation.describe_stacks(StackName=stack)["Stacks"]
     except ClientError as exc:
         if "does not exist" in str(exc):
             raise CloudError(
-                f'{stack} is not deployed: `make cloud-deploy STACKS="HirestreamLake '
-                'HirestreamCompute"` (asks first: it bills)'
+                f'{stack} is not deployed: `make cloud-deploy STACKS="{stack}"` deploys it and '
+                "what it needs (asks first: it bills)"
             ) from exc
         raise CloudError(f"cannot read {stack}: {exc}") from exc
     except BotoCoreError as exc:  # no credentials, an expired sign-in, no network

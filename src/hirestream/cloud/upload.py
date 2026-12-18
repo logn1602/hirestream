@@ -5,17 +5,22 @@ Spark jobs on EMR read them from S3. What is copied: `bronze/`, the generator's 
 `_runs/` (gold reads the window from them), and the ATS extract's commit records in
 `state/ats_watermarks/`, last, since a record commits the bronze files it names (ADR-0021).
 
+With `--gold`, what is copied instead is each gold table's live version, then the pointers that
+make them live, last, so a pointer never names a version whose files aren't all there: what
+`cloud load` reads to load Redshift from gold built on the laptop (ADR-0062).
+
 Nothing is read back. The bucket refuses bronze reads to anyone but the pipeline's roles, the
 admin user included, and that refusal covers HEAD requests. So an object already there is
 recognized by listing: an object put in one part under SSE-S3 has its MD5 as its ETag. Each file
 goes up in one PUT, which keeps that true, eight at a time within a prefix. An object that
-differs from the local file is refused, not replaced, unless asked: bronze is append-only.
+differs from the local file is refused, not replaced, unless asked: bronze is append-only, and a
+gold version's files never change under its name.
 """
 
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +34,8 @@ if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
 
 PREFIXES: Final = ("bronze/", "_runs/", "state/ats_watermarks/")  # in upload order
+GOLD_POINTERS: Final = "state/current/gold/"
+Group = tuple[str, list[tuple[str, Path]]]  # a prefix, and the files under it: (key, path)
 THREADS: Final = 8  # a dev lake's bronze is about 17,500 small files; boto3 clients are threadsafe
 MAX_PUT_BYTES: Final = 5 * 2**30  # one PUT's limit; past it S3's ETag is no longer an MD5
 
@@ -38,33 +45,62 @@ class Plan:
     new: list[tuple[str, Path]] = field(default_factory=list)
     different: list[tuple[str, Path]] = field(default_factory=list)
     same: int = 0
+    prefixes: list[str] = field(default_factory=list)  # in upload order, none inside another
 
     @property
     def bytes_to_send(self) -> int:
         return sum(path.stat().st_size for _, path in [*self.new, *self.different])
 
 
-def plan(s3: S3Client, bucket: str, lake: Path) -> Plan:
-    """What `upload` would send. Hidden files (Hadoop's `.crc` checksums, temp files) stay."""
+def landed(lake: Path) -> list[Group]:
+    """What the lake landed, by prefix, in upload order."""
+    return [(prefix, _files(lake, prefix)) for prefix in PREFIXES]
+
+
+def live_gold(lake: Path) -> list[Group]:
+    """Each gold table's live version, then the pointers that make them live. A table never
+    built has neither."""
+    from hirestream.transforms import gold
+    from hirestream.transforms.common import versions
+    from hirestream.transforms.common.lake import LakePaths
+    from hirestream.warehouse.gold_files import LocalLake
+
+    if not lake.is_dir():
+        raise CloudError(f"no lake at {lake}")
+    local = LocalLake(LakePaths.from_root(lake))
+    groups: list[Group] = []
+    pointers = []
+    for name in gold.TABLES:
+        version = versions.live(local, gold.pointer(name))
+        if version is None:
+            continue
+        folder = f"{version.key(local.paths.gold(name))}/"
+        groups.append((folder, _files(lake, folder)))
+        key = versions.pointer_key(local, gold.pointer(name))
+        pointers.append((key, lake / key))
+    if not groups:
+        raise CloudError(f"no gold table in {lake} has a live version: run `hirestream run gold`")
+    return [*groups, (GOLD_POINTERS, pointers)]
+
+
+def plan(s3: S3Client, bucket: str, lake: Path, groups: Sequence[Group] | None = None) -> Plan:
+    """What `upload` would send of `groups`, by default what the lake landed. Hidden files
+    (Hadoop's `.crc` checksums, temp files) stay."""
     if not lake.is_dir():
         raise CloudError(f"no lake at {lake}")
     found = Plan()
-    for prefix in PREFIXES:
+    for prefix, files in landed(lake) if groups is None else groups:
         remote = _etags(s3, bucket, prefix)
-        root = lake / prefix
-        files = sorted(p for p in root.rglob("*") if p.is_file()) if root.is_dir() else []
-        for path in files:
-            if any(part.startswith(".") for part in path.relative_to(lake).parts):
-                continue
+        for key, path in files:
             if path.stat().st_size > MAX_PUT_BYTES:
                 raise CloudError(f"{path} is over 5 GiB, more than one PUT takes")
-            key = path.relative_to(lake).as_posix()
             if key not in remote:
                 found.new.append((key, path))
             elif remote[key] == _md5(path):
                 found.same += 1
             else:
                 found.different.append((key, path))
+        found.prefixes.append(prefix)
     return found
 
 
@@ -84,7 +120,7 @@ def upload(
         )
     sent = 0
     files = [*found.new, *found.different]
-    for prefix in PREFIXES:  # each prefix finishes before the next starts
+    for prefix in found.prefixes:  # each prefix finishes before the next starts
         batch = [(key, path) for key, path in files if key.startswith(prefix)]
         with ThreadPoolExecutor(max_workers=THREADS) as pool:
             futures = {pool.submit(_put, s3, bucket, key, path): key for key, path in batch}
@@ -99,6 +135,16 @@ def upload(
                 sent += 1
         echo(f"{prefix}: done")
     return sent
+
+
+def _files(lake: Path, prefix: str) -> list[tuple[str, Path]]:
+    root = lake / prefix
+    files = sorted(p for p in root.rglob("*") if p.is_file()) if root.is_dir() else []
+    return [
+        (path.relative_to(lake).as_posix(), path)
+        for path in files
+        if not any(part.startswith(".") for part in path.relative_to(lake).parts)
+    ]
 
 
 def _put(s3: S3Client, bucket: str, key: str, path: Path) -> None:
