@@ -63,7 +63,7 @@ standard, and may start them later: about 45% off a job at our sizing. Since T4.
 measures it on the dev chain. A run's billed usage doesn't say what ran on Flex, so the session
 tally prices a Flex run at the standard rate, an upper bound; the bill gives the real figure.
 
-T4.3d's estimate: the two check jobs $0.02, the dev chain on Flex at most $0.20 at the standard
+T4.3d's estimate (the actual is in the table below): the two check jobs $0.02, the dev chain on Flex at most $0.20 at the standard
 rate (T4.3b's standard run billed $0.18), the silver rebuild $0.03; the upload's 17,494 PUTs $0.09
 and the jobs' own requests about $0.05; CloudWatch Logs, SSM and CloudFormation about $0.01. A Flex
 job that waits for executors bills its driver, about $0.12 an hour, for up to the 20 minutes EMR
@@ -78,3 +78,4 @@ the estimate gives T4.6's bulk run.
 |---|---|---|---|---|---|---|
 | 2026-12-17 | T4.2b: `cdk bootstrap` and HirestreamMonitoring, which stay deployed | 3 min | CloudFormation, S3 (one 7.7 KB template), SNS, Budgets, EventBridge | logged 2026-12-18 | 0 | Both budgets read $0.001 of actual spend right after the deploy: the console's own usage from before |
 | 2026-12-17 | T4.3b: the first EMR session: HirestreamLake and HirestreamCompute, the salt, the chain's seven jobs on a tiny lake and on the dev lake, destroyed | 2 h 15 min | EMR Serverless, S3, CloudFormation, SSM, CloudWatch Logs | EMR $0.26 as billed per run; S3 and the rest logged 2026-12-19 | 1.00 | 15 job runs, one refused before it started a worker: tiny $0.08, dev $0.18. 21,183 files uploaded ($0.11 in PUTs), plus the jobs' own requests: about $0.45 in all, under the $1.50 stop |
+| 2026-12-18 | T4.3d: HirestreamLake and HirestreamCompute, the storage check twice, the dev lake uploaded, the dev chain's seven jobs on Flex, ATS silver rebuilt, destroyed | 13 h 30 min, about 1.5 h of it awake (NOTES 2026-12-18) | EMR Serverless, S3, CloudFormation, SSM, CloudWatch Logs | EMR $0.20 at the standard rate, an upper bound for Flex; the bill, with S3 and the rest, logged 2026-12-19 | 0.40 | 10 job runs, all succeeded: the checks $0.012, the chain $0.180, the rebuild $0.006. 17,494 files uploaded ($0.09 in PUTs) plus the jobs' requests: about $0.34 in all, under the $0.60 stop. Flex's real saving shows on the bill, about $0.08 if the 60% applies to everything but the driver |

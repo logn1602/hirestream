@@ -1047,3 +1047,25 @@ Entry template:
   billing lag and no application state, and the sign-in check read an attribute instead of
   signing in. Each of these took one real call to find, so a first session should be a cheap
   one, on a tiny lake, with the teardown inside it.
+
+## 2026-12-18: the laptop slept through a cloud session (T4.3d)
+- **Symptom:** the dev chain on Flex took 3 hours instead of about 35 minutes. Silver HRIS took 60
+  minutes from submit to its last line, and the silver gate, gold and the gold gate about 30 each.
+  Yet each job's billed usage matched T4.3b's. A read-only timing query of seven `get-job-run`
+  calls took 17 minutes. By the teardown, hours later, the `aws login` session had expired and
+  every AWS call failed.
+- **Root cause:** the lid closed at 08:09 UTC with the laptop on battery at 27%, and macOS went
+  into clamshell sleep (`pmset -g log`). `caffeinate -is` prevents idle sleep, and system sleep
+  only on AC power. It can't keep a closed laptop on battery awake. After that the submit
+  process ran only during the few seconds of each maintenance wake. EMR's own timestamps show
+  every job ran normally, 2 to 8 minutes from submit to end, but `cloud submit` noticed each one
+  ending only at the next wake, so the next job went in late. The application then stopped after
+  its 15 idle minutes, and the last three jobs started cold.
+- **Fix:** nothing in the code. Nothing billed while the laptop slept: a stopped application costs
+  nothing, and the jobs had ended. The RUNBOOK now asks for power and an open lid for a whole
+  session, and says to sign in again if the session expires. Once Shubh was back, plugged in and
+  signed in again, the rest of the session ran (one rebuild, the teardown) and `aws-status` was
+  clean.
+- **Lesson:** a session's limits include the laptop's. Read EMR's timestamps rather than the
+  waiting client's to measure a job: they showed at once that the jobs were fine and the waiting
+  was not.

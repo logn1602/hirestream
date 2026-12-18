@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-17
-- **Task:** T4.3c
+- **Task:** T4.3c (confirmed on EMR in T4.3d)
 
 ## Context
 A versioned table goes live when its pointer, `state/current/<source>.json` (gold:
@@ -76,8 +76,19 @@ source on 2026-12-17 (HADOOP-19256):
   is the session's first job, so a session learns it before any table is published.
 - Moving off S3A 3.4 (an EMR release with an older Hadoop) would fail conditional creates loudly:
   the options are mandatory (`must`), not hints.
-- Confirmed only on EMR: whether the 412 surfaces at `close()` as S3A's source says. T4.3d's
-  session runs the check first.
+- Confirmed on EMR in T4.3d (2026-12-18), below.
+
+## Amendment: confirmed on EMR (T4.3d, 2026-12-18)
+- **The storage check passed on the lake bucket,** once on standard capacity and once with Flex
+  executors. S3A reported conditional creates offered (`hasPathCapability`). S3 refused the three
+  writes it should, and each refusal surfaced when the stream closed, as the source says.
+- **What S3A logs at a refused write:** two WARN lines, "Transfer failure of block" from
+  `S3ABlockOutputStream` and "Closing output stream statistics while data is still marked as
+  pending upload" from `S3AInstrumentation`, with the stream's statistics
+  (`object_put_request.failures`). They are expected and mean nothing else went wrong.
+- **A real job replaced a live pointer:** the dev chain built ATS silver, and later the same day
+  ATS silver was rebuilt in bulk under a new run id. Its publish replaced the pointer with
+  `If-Match` on the ETag it read, and the new version went live with the same row counts.
 
 ## References
 - [HADOOP-19256: S3A conditional writes](https://issues.apache.org/jira/browse/HADOOP-19256)
