@@ -1176,7 +1176,72 @@ destroy, `infra/sweep-logs.sh` deletes the log groups the stacks' Lambdas made (
 auto-delete handler, Redshift's usage limit), which CloudFormation never made and so never
 deletes; it keeps the log groups of a stack still deployed, and exits 1 when it can't tell. A
 session stack's log group left over counts in `aws-status`: run `./infra/sweep-logs.sh` once its
-stack is gone. A persistent stack's are only listed.
+stack is gone. A persistent stack's are only listed. Then `infra/sweep-secrets.sh` deletes the
+warehouse's admin secret, without recovery, once HirestreamWarehouse is gone (ADR-0062): Redshift
+made it for the namespace, outside CloudFormation. `aws-status` lists secrets scheduled for
+deletion too, so one waiting out a recovery window counts as left behind; run
+`./infra/sweep-secrets.sh` once the stack is gone.
+
+### Redshift load (T4.4; ADR-0062)
+`hirestream cloud load` loads gold's live versions from the lake bucket into Redshift
+Serverless, as `hirestream load` does into Postgres: only the tables and dates whose files
+changed, each copied into staging, checked against its Parquet, then published in one transaction
+that checks it again. It signs in with the namespace's admin secret through the Data API: no
+network route, no password to handle. The workgroup bills RPU-seconds while statements run, with
+a 60 s minimum each time it wakes (COST.md).
+
+Before the first load:
+
+1. Sign in: `aws login --profile hirestream`.
+2. Deploy the lake and the warehouse: `make cloud-deploy STACKS="HirestreamWarehouse"` (it
+   deploys HirestreamLake with it; the EMR stack isn't needed).
+3. Build gold locally (`make pipeline PRESET=dev`, or a lake already built), then copy its live
+   versions up:
+
+   ```bash
+   export AWS_PROFILE=hirestream
+   uv run hirestream cloud upload --gold --dry-run   # what would go
+   uv run hirestream cloud upload --gold
+   ```
+
+   It copies each gold table's live version, then `state/current/gold/*.json`, last, so a
+   pointer never names a version whose files aren't all there.
+
+Then load, one small table first:
+
+```bash
+uv run hirestream cloud load --tables dim_source_channel --run-id rs-1
+uv run hirestream cloud load --run-id rs-2
+```
+
+It prints the bucket, the workgroup, the database and the run id first, then for each table
+`staging N files` and `publishing`, and at the end a line per table as the local load does:
+`<table>: merged, N rows (version …) · verified`, `fct_jobboard_event: N dates loaded, N dropped,
+…`, or `unchanged` when the warehouse already holds those files. Every load applies
+`sql/ddl/redshift/` first; each statement is idempotent. `--full` replaces every table from its
+Parquet, whatever the warehouse holds: the way back after a mismatch. Look at the result in Query
+Editor v2 (workgroup `hirestream`, database `hirestream`, signed in with the admin secret):
+`SELECT * FROM ops.load_audit ORDER BY started_at DESC`.
+
+- **"staging.<t> does not match its Parquet: …"**: the rows COPY staged differ from the files;
+  the message names each column whose count or sum differs. Gold is untouched, and
+  `ops.load_audit` has a `mismatch` row. A timestamp column off by hours means COPY read the
+  instants in another zone: T4.4b's fallback is plain TIMESTAMP columns.
+- **"… gold.<t> does not match its Parquet: rows is …, expected …"** (from `ops.require_checks`):
+  the upsert left gold different from the Parquet, and the whole publish step rolled back. The
+  label says which check: `rows`, or a column.
+- **"partition … files have the columns …; staging.<t> takes …"**: the Parquet's columns aren't
+  staging's, in order: gold's schema changed without the DDL. Nothing was copied.
+- **"statement N of M failed: …"**: Redshift refused a statement of a batch; the line after names
+  it. All of that batch rolled back; a `failed` row is in `ops.load_audit`.
+- **Every statement refused for the rest of the day:** the workgroup's usage limit, 5 RPU-hours
+  a UTC day, is spent and its breach action stops queries (ADR-0059). It takes them again the
+  next UTC day.
+- **"HirestreamWarehouse is not deployed"**: step 2. **"the namespace hirestream has no admin
+  secret"**: the stack was deployed without its managed password; deploy it again.
+- **Ctrl-C, or 30 minutes on one statement**: the statement is cancelled. A publish step commits
+  whole or not at all, so a table is either loaded or as it was.
+- **"… is not in the lake bucket"**: the lake read isn't the bucket COPY reads; nothing was copied.
 
 ## DQ alerts
 `hirestream dq run` checks one gate's checks from `config/dq/checks.yaml` against the live tables

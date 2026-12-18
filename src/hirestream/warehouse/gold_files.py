@@ -83,8 +83,8 @@ class LocalLake:
     def at(cls, paths: LakePaths) -> LocalLake:
         if not paths.root.startswith("file:"):
             raise GoldFilesError(
-                f"the Postgres load reads a local lake, not {paths.root}: in the cloud, Redshift "
-                "loads gold from S3 itself (Phase 4)"
+                f"the Postgres load reads a local lake, not {paths.root}: in the cloud, "
+                "`hirestream cloud load` loads Redshift from S3 (ADR-0062)"
             )
         return cls(paths)
 
