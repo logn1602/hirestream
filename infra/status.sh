@@ -102,7 +102,7 @@ for region in $regions; do
     "ec2 describe-nat-gateways --query NatGateways[?State!='deleted'].NatGatewayId" \
     "ec2 describe-addresses --query Addresses[].PublicIp" \
     "ec2 describe-vpc-endpoints --query VpcEndpoints[].VpcEndpointId" \
-    "secretsmanager list-secrets --query SecretList[].Name"; do
+    "secretsmanager list-secrets --include-planned-deletion --query SecretList[].Name"; do
     # shellcheck disable=SC2086  # each entry is split into its words on purpose
     out=$(call --region "$region" $service --output text)
     if [ -n "$out" ] && [ "$out" != "None" ]; then found+=("${service%% --query*}: $out"); fi

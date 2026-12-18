@@ -34,6 +34,9 @@ creates it, so its value never reaches a template; it only grants the job role r
 
 LAKE_EXPIRING_PREFIXES: Final = ("bronze/", "quarantine/")
 LAKE_EXPIRY_DAYS: Final = 30
+# The Redshift load's COPY manifests (ADR-0062): read once by the load that wrote them.
+LOADS_PREFIX: Final = "loads/"
+LOADS_EXPIRY_DAYS: Final = 1
 
 EMR_IDLE_STOP_MINUTES: Final = 15
 

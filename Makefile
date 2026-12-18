@@ -187,6 +187,7 @@ cloud-destroy: ## Destroy a session's stacks (STACKS=..., default all four), the
 	./infra/stop-emr.sh $(CLOUD_PROFILE)
 	$(CLOUD_CDK) destroy $(or $(STACKS),$(SESSION_STACKS)) --force
 	./infra/sweep-logs.sh $(CLOUD_PROFILE)
+	./infra/sweep-secrets.sh $(CLOUD_PROFILE)
 	./infra/status.sh $(CLOUD_PROFILE)
 
 # The salt never appears in the command, the output or a template: `put-salt` reads it from the

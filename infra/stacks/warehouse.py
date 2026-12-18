@@ -12,6 +12,7 @@ from constructs import Construct
 
 from infra.config import (
     AVAILABILITY_ZONES,
+    LOADS_PREFIX,
     REDSHIFT_BASE_RPU,
     REDSHIFT_DAILY_RPU_HOURS,
     REDSHIFT_MAX_RPU,
@@ -54,6 +55,7 @@ class WarehouseStack(cdk.Stack):
             assumed_by=iam.ServicePrincipal("redshift.amazonaws.com"),
         )
         lake_bucket.grant_read(self.copy_role, "gold/*")
+        lake_bucket.grant_read(self.copy_role, f"{LOADS_PREFIX}*")  # the load's manifests
 
         namespace = redshift.CfnNamespace(
             self,
@@ -83,7 +85,10 @@ class WarehouseStack(cdk.Stack):
 
         cdk.CfnOutput(self, "WorkgroupName", value=workgroup.workgroup_name)
         cdk.CfnOutput(self, "NamespaceName", value=namespace.namespace_name)
+        cdk.CfnOutput(self, "DatabaseName", value=namespace.db_name or "")
         cdk.CfnOutput(self, "CopyRoleArn", value=self.copy_role.role_arn)
+        # The admin secret's ARN is no CloudFormation attribute of the namespace: `hirestream
+        # cloud load` reads it from the namespace itself (ADR-0062).
 
     def _usage_limit(self, workgroup: redshift.CfnWorkgroup) -> None:
         """SPEC §16's usage limit: past the day's RPU-hours, the workgroup refuses queries.

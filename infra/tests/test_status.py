@@ -18,6 +18,7 @@ case "$*" in
   *"ec2 describe-regions"*) echo us-east-1 ;;
   *"get-resources"*) cat "$STUB_TAGGED" ;;
   *"describe-log-groups"*) cat "$STUB_LOGS" ;;
+  *"secretsmanager list-secrets --include-planned-deletion"*) cat "$STUB_SECRETS" ;;
   *"emr-serverless get-application"*)
     state=$(sed -n "s/^$app //p" "$STUB_APPS")
     case "$state" in
@@ -36,7 +37,11 @@ def app_arn(app: str, run: str | None = None) -> str:
 
 
 def status(
-    tmp_path: Path, tagged: list[str], apps: dict[str, str], logs: tuple[str, ...] = ()
+    tmp_path: Path,
+    tagged: list[str],
+    apps: dict[str, str],
+    logs: tuple[str, ...] = (),
+    secrets: tuple[str, ...] = (),
 ) -> tuple[int, str]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -45,6 +50,7 @@ def status(
     (tmp_path / "tagged").write_text("".join(f"{arn}\tNone\n" for arn in tagged))
     (tmp_path / "apps").write_text("".join(f"{a} {s}\n" for a, s in apps.items()))
     (tmp_path / "logs").write_text("\t".join(logs) or "None")
+    (tmp_path / "secrets").write_text("\t".join(secrets) or "None")
     env = {
         **os.environ,
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
@@ -52,6 +58,7 @@ def status(
         "STUB_TAGGED": str(tmp_path / "tagged"),
         "STUB_APPS": str(tmp_path / "apps"),
         "STUB_LOGS": str(tmp_path / "logs"),
+        "STUB_SECRETS": str(tmp_path / "secrets"),
     }
     done = subprocess.run(
         ["bash", str(SCRIPT), "test-profile"], env=env, capture_output=True, text=True, check=False
@@ -94,3 +101,14 @@ def test_a_persistent_stacks_log_groups_alone_leave_nothing_behind(tmp_path: Pat
     code, out = status(tmp_path, [], {}, logs=(oidc,))
     assert code == 0, out
     assert "== nothing of a session left" in out
+
+
+def test_a_secret_waiting_to_be_deleted_is_left_behind(tmp_path: Path) -> None:
+    """A deleted namespace's admin secret can wait out a recovery window; `make cloud-destroy`
+    deletes it at once (infra/sweep-secrets.sh), so one still listed is left behind."""
+    code, out = status(tmp_path, [], {}, secrets=("redshift!hirestream-hirestream_admin",))
+    assert code == 1
+    assert (
+        "   secretsmanager list-secrets --include-planned-deletion: "
+        "redshift!hirestream-hirestream_admin\n" in out
+    )
