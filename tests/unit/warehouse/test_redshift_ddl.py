@@ -101,7 +101,7 @@ def test_dim_interviewer_is_every_column_of_dim_employee() -> None:
 
 def test_every_staging_table_has_its_parquet_files_columns() -> None:
     text = (DDL / "003_staging.sql").read_text(encoding="utf-8")
-    like = dict(re.findall(r"staging\.(\w+) \(LIKE gold\.(\w+)\) BACKUP NO;", text))
+    like = dict(re.findall(r"staging\.(\w+) \(LIKE gold\.(\w+)\);", text))
     written = tables("003_staging.sql", "staging")
     staged = [m.group(1) for m in re.finditer(r"staging\.(\w+) \(", text)]
     assert staged == list(gold.TABLES)
@@ -113,7 +113,7 @@ def test_every_staging_table_has_its_parquet_files_columns() -> None:
             # matches Parquet columns by position.
             assert name not in like
             assert written[name] == columns(spec, skip=spec.partition_by), name
-    assert all(m.group(4) == "BACKUP NO" for m in _TABLE.finditer(text))
+    assert "BACKUP" not in text  # Redshift's LIKE takes it from the gold table
 
 
 def test_the_ops_tables_have_the_columns_postgres_has() -> None:

@@ -194,6 +194,9 @@ emr-serverless = [
 kinesis = [
     { name = "mypy-boto3-kinesis" },
 ]
+redshift-data = [
+    { name = "mypy-boto3-redshift-data" },
+]
 s3 = [
     { name = "mypy-boto3-s3" },
 ]
@@ -490,7 +493,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "boto3-stubs", extra = ["cloudformation", "emr-serverless", "kinesis", "s3", "ssm"] },
+    { name = "boto3-stubs", extra = ["cloudformation", "emr-serverless", "kinesis", "redshift-data", "s3", "ssm"] },
     { name = "jsonschema" },
     { name = "moto", extra = ["s3", "ssm"] },
     { name = "mypy" },
@@ -525,7 +528,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "boto3-stubs", extras = ["cloudformation", "emr-serverless", "kinesis", "s3", "ssm"], specifier = ">=1.45.3" },
+    { name = "boto3-stubs", extras = ["cloudformation", "emr-serverless", "kinesis", "redshift-data", "s3", "ssm"], specifier = ">=1.45.3" },
     { name = "jsonschema", specifier = ">=4.26.0" },
     { name = "moto", extras = ["kinesis", "s3", "ssm"], specifier = ">=5.2.3" },
     { name = "mypy", specifier = ">=2.3.1" },
@@ -773,6 +776,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/6d/96/cd7e9f584c63514b632554c735333794843c75739e1e2710d389ace6c694/mypy_boto3_kinesis-1.45.0.tar.gz", hash = "sha256:acb3ecc177cd9363d5bf01f611480c462df8412f4ce354c576b8a6f3ba52c0a3", size = 36208, upload-time = "2026-12-14T22:05:34.328Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/fb/eb/5ed632263b476a75666e173f96402392d4d0e1c85fd3463e1bb7987ae287/mypy_boto3_kinesis-1.45.0-py3-none-any.whl", hash = "sha256:1747a55548995dac47bc15a6bdec503899f4793b625bd84876116a6225d8fdef", size = 42064, upload-time = "2026-12-14T22:05:31.92Z" },
+]
+
+[[package]]
+name = "mypy-boto3-redshift-data"
+version = "1.45.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/16/95/ec1d527d07efa9b33d0375355f61d58dbc79f2c73fb8c28a79ba8b861403/mypy_boto3_redshift_data-1.45.0.tar.gz", hash = "sha256:0786de666ac71755185601950f09dc1456331c3f4221555bba05896ab4268fdb", size = 20206, upload-time = "2026-12-14T22:08:00.138Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6c/cf/ddbf60ff47959d11402f6062d58b194cc5b7547fc816622ea01e84042adc/mypy_boto3_redshift_data-1.45.0-py3-none-any.whl", hash = "sha256:57c6633d015aa22c2a406ee30a4b800dad81a24b8a0072b1572b70d1fb3b8046", size = 27584, upload-time = "2026-12-14T22:07:58.386Z" },
 ]
 
 [[package]]
