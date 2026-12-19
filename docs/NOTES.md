@@ -1069,3 +1069,29 @@ Entry template:
 - **Lesson:** a session's limits include the laptop's. Read EMR's timestamps rather than the
   waiting client's to measure a job: they showed at once that the jobs were fine and the waiting
   was not.
+
+## 2026-12-19: the first Redshift publish failed, and botocore hid why (T4.4b)
+- **Symptom:** the first `cloud load --tables dim_source_channel` applied the DDL, staged the
+  table by COPY and matched staging against the Parquet, then ended in a raw traceback during the
+  publish batch: `AttributeError: 'str' object has no attribute 'get'`, inside botocore's
+  `invalidate_on_auth_error`. `aws redshift-data describe-statement` on the batch failed the same
+  way, and no `ops.load_audit` row was written.
+- **Root cause:** two, one hiding the other.
+  - botocore 1.45.0 added a hook on every client that reads a successful answer's top-level
+    `Error` member as a structure. DescribeStatement returns a failed statement's error there as a
+    string, so describing any failed statement raised. The CLI's `--debug` output showed the real
+    answer: HTTP 200 with the error in the body. The Stubber the tests use answers before
+    botocore's response hooks run, so no test reached the hook.
+  - The error was "invalid input syntax for type boolean: \"null\"" in `ops.require_checks`.
+    Inside PL/pgSQL, `found` names the FOUND variable even where a column of that name is meant;
+    Redshift put the boolean variable in place of `ops.load_checks.found`, and
+    `coalesce(found, 'null')` failed before anything was compared.
+- **Fix:** boto3 1.45.5 (botocore 1.45.5's changelog: "Fix an AttributeError, introduced in
+  1.45.0, when a successful service response contains a non-structured Error member"), with a
+  test that answers over botocore's HTTP path and fails on 1.45.3. A view,
+  `ops.load_check_failures`, compares the columns outside PL/pgSQL; the procedure reads it and
+  never names the column, which a DDL test holds. The batch had rolled back, so gold was untouched.
+  The workgroup sat idle, at no compute cost, while the fix went through CI.
+- **Lesson:** a column named after a PL/pgSQL special variable is fine in SQL (the batch's
+  INSERT before the CALL named `found` and ran) and breaks only inside a procedure. And when a
+  client library fails on an answer, its debug log shows the answer itself: look there first.

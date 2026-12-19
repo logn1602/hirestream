@@ -64,14 +64,24 @@ CREATE TABLE IF NOT EXISTS ops.load_checks (
     expected varchar(256) NOT NULL
 );
 
+-- The checks that failed, each as a sentence. A view, so that the procedure never names the column
+-- found: inside PL/pgSQL that name is the FOUND variable, which Redshift puts in its place (T4.4b).
+CREATE OR REPLACE VIEW ops.load_check_failures AS
+SELECT
+    run_id,
+    table_name,
+    label || ' is ' || coalesce(found, 'null') || ', expected ' || expected AS failure
+FROM ops.load_checks
+WHERE found IS NULL OR found <> expected;
+
 CREATE OR REPLACE PROCEDURE ops.require_checks(load_run varchar(256), load_table varchar(256))
 AS $$
 DECLARE
     failed varchar(1024);
 BEGIN
-    SELECT INTO failed label || ' is ' || coalesce(found, 'null') || ', expected ' || expected
-    FROM ops.load_checks
-    WHERE run_id = load_run AND table_name = load_table AND (found IS NULL OR found <> expected)
+    SELECT INTO failed failure
+    FROM ops.load_check_failures
+    WHERE run_id = load_run AND table_name = load_table
     LIMIT 1;
     IF failed IS NOT NULL THEN
         RAISE EXCEPTION 'gold.% does not match its Parquet: %', load_table, failed;
