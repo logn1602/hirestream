@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-18
-- **Task:** T4.4 (to be confirmed on Redshift in T4.4b)
+- **Task:** T4.4 (confirmed on Redshift in T4.4b, 2026-12-19, below)
 - **Deviates from:** SPEC §11 (the Data API signs in with the namespace's managed admin secret,
   not as an IAM database user), SPEC §16 (the COPY role also reads `loads/`)
 
@@ -114,11 +114,11 @@ What the AWS docs say, read on 2026-12-18:
   per-scan charge, for a load that COPY does.
 
 ## Consequences
-- T4.4b confirms on a workgroup what the docs leave open: COPY of INT64 timestamps into
+- T4.4b was to confirm on a workgroup what the docs leave open: COPY of INT64 timestamps into
   TIMESTAMPTZ (plain TIMESTAMP is the fallback), the procedure's `SELECT INTO` and `RAISE`
   inside a batch, MERGE naming its target by the table's name, `CREATE OR REPLACE PROCEDURE` and
-  the DDL in one batch, the managed secret's name and whether its forced delete works. It loads
-  one small table first.
+  the DDL in one batch, the managed secret's name and whether its forced delete works. It did,
+  with one fix to the procedure (below).
 - Two loads at once are not locked out as Postgres's `FOR UPDATE` does; Redshift's serializable
   isolation refuses the second writer's commit. One load runs at a time: the CLI, then Airflow
   in T4.6.
@@ -126,6 +126,41 @@ What the AWS docs say, read on 2026-12-18:
   that is seconds, and Redshift vacuums in the background.
 - A string wider than 256 bytes fails COPY loudly; widening a column is a DDL change and a full
   load.
+
+## Amendment: confirmed on Redshift (T4.4b, 2026-12-19)
+The dev gold (10 tables, 376 Parquet files, 1,759,181 rows) loaded into a 4 RPU workgroup: one
+small table, then `fct_jobboard_event`, then the other eight, each verified in staging and again
+in gold. A fourth load found all ten unchanged.
+
+- **COPY reads gold's INT64 microsecond timestamps into TIMESTAMPTZ as UTC instants.** Every
+  timestamp column matched its Parquet in staging and in gold, by count and by its microseconds'
+  sum. Plain TIMESTAMP wasn't needed.
+- **The publish batch holds as designed.** MERGE named its target by the table's name, the DELETE
+  of keys the Parquet lacks ran, then the checks INSERT and the CALL, in one transaction. A probe
+  batch with a check that should fail raised "gold.probe_table does not match its Parquet: rows
+  is 1, expected 2", and nothing it wrote was left.
+- **Inside PL/pgSQL, `found` is the FOUND variable** even where a column of that name is meant.
+  The first publish failed with "invalid input syntax for type boolean": Redshift had put the
+  variable in place of `ops.load_checks.found`. The procedure now reads its failures from a view,
+  `ops.load_check_failures`, and never names the column (#84; NOTES 2026-12-19).
+- **botocore 1.45.0 to 1.45.4 can't describe a failed statement.** A credential hook read
+  DescribeStatement's `Error` string as a structure and raised `AttributeError`, which hid the
+  error above. boto3 1.45.5 has the fix (#84).
+- **DATEDIFF doesn't take TIMESTAMPTZ** ("function pg_catalog.date_diff(unknown, timestamp with
+  time zone, timestamp with time zone) does not exist", from a query on `ops.load_audit`). The
+  checksum's `AT TIME ZONE 'UTC'` before DATEDIFF is needed, not only tidy.
+- **The DDL applies as one batch** on every load: 35 statements, with the procedure and the view.
+- **The managed secret** is `redshift!hirestream-hirestream_admin`, owned by `redshift`, which
+  the sweep's filters match. Redshift deleted it with the namespace, without a recovery window:
+  after `make cloud-destroy`, `list-secrets --include-planned-deletion` listed nothing, and the
+  sweep found nothing to delete. The sweep stays as a guard.
+- **Times:** `fct_jobboard_event` took 46 s (367 dates, 1,630,695 rows); the other tables 4 to
+  18 s each (`dim_source_channel`'s 6 rows 4 s, `fct_application_pipeline`'s 40,635 rows 18 s).
+  A table found unchanged takes 1.1 to 1.5 s.
+- **Cost:** the workgroup charged 240 RPU-seconds (60 s at 4 RPU) for each minute it was active,
+  ten minutes in all: 2,400 RPU-seconds, $0.25 (`sys_serverless_usage`).
+- **After the teardown,** the tagging index kept listing the warehouse's VPC endpoint and a subnet
+  that EC2 no longer had; `aws-status` now describes such parts and skips what EC2 can't find.
 
 ## References
 - Data API, BatchExecuteStatement:

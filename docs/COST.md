@@ -10,6 +10,12 @@ or so later). A day with two sessions is split by what each one measured: EMR's 
 run, the PUTs of its uploads, Redshift's RPU-seconds. Print only the dates and the rounded
 amounts: the account id must not reach a log.
 
+The tripwire's current figure can lag by days. On 2026-12-19 at 00:27 UTC, its current period
+still started on 2026-12-17 and read $1.11, over its $1 limit, so its 100% alert should have gone
+out. That $1.11 equals the total budget's $1.111 for the whole month. Its history had $0.001 for
+2026-12-17 and nothing for the two days after. Which days the $1.11 belongs to shows once the
+history settles. Nothing was running: `aws-status` was clean.
+
 ## Guardrails
 All of them are in place before anything billable is deployed (ADR-0059). Budgets are alarms: billing
 data lags by hours. The brakes that act at once are the Redshift limit and the EMR cap.
@@ -23,7 +29,7 @@ data lags by hours. The brakes that act at once are the Redshift limit and the E
 | S3 lifecycle | `bronze/` and `quarantine/` expire after 30 days; incomplete uploads after 1 | Storage growing between sessions | `infra/stacks/lake.py` |
 | Tags | `project=hirestream`, `owner=logn1602`, `env=demo` on every resource that takes tags, budgets included; a stack test fails on a billable type without them. Activate `project` as a cost allocation tag in the Billing console once (free; it counts from that day) | Spend no one can attribute | `infra/app.py`, `test_app.py` |
 | No NAT gateway, internet gateway, Elastic IP, interface endpoint or customer-managed KMS key | A stack test fails on any of them | Hourly charges that never stop | `test_app.py` |
-| Teardown | `make cloud-destroy` stops the EMR application, removes a session's stacks (Lake, Streaming, Compute, Warehouse), deletes the log groups their Lambdas made (`infra/sweep-logs.sh`), and then runs `make aws-status`, which exits 1 if anything of a session is left in any Region. HirestreamMonitoring, HirestreamGithubOidc and `CDKToolkit` stay, free while idle | A forgotten deployment: about $0.75 a day, $0.72 of it Kinesis | `Makefile`, `infra/status.sh` |
+| Teardown | `make cloud-destroy` stops the EMR application, removes a session's stacks (Lake, Streaming, Compute, Warehouse), deletes the log groups their Lambdas made (`infra/sweep-logs.sh`) and the warehouse's admin secret if Redshift left it (`infra/sweep-secrets.sh`), and then runs `make aws-status`, which exits 1 if anything of a session is left in any Region. HirestreamMonitoring, HirestreamGithubOidc and `CDKToolkit` stay, free while idle | A forgotten deployment: about $0.75 a day, $0.72 of it Kinesis | `Makefile`, `infra/status.sh` |
 | Approval and the stop rule | Every `make cloud-*` target asks Shubh first, with what it creates or removes, the cost and the teardown. A session that reaches 1.5 times its estimate stops and is re-planned with him | Surprises | `CLAUDE.md` |
 
 The worst a guardrail lets through: an hour of EMR at the cap ($0.97) plus a day of Redshift at the
@@ -87,3 +93,4 @@ the estimate gives T4.6's bulk run.
 | 2026-12-17 | T4.2b: `cdk bootstrap` and HirestreamMonitoring, which stay deployed | 3 min | CloudFormation, S3 (one 7.7 KB template), SNS, Budgets, EventBridge | from the budget's history once 2026-12-17 settles | 0 | Both budgets read $0.001 of actual spend right after the deploy: the console's own usage from before |
 | 2026-12-17 | T4.3b: the first EMR session: HirestreamLake and HirestreamCompute, the salt, the chain's seven jobs on a tiny lake and on the dev lake, destroyed | 2 h 15 min | EMR Serverless, S3, CloudFormation, SSM, CloudWatch Logs | EMR $0.26 as billed per run; the rest from the budget's history once 2026-12-18 settles | 1.00 | 15 job runs, one refused before it started a worker: tiny $0.08, dev $0.18. 21,183 files uploaded ($0.11 in PUTs), plus the jobs' own requests: about $0.45 in all, under the $1.50 stop |
 | 2026-12-18 | T4.3d: HirestreamLake and HirestreamCompute, the storage check twice, the dev lake uploaded, the dev chain's seven jobs on Flex, ATS silver rebuilt, destroyed | 13 h 30 min, about 1.5 h of it awake (NOTES 2026-12-18) | EMR Serverless, S3, CloudFormation, SSM, CloudWatch Logs | EMR $0.20 at the standard rate, an upper bound for Flex; the rest from the budget's history once 2026-12-18 settles | 0.40 | 10 job runs, all succeeded: the checks $0.012, the chain $0.180, the rebuild $0.006. 17,494 files uploaded ($0.09 in PUTs) plus the jobs' requests: about $0.34 in all, under the $0.60 stop. Flex's real saving shows on the bill, about $0.08 if the 60% applies to everything but the driver |
+| 2026-12-19 | T4.4b: HirestreamLake and HirestreamWarehouse, the dev gold uploaded, four loads and a probe through the Data API, destroyed | 32 min deployed (23:58 to 00:30 UTC), the workgroup charged for 10 of them | Redshift Serverless, S3, Secrets Manager, CloudFormation, CloudWatch Logs | Redshift $0.25 by `sys_serverless_usage` (2,400 RPU-seconds); the rest from the budget's history once 2026-12-19 settles | 1.10 | 396 files uploaded (84 MiB, under $0.01 in PUTs), the secret for half an hour (under $0.01): about $0.26 in all, under the $1.65 stop. One publish failed and was fixed in #84 while the workgroup idled (NOTES 2026-12-19) |
