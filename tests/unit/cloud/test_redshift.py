@@ -1,6 +1,7 @@
 """The Data API runner (ADR-0062): statements and batches against botocore's Stubber, which checks
 each request against the API model; literals; and splitting the DDL files."""
 
+import json
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
@@ -8,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import boto3
 import pytest
+from botocore.awsrequest import AWSResponse, HTTPHeaders
 from botocore.stub import Stubber
 
 from hirestream.cloud import redshift
@@ -107,6 +109,48 @@ def test_a_batch_is_one_call_and_its_failure_names_the_statement(
         "statement 2 of 2 failed: Spectrum Scan Error: column 3 type mismatch\n"
         "  in: COPY staging.dim_date FROM 's3://b/m'"
     )
+
+
+class _Body:
+    def __init__(self, answer: dict[str, Any]) -> None:
+        self._bytes = json.dumps(answer).encode()
+
+    def stream(self, **_: Any) -> Iterator[bytes]:
+        yield self._bytes
+
+
+def test_a_failed_statement_s_error_comes_through_botocore_s_own_parsing(
+    client: "RedshiftDataAPIServiceClient",
+) -> None:
+    # The Stubber answers before botocore's response hooks run, and from 1.45.0 to 1.45.4 one of
+    # them broke on a successful answer with a top-level Error string, which a failed statement's
+    # DescribeStatement is (T4.4b). These answers come back as HTTP bodies instead.
+    error = "Query #5 failed with ERROR: invalid input syntax for type boolean"
+    answers: Iterator[dict[str, Any]] = iter(
+        [
+            {"Id": "b1"},
+            {
+                "Id": "b1",
+                "Status": "FAILED",
+                "Error": error,
+                "SubStatements": [
+                    {"Id": "b1:1", "Status": "FINISHED", "QueryString": "SELECT 1"},
+                    {"Id": "b1:2", "Status": "FAILED", "Error": error, "QueryString": "CALL p()"},
+                ],
+            },
+        ]
+    )
+
+    def send(request: Any, **_: Any) -> AWSResponse:
+        headers = HTTPHeaders()
+        headers["Content-Type"] = "application/x-amz-json-1.1"
+        return AWSResponse(request.url, 200, headers, _Body(next(answers)))
+
+    events: Any = client.meta.events  # its stubs type a handler as returning None
+    events.register("before-send.redshift-data", send)
+    with pytest.raises(StatementError) as raised:
+        api(client).batch(["SELECT 1", "CALL p()"])
+    assert str(raised.value) == f"statement 2 of 2 failed: {error}\n  in: CALL p()"
 
 
 def test_a_batch_takes_at_most_forty_statements(client: "RedshiftDataAPIServiceClient") -> None:
