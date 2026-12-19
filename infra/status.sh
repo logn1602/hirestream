@@ -90,6 +90,25 @@ for region in $regions; do
         if [ "$state" = TERMINATED ]; then continue; fi
         ;;
     esac
+    # A deleted VPC's parts can stay listed for an hour or more after `cdk destroy` (T4.4b: the
+    # warehouse's endpoint and a subnet). One describe each: EC2 answering not found means gone;
+    # any other error keeps the resource listed.
+    case "$arn" in
+      arn:aws:ec2:*:vpc-endpoint/* | arn:aws:ec2:*:subnet/* | arn:aws:ec2:*:vpc/* | \
+        arn:aws:ec2:*:security-group/*)
+        part=${arn##*:} && id=${part#*/}
+        case "${part%%/*}" in
+          vpc-endpoint) describe=(describe-vpc-endpoints --vpc-endpoint-ids) ;;
+          subnet) describe=(describe-subnets --subnet-ids) ;;
+          vpc) describe=(describe-vpcs --vpc-ids) ;;
+          *) describe=(describe-security-groups --group-ids) ;;
+        esac
+        if ! aws --profile "$PROFILE" --region "$region" ec2 "${describe[@]}" "$id" \
+          --output text >/dev/null 2>"$errors" && grep -q '\.NotFound' "$errors"; then
+          continue
+        fi
+        ;;
+    esac
     found+=("tagged: $arn ($stack)")
   done <<<"$tagged"
   for service in \
