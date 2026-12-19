@@ -1225,8 +1225,9 @@ Editor v2 (workgroup `hirestream`, database `hirestream`, signed in with the adm
 
 - **"staging.<t> does not match its Parquet: …"**: the rows COPY staged differ from the files;
   the message names each column whose count or sum differs. Gold is untouched, and
-  `ops.load_audit` has a `mismatch` row. A timestamp column off by hours means COPY read the
-  instants in another zone: T4.4b's fallback is plain TIMESTAMP columns.
+  `ops.load_audit` has a `mismatch` row. In T4.4b, COPY read gold's timestamps as UTC instants;
+  a timestamp column off by hours would mean that changed, and plain TIMESTAMP columns are the
+  fallback (ADR-0062).
 - **"… gold.<t> does not match its Parquet: rows is …, expected …"** (from `ops.require_checks`):
   the upsert left gold different from the Parquet, and the whole publish step rolled back. The
   label says which check: `rows`, or a column.
@@ -1242,6 +1243,22 @@ Editor v2 (workgroup `hirestream`, database `hirestream`, signed in with the adm
 - **Ctrl-C, or 30 minutes on one statement**: the statement is cancelled. A publish step commits
   whole or not at all, so a table is either loaded or as it was.
 - **"… is not in the lake bucket"**: the lake read isn't the bucket COPY reads; nothing was copied.
+- **"statement N of M failed: …" naming `ops.require_checks` with a type error**: something in the
+  procedure clashes with a PL/pgSQL name. Inside a procedure, `found` is the FOUND variable even
+  where a column is meant, which is why the procedure reads `ops.load_check_failures` (T4.4b).
+- **`AttributeError: 'str' object has no attribute 'get'` from botocore**: botocore older than
+  1.45.5 can't describe a failed statement; `uv sync` takes the locked version.
+
+What a session billed, in Query Editor v2 or through the Data API: `SELECT start_time,
+charged_seconds FROM sys_serverless_usage ORDER BY start_time`. Each active minute charges at
+least 240 RPU-seconds (60 s at 4 RPU), at $0.375 an RPU-hour (COST.md); T4.4b's four loads came to
+2,400.
+
+Teardown: `make cloud-destroy`. Redshift deletes the namespace's admin secret with the namespace,
+without a recovery window; `infra/sweep-secrets.sh` deletes it if one is still listed.
+`aws-status` describes a VPC endpoint, subnet, VPC or security group that the tagging index still
+lists after the destroy, and skips those EC2 no longer has: the index kept the warehouse's
+endpoint for more than an hour in T4.4b.
 
 ## DQ alerts
 `hirestream dq run` checks one gate's checks from `config/dq/checks.yaml` against the live tables

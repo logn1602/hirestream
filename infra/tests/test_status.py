@@ -1,6 +1,7 @@
 """infra/status.sh (`make aws-status`) on what a destroyed stack leaves behind: an EMR Serverless
 application, TERMINATED, and its job runs in the tagging index, and the log groups its Lambdas made
-(T4.3b). A stub `aws` on PATH answers the calls; every other service reports nothing."""
+(T4.3b); a deleted VPC's parts in the tagging index (T4.4b). A stub `aws` on PATH answers the
+calls; every other service reports nothing."""
 
 import os
 import subprocess
@@ -11,7 +12,12 @@ ACCOUNT = "000000000000"
 STUB = """#!/usr/bin/env bash
 app=""
 prev=""
-for arg in "$@"; do [ "$prev" = --application-id ] && app=$arg; prev=$arg; done
+ec2=""
+for arg in "$@"; do
+  [ "$prev" = --application-id ] && app=$arg
+  case "$prev" in --vpc-endpoint-ids | --subnet-ids | --vpc-ids | --group-ids) ec2=$arg ;; esac
+  prev=$arg
+done
 case "$*" in
   *"sts get-caller-identity"*"--query Account"*) echo "$STUB_ACCOUNT" ;;
   *"sts get-caller-identity"*) echo "arn:aws:iam::$STUB_ACCOUNT:user/test" ;;
@@ -19,6 +25,13 @@ case "$*" in
   *"get-resources"*) cat "$STUB_TAGGED" ;;
   *"describe-log-groups"*) cat "$STUB_LOGS" ;;
   *"secretsmanager list-secrets --include-planned-deletion"*) cat "$STUB_SECRETS" ;;
+  *"ec2 describe-"*"-ids "*)
+    state=$(sed -n "s/^$ec2 //p" "$STUB_EC2")
+    case "$state" in
+      "") echo "An error occurred (InvalidVpcEndpointId.NotFound): no $ec2" >&2; exit 254 ;;
+      denied) echo "An error occurred (UnauthorizedOperation)" >&2; exit 254 ;;
+      *) echo "$state" ;;
+    esac ;;
   *"emr-serverless get-application"*)
     state=$(sed -n "s/^$app //p" "$STUB_APPS")
     case "$state" in
@@ -42,6 +55,7 @@ def status(
     apps: dict[str, str],
     logs: tuple[str, ...] = (),
     secrets: tuple[str, ...] = (),
+    ec2: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -51,6 +65,7 @@ def status(
     (tmp_path / "apps").write_text("".join(f"{a} {s}\n" for a, s in apps.items()))
     (tmp_path / "logs").write_text("\t".join(logs) or "None")
     (tmp_path / "secrets").write_text("\t".join(secrets) or "None")
+    (tmp_path / "ec2").write_text("".join(f"{i} {s}\n" for i, s in (ec2 or {}).items()))
     env = {
         **os.environ,
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
@@ -59,6 +74,7 @@ def status(
         "STUB_APPS": str(tmp_path / "apps"),
         "STUB_LOGS": str(tmp_path / "logs"),
         "STUB_SECRETS": str(tmp_path / "secrets"),
+        "STUB_EC2": str(tmp_path / "ec2"),
     }
     done = subprocess.run(
         ["bash", str(SCRIPT), "test-profile"], env=env, capture_output=True, text=True, check=False
@@ -112,3 +128,30 @@ def test_a_secret_waiting_to_be_deleted_is_left_behind(tmp_path: Path) -> None:
         "   secretsmanager list-secrets --include-planned-deletion: "
         "redshift!hirestream-hirestream_admin\n" in out
     )
+
+
+def ec2_arn(part: str) -> str:
+    return f"arn:aws:ec2:us-east-1:{ACCOUNT}:{part}"
+
+
+def test_a_deleted_vpcs_parts_still_in_the_tagging_index_are_not_left_behind(
+    tmp_path: Path,
+) -> None:
+    tagged = [ec2_arn("vpc-endpoint/vpce-gone"), ec2_arn("subnet/subnet-gone")]
+    tagged += [ec2_arn("vpc/vpc-gone"), ec2_arn("security-group/sg-gone")]
+    code, out = status(tmp_path, tagged, {})
+    assert code == 0, out
+    assert "== nothing of a session left" in out
+
+
+def test_a_vpc_part_that_exists_or_cannot_be_described_is_left_behind(tmp_path: Path) -> None:
+    tagged = [ec2_arn("subnet/subnet-live"), ec2_arn("vpc-endpoint/vpce-hidden")]
+    tagged += [ec2_arn("vpc-endpoint/vpce-gone")]
+    code, out = status(
+        tmp_path, tagged, {}, ec2={"subnet-live": "subnet-live", "vpce-hidden": "denied"}
+    )
+    assert code == 1
+    assert "== LEFT BEHIND (2)" in out
+    assert "tagged: arn:aws:ec2:us-east-1:<account>:subnet/subnet-live " in out
+    assert "vpce-hidden" in out and "vpce-gone" not in out
+    assert ACCOUNT not in out
