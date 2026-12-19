@@ -154,6 +154,13 @@ def test_the_publish_step_has_its_check_table_and_procedure() -> None:
     assert procedure is not None
     assert procedure.group(1) == "load_run varchar(256), load_table varchar(256)"
     assert "RAISE EXCEPTION" in procedure.group(2)
+    # Inside PL/pgSQL, found is the FOUND variable even where a column of that name is meant, so
+    # the procedure reads the failures from a view that compares the columns (T4.4b).
+    assert not re.search(r"\bfound\b", procedure.group(2), re.IGNORECASE)
+    assert "FROM ops.load_check_failures" in procedure.group(2)
+    view = text.index("CREATE OR REPLACE VIEW ops.load_check_failures AS")
+    assert text.index("CREATE TABLE IF NOT EXISTS ops.load_checks") < view < procedure.start()
+    assert "WHERE found IS NULL OR found <> expected;" in text[view : procedure.start()]
 
 
 def test_the_files_apply_in_their_numbered_order() -> None:
