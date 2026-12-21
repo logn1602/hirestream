@@ -1077,6 +1077,74 @@ Every command here bills or writes to the AWS account: ask Shubh first, stating 
 or runs, the expected cost (COST.md) and how it stops. After a session, `make cloud-destroy`,
 then `make aws-status`.
 
+### Deploy and destroy (T4.5; ADR-0063)
+A session's stacks go up and come down the same way from the laptop and from GitHub: GitHub's
+workflows run the same make targets, signed in as the deploy role through OIDC once Shubh approves
+the job. `HirestreamMonitoring` and `HirestreamGithubOidc` stay between sessions and are deployed
+from the laptop only: no workflow offers them.
+
+**From the laptop:** `make cloud-deploy STACKS="HirestreamLake HirestreamCompute"` (it refuses
+until the budgets are up), and at the end `make cloud-destroy`, which ends with `make aws-status`.
+
+**Setting GitHub up, once** (free; IAM and GitHub settings):
+1. `make cloud-deploy STACKS=HirestreamGithubOidc`: the OIDC provider and the deploy role, which
+   stay.
+2. The environment, from the versioned settings (Shubh as the only reviewer, only `main` may
+   deploy), then its secret, which goes from one command to the other and never to the screen:
+   ```bash
+   gh api -X PUT repos/logn1602/hirestream/environments/aws-demo \
+     --input .github/environments/aws-demo.json
+   gh api -X POST repos/logn1602/hirestream/environments/aws-demo/deployment-branch-policies \
+     --input .github/environments/aws-demo.branch-policy.json
+   aws sts get-caller-identity --profile hirestream --query Account --output text \
+     | gh secret set AWS_ACCOUNT_ID --env aws-demo
+   ```
+   Check it: `gh api repos/logn1602/hirestream/environments/aws-demo --jq
+   '[.protection_rules[].type], .deployment_branch_policy'` and `gh secret list --env aws-demo`.
+
+**From GitHub:**
+- `gh workflow run deploy.yml -f stacks="HirestreamLake HirestreamCompute"` (or Actions → deploy
+  → Run workflow: Lake; Lake and Compute; Lake and Warehouse; those three; all four), then on the
+  run's page **Review deployments** → `aws-demo` → **Approve**. `gh run watch` follows it. The
+  run's summary says to destroy when done.
+- `gh workflow run destroy.yml`, approve the same way. It stops the EMR application, destroys the
+  four session stacks, sweeps their log groups and the warehouse's secret, and runs `aws-status`,
+  which fails the job if anything of a session is left. Then `make aws-status` from the laptop as
+  well, as after every session.
+- The logs are public. The account id is a secret, so GitHub prints `***` for it everywhere; the
+  stacks, their outputs and `aws-status`'s budget lines show.
+
+**The queue.** Both workflows share the concurrency group `aws-demo`: one run at a time, the
+others pending, and a running deploy or destroy is never cancelled for another, since stopping
+CloudFormation midway leaves a stack half done. GitHub's default keeps only one pending run in a
+group: **a newer queued run cancels the older pending one**, so a later deploy would silently
+cancel a pending destroy. The workflows set `queue: max`, which keeps up to 100 pending runs
+instead. Pending runs start in the order each began waiting on the group, which GitHub doesn't
+guarantee is the order they were started in: when the order matters (a destroy, then a deploy),
+start the next run only once the last one has finished.
+- **After any cancelled destroy** (cancelled by hand, rejected at review, or replaced in the queue
+  should GitHub ever drop `queue: max`), run `make aws-status` from the laptop: the session's
+  stacks may still be up. Then `destroy.yml` again, or `make cloud-destroy`.
+- `deploy.yml` checks first (`infra/check-last-destroy.sh`) and warns, as an annotation and in its
+  summary, when the last `destroy.yml` run before it is still waiting, or ended cancelled or
+  failed. It only warns: read it, and check `make aws-status`.
+
+**Failures:**
+- **"Not authorized to perform sts:AssumeRoleWithWebIdentity":** the job's token isn't for
+  `repo:logn1602/hirestream:environment:aws-demo` (the job lost its `environment`, or the trust
+  changed), or `HirestreamGithubOidc` isn't deployed.
+- **The role's ARN shows as `arn:aws:iam:::role/...`, or "Request ARN is invalid":** the
+  environment has no `AWS_ACCOUNT_ID`: set it again (step 2).
+- **"Branch ... is not allowed to deploy to aws-demo":** the run was started from a branch: start
+  it from `main`.
+- **AccessDenied on a call in a target or a script:** the deploy role lacks it. Grant it in
+  `infra/stacks/github_oidc.py` (`test_every_call_of_the_cloud_targets_is_granted` should have
+  failed first), then `make cloud-deploy STACKS=HirestreamGithubOidc` from the laptop.
+- **"could not stop EMR application ...: is a job still running?", or HirestreamCompute in
+  DELETE_FAILED:** as below for the laptop: cancel the job, then run `destroy.yml` again.
+- **The job stopped at 50 minutes, or "ExpiredToken":** the role's session lasts an hour, and
+  the jobs stop before it ends. Look at the stacks' state (`make aws-status`), then run it again.
+
 ### Jobs on EMR Serverless (T4.3; ADR-0060)
 Keep the laptop on power with the lid open for the whole session. `cloud submit` waits for each
 job, and a laptop on battery with its lid closed sleeps whatever `caffeinate` says: the jobs still
@@ -1813,6 +1881,3 @@ warehouse keep the day before, and so does everyone who reads them (SPEC §12.1)
     after.
 
   4 min at tiny, 16 min at dev (beside the Airflow drill).
-
-## Cloud
-<!-- Deploy, submit, load, destroy, verify nothing tagged project=hirestream remains (T4.5, T4.6). -->

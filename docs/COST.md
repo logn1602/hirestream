@@ -63,9 +63,10 @@ per billed minute, and a run of the daily chain is 7 Spark jobs. The dev lake is
 | T4.3d | The storage check on S3, standard and Flex; the dev lake uploaded again; the dev chain's seven jobs on Flex and one silver source rebuilt again; S3 | 0.40 | 0.60 |
 | T4.4 | Nothing (code only; read-only calls) | 0 | |
 | T4.4b | About 45 active minutes at 4 RPU; gold uploaded from the local lake, so no EMR | 1.10 | 1.65 |
-| T4.5 | Deploy and destroy twice, idle | 0.05 | |
+| T4.5 | Nothing (code only: the workflows, the deploy role's policy) | 0 | |
+| T4.5b | HirestreamGithubOidc from the laptop (IAM, free); Lake and Compute deployed and destroyed from GitHub, idle, the EMR application started with no workers (billed only while workers run); the buckets' auto-delete Lambda, a few S3 requests | 0.01 | 0.05 |
 | T4.6 | The dev demo, one session of about 5 hours | 3.65 | 5.45 |
-| **Phase 4** | | **about 6.20** (4.20 to 9.10) | |
+| **Phase 4** | | **about 6.15** (4.20 to 9.10) | |
 
 T4.6: the bulk EMR run $0.21; the Redshift load, checks and metrics $0.48; three live-tail days
 $0.72; seven drain-day runs, one for each later day that late lines arrive on, $1.68 (kept, Shubh's call on 2026-12-17; without them T4.6 would be about $2.00); Kinesis and Firehose $0.16; S3 and the rest
