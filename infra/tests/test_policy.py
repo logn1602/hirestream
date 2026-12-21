@@ -72,3 +72,28 @@ def test_grants_read_allow_statements() -> None:
 def test_what_it_does_not_model_raises(statement: dict[str, Any]) -> None:
     with pytest.raises((NotImplementedError, KeyError)):
         denials([statement], DELETE)
+
+
+def test_an_identity_statement_applies_to_whoever_holds_it() -> None:
+    allow = {"Effect": "Allow", "Action": "logs:DeleteLogGroup", "Resource": "arn:aws:logs:*"}
+    assert grants([allow], Request(USER, "logs:DeleteLogGroup", "arn:aws:logs:us-east-1:x")) == [
+        "0"
+    ]
+
+
+def test_a_resource_tag_condition_reads_the_resource_tags() -> None:
+    allow = {
+        "Effect": "Allow",
+        "Action": "emr-serverless:StopApplication",
+        "Resource": "*",
+        "Condition": {"StringEquals": {"aws:ResourceTag/project": "hirestream"}},
+    }
+    stop = "emr-serverless:StopApplication"
+    assert grants([allow], Request(USER, stop, "app", tags={"project": "hirestream"})) == ["0"]
+    assert grants([allow], Request(USER, stop, "app", tags={"project": "other"})) == []
+    # IAM: a tag the resource doesn't carry matches no value.
+    assert grants([allow], Request(USER, stop, "app")) == []
+    # Where a missing tag would make a negated test hold, the evaluator refuses to guess.
+    negated = {**allow, "Condition": {"StringNotLike": {"aws:ResourceTag/project": "x"}}}
+    with pytest.raises(KeyError):
+        grants([negated], Request(USER, stop, "app"))

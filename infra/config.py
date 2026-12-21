@@ -14,9 +14,26 @@ TAGS: Final = {"project": "hirestream", "owner": "logn1602", "env": "demo"}
 GITHUB_REPO: Final = "logn1602/hirestream"
 GITHUB_ENVIRONMENT: Final = "aws-demo"
 """The GitHub Environment whose jobs may assume the deploy role (SPEC §17)."""
+GITHUB_DEPLOY_ROLE: Final = "hirestream-github-deploy"
+"""The role `deploy.yml` and `destroy.yml` assume. A fixed name, so the workflows build its ARN
+from the account id alone, which they hold as a secret of the Environment (ADR-0063)."""
+
+SESSION_STACKS: Final = (
+    "HirestreamLake",
+    "HirestreamStreaming",
+    "HirestreamCompute",
+    "HirestreamWarehouse",
+)
+"""What a cloud session deploys and `make cloud-destroy` removes (ADR-0059); the Makefile, the
+teardown scripts and the workflows name the same four, and a test holds them to this."""
 
 CDK_QUALIFIER: Final = "hnb659fds"
 """The default `cdk bootstrap` qualifier; the deploy role may assume only its roles."""
+CDK_CLI_ROLES: Final = ("deploy", "file-publishing", "lookup")
+"""The bootstrap roles the CLI assumes for this app: the deploy role for CloudFormation, the
+file-publishing role for the Lambda assets, the lookup role to read a deployed template. Not the
+image-publishing role (no Docker assets) and not the execution role, which only CloudFormation
+may assume."""
 
 PIPELINE_ROLE_PREFIX: Final = "hirestream-pipeline-"
 """Only roles named with this prefix may read `bronze/` (SPEC §16: bronze readable only by
@@ -47,6 +64,12 @@ EMR_MAX_VCPU: Final = 16
 EMR_MAX_MEMORY_GB: Final = 64
 EMR_MAX_DISK_GB: Final = 200
 """The cap on everything the application runs at once: about $0.97 an hour on ARM64 at most."""
+
+REDSHIFT_NAMESPACE: Final = "hirestream"
+REDSHIFT_ADMIN_USER: Final = "hirestream_admin"
+REDSHIFT_ADMIN_SECRET: Final = f"redshift!{REDSHIFT_NAMESPACE}-{REDSHIFT_ADMIN_USER}"
+"""The secret Redshift makes for the namespace's admin password (ADR-0062, seen in T4.4b). Its
+ARN ends in a hyphen and six random characters; `infra/sweep-secrets.sh` deletes it."""
 
 REDSHIFT_BASE_RPU: Final = 4
 REDSHIFT_MAX_RPU: Final = 8

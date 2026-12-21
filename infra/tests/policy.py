@@ -1,14 +1,16 @@
-"""Just enough of IAM's evaluation to ask which of a policy's Deny statements apply to a request.
+"""Just enough of IAM's evaluation to ask which of a policy's statements apply to a request.
 
 It reads statements as the templates hold them, with every CloudFormation token written as
 `{LogicalId.Attribute}` or `{AWS::AccountId}` (`conftest.joined`), and asks about requests written
-the same way. Anything it doesn't model (NotAction, NotPrincipal, an unknown condition operator,
-a condition key the request doesn't give) raises, so a test can't pass by accident. IAM's policy
-simulator agreed with it on the lake's policy for an IAM user (ADR-0059).
+the same way. A statement without a Principal is an identity policy's and applies to whoever holds
+it. Anything it doesn't model (NotAction, NotPrincipal, an unknown condition operator, a condition
+key the request doesn't give, but for a resource tag the resource doesn't carry) raises, so a test
+can't pass by accident. IAM's policy simulator agreed with it on the lake's policy for an IAM user
+(ADR-0059).
 """
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import Any
 
@@ -21,11 +23,14 @@ class Request:
     action: str
     resource: str
     secure_transport: bool = True
+    tags: Mapping[str, str] = field(default_factory=dict)
+    """The resource's tags, which conditions read as `aws:ResourceTag/<key>`."""
 
     def context(self) -> dict[str, str]:
         return {
             "aws:PrincipalArn": self.principal,
             "aws:SecureTransport": str(self.secure_transport).lower(),
+            **{f"aws:ResourceTag/{key}": value for key, value in self.tags.items()},
         }
 
 
@@ -36,7 +41,7 @@ def _any_match(patterns: Iterable[str], value: str, *, ignore_case: bool = False
 
 
 def _principal_matches(principal: Any, arn: str) -> bool:
-    if principal == "*":
+    if principal is None or principal == "*":  # None: an identity policy's statement
         return True
     if not isinstance(principal, dict) or set(principal) - {"AWS", "Service"}:
         raise NotImplementedError(f"principal {principal!r}")
@@ -45,11 +50,16 @@ def _principal_matches(principal: Any, arn: str) -> bool:
     return any(p == "*" or p == arn for p in (joined(v) for v in as_list(principal["AWS"])))
 
 
+_POSITIVE = ("ArnEquals", "ArnLike", "StringEquals", "StringLike")
+
+
 def _condition_holds(condition: Mapping[str, Any], context: Mapping[str, str]) -> bool:
     for operator, tests in condition.items():
         for key, expected in tests.items():
             if key not in context:
-                raise KeyError(f"the request gives no {key}")
+                if not key.startswith("aws:ResourceTag/") or operator not in _POSITIVE:
+                    raise KeyError(f"the request gives no {key}")
+                return False  # IAM: a tag the resource doesn't carry matches no value
             values = [joined(v) for v in as_list(expected)]
             actual = context[key]
             if operator == "Bool":
@@ -73,7 +83,7 @@ def applies(statement: Mapping[str, Any], request: Request) -> bool:
     if unsupported:
         raise NotImplementedError(", ".join(sorted(unsupported)))
     return (
-        _principal_matches(statement["Principal"], request.principal)
+        _principal_matches(statement.get("Principal"), request.principal)
         and _any_match(as_list(statement["Action"]), request.action, ignore_case=True)
         and _any_match([joined(r) for r in as_list(statement["Resource"])], request.resource)
         and _condition_holds(statement.get("Condition", {}), request.context())

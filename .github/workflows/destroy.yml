@@ -1,0 +1,50 @@
+name: destroy
+
+# Removes a cloud session's stacks from GitHub (SPEC §17, ADR-0063): the same `make cloud-destroy`
+# the laptop runs, signed in through GitHub's OIDC, once Shubh approves the job in the aws-demo
+# environment. It stops the EMR application, destroys the four session stacks, deletes the log
+# groups and the secret they leave, and ends with `aws-status`, which fails the job if anything of
+# a session is left in any Region. Monitoring, GithubOidc and CDKToolkit stay.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+# Shared with deploy.yml: one at a time, the rest waiting in order, a pending destroy never
+# cancelled by a later deploy (`queue: max`), and nothing stopped mid-update.
+concurrency:
+  group: aws-demo
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  destroy:
+    runs-on: ubuntu-latest
+    environment: aws-demo
+    # Under the deploy role's one-hour session: up to 10 minutes waiting for EMR to stop
+    # (infra/stop-emr.sh), about 3 for aws-status, the rest for CloudFormation.
+    timeout-minutes: 50
+    steps:
+      # Every action is pinned to a commit: this job holds AWS credentials.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          enable-cache: false
+      - run: uv sync --locked --no-default-groups --group dev --group infra
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: us-east-1
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/hirestream-github-deploy
+          role-session-name: hirestream-destroy-${{ github.run_id }}
+          aws-profile: hirestream
+          mask-aws-account-id: true
+      - name: Destroy the session's stacks, sweep, then check nothing is left
+        run: make cloud-destroy

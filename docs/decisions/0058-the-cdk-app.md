@@ -35,7 +35,7 @@ Facts checked on 2026-12-17:
 | Bronze stays readable only by pipeline roles. The lake's bucket policy denies `s3:GetObject` on `bronze/*` unless `aws:PrincipalArn` matches `role/hirestream-pipeline-*`, and EMR's job role is `hirestream-pipeline-emr`. A name pattern, because the job role's grants already make Compute depend on Lake, so Lake can't refer to the role. Neither the admin user nor the GitHub deploy role can read bronze | `stacks/lake.py`, `stacks/compute.py` |
 | Each Firehose is the CloudFormation resource itself, with a role of its own. The L2 `DeliveryStream` would grant read, write and delete on the whole lake bucket; this role may only put objects under `bronze/<source>/` and `bronze/_firehose_errors/<source>/`. Firehose adds the `AppendDelimiterToRecord` processor and writes `.jsonl.gz`, so objects are JSON Lines named like `FileSink`'s, and its errors expire with bronze | `stacks/streaming.py` |
 | The alert address is the CloudFormation parameter `AlertEmail` (NoEcho), given at deploy. It never reaches a template, commit or log | `stacks/monitoring.py` |
-| GitHub OIDC uses the native `AWS::IAM::OIDCProvider`: no Lambda and no pinned thumbprint. The deploy role's trust requires, by `StringEquals`, the audience `sts.amazonaws.com` and the subject `repo:logn1602/hirestream:environment:aws-demo`. The role may only `sts:AssumeRole` the `cdk-hnb659fds-*` bootstrap roles, for one hour at most | `stacks/github_oidc.py` |
+| GitHub OIDC uses the native `AWS::IAM::OIDCProvider`: no Lambda and no pinned thumbprint. The deploy role's trust requires, by `StringEquals`, the audience `sts.amazonaws.com` and the subject `repo:logn1602/hirestream:environment:aws-demo`. The role may only `sts:AssumeRole` the `cdk-hnb659fds-*` bootstrap roles, for one hour at most (amended by ADR-0063: the CLI's three bootstrap roles only, plus the reads and the three scoped writes `make cloud-destroy` and `aws-status` need) | `stacks/github_oidc.py` |
 | `RemovalPolicies.of(app).destroy()` marks every resource `Delete`, buckets delete their objects, and the namespace takes no final snapshot | `infra/app.py` |
 | CI's `infra` job (Node 22, uv without pyspark) runs `make infra`: strict mypy on `infra/`, the 31 stack tests, then `cdk synth` of the 49 resources. It takes under 10 s on the laptop. It always runs, so it is a required check from this PR, and the ruleset is reapplied after the merge | `ci.yml`, `.github/rulesets/main.json` |
 
@@ -81,7 +81,7 @@ from SPEC and Shubh, so they are in T4.1.
 - **Only a deploy can check these:**
   - Redshift Serverless in us-east-1a, b and c (T4.4).
   - `AppendDelimiterToRecord` without dynamic partitioning (T4.6).
-  - The provider without a thumbprint and the role from GitHub (T4.5).
+  - The provider without a thumbprint and the role from GitHub (T4.5b, ADR-0063).
 - **With weak references, CloudFormation doesn't stop the lake's stack being deleted while
   Compute, Streaming or Warehouse still read its outputs.** `cdk destroy --all` deletes in
   dependency order; deleting one stack by hand must start with the dependents.
