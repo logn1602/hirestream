@@ -1,6 +1,6 @@
 """HirestreamGithubOidc: only the aws-demo Environment's jobs, only what the workflows run.
 
-The deploy role assumes the three bootstrap roles the CDK CLI uses, reads what the cloud targets
+The deploy role assumes the two bootstrap roles the CDK CLI uses, reads what the cloud targets
 check, and may make three writes, each scoped to what a session leaves (ADR-0063). The workflows
 run `make cloud-deploy` and `make cloud-destroy` as the laptop does, so every AWS call those
 targets and their scripts make must be granted here: an IAM gap would otherwise show only when a
@@ -83,16 +83,18 @@ def test_the_role_assumes_only_the_cli_roles_of_this_qualifier(
     assert as_list(statement["Action"]) == ["sts:AssumeRole"]
     assert sorted(joined(r) for r in as_list(statement["Resource"])) == [
         f"arn:aws:iam::{ACCOUNT}:role/cdk-{CDK_QUALIFIER}-{name}-role-{ACCOUNT}-us-east-1"
-        for name in ("deploy", "file-publishing", "lookup")
+        for name in ("deploy", "file-publishing")
     ]
 
     def role(name: str, region: str = "us-east-1") -> str:
         return f"arn:aws:iam::{ACCOUNT}:role/cdk-{name}-role-{ACCOUNT}-{region}"
 
     assert _granted(templates, "sts:AssumeRole", role(f"{CDK_QUALIFIER}-deploy"))
-    # Only CloudFormation assumes the execution role; there is no Docker asset to publish.
+    # Only CloudFormation assumes the execution role; there is no Docker asset to publish; the
+    # lookup role serves context lookups and template-only diffs, which nothing here does.
     assert not _granted(templates, "sts:AssumeRole", role(f"{CDK_QUALIFIER}-cfn-exec"))
     assert not _granted(templates, "sts:AssumeRole", role(f"{CDK_QUALIFIER}-image-publishing"))
+    assert not _granted(templates, "sts:AssumeRole", role(f"{CDK_QUALIFIER}-lookup"))
     # Another bootstrap's roles, or ours in another Region, are no business of this role.
     assert not _granted(templates, "sts:AssumeRole", role("otherqual-deploy"))
     assert not _granted(templates, "sts:AssumeRole", role(f"{CDK_QUALIFIER}-deploy", "eu-west-1"))

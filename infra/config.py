@@ -35,11 +35,12 @@ teardown scripts and the workflows name the same four, and a test holds them to 
 
 CDK_QUALIFIER: Final = "hnb659fds"
 """The default `cdk bootstrap` qualifier; the deploy role may assume only its roles."""
-CDK_CLI_ROLES: Final = ("deploy", "file-publishing", "lookup")
-"""The bootstrap roles the CLI assumes for this app: the deploy role for CloudFormation, the
-file-publishing role for the Lambda assets, the lookup role to read a deployed template. Not the
-image-publishing role (no Docker assets) and not the execution role, which only CloudFormation
-may assume."""
+CDK_CLI_ROLES: Final = ("deploy", "file-publishing")
+"""The bootstrap roles the CLI assumes for this app: the deploy role for CloudFormation and the
+file-publishing role for the Lambda assets. Not the lookup role, which the CLI uses only for
+context lookups and a template-only diff: the app makes no lookups, the workflows run no diff,
+and CloudTrail shows T4.5b's runs never assumed it (ADR-0063). Not the image-publishing role (no
+Docker assets) and not the execution role, which only CloudFormation may assume."""
 
 PIPELINE_ROLE_PREFIX: Final = "hirestream-pipeline-"
 """Only roles named with this prefix may read `bronze/` (SPEC §16: bronze readable only by

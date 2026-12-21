@@ -85,7 +85,7 @@ class GithubOidcStack(cdk.Stack):
             ),
         )
         here = f"{self.region}:{self.account}"
-        # CloudFormation does the work, with the bootstrap roles' permissions: only the three the
+        # CloudFormation does the work, with the bootstrap roles' permissions: only the two the
         # CLI assumes, of this app's qualifier.
         self.deploy_role.add_to_policy(
             iam.PolicyStatement(
