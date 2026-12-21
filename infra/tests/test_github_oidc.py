@@ -16,6 +16,8 @@ import pytest
 from infra.config import (
     CDK_QUALIFIER,
     GITHUB_DEPLOY_ROLE,
+    GITHUB_REPO,
+    GITHUB_SUBJECT_REPO,
     REDSHIFT_ADMIN_SECRET,
     SESSION_STACKS,
 )
@@ -56,8 +58,22 @@ def test_only_the_aws_demo_environment_may_assume_the_role(
     assert set(trust["Condition"]) == {"StringEquals"}
     assert trust["Condition"]["StringEquals"] == {
         "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-        "token.actions.githubusercontent.com:sub": "repo:logn1602/hirestream:environment:aws-demo",
+        "token.actions.githubusercontent.com:sub": (
+            "repo:logn1602@90748064/hirestream@1382675152:environment:aws-demo"
+        ),
     }
+
+
+def test_the_subject_names_this_repository_with_its_ids() -> None:
+    # GitHub's immutable subject for a repository created after 2026-07-15: OWNER@ID/REPO@ID. The
+    # first deploy.yml run (T4.5b) was refused because the trust named the repository without them.
+    match = re.fullmatch(
+        r"([A-Za-z0-9-]+)@([0-9]+)/([A-Za-z0-9._-]+)@([0-9]+)", GITHUB_SUBJECT_REPO
+    )
+    assert match is not None
+    assert f"{match.group(1)}/{match.group(3)}" == GITHUB_REPO
+    # logn1602's user id, the one in its noreply commit address.
+    assert match.group(2) == "90748064"
 
 
 def test_the_role_assumes_only_the_cli_roles_of_this_qualifier(

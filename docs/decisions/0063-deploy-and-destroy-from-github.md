@@ -56,7 +56,13 @@ Facts checked on 2026-12-20:
 3. **The deploy role** (`infra/stacks/github_oidc.py`; `test_github_oidc.py`, which checks the
    policy with the evaluator in `infra/tests/policy.py`):
    - trusts, by `StringEquals`, only the audience `sts.amazonaws.com` and the subject
-     `repo:logn1602/hirestream:environment:aws-demo`, for an hour at most;
+     `repo:logn1602@90748064/hirestream@1382675152:environment:aws-demo`, for an hour at most.
+     GitHub gives a repository created after 2026-07-15 an immutable subject that names the
+     owner and the repository with their numeric ids (`infra/config.py`'s
+     `GITHUB_SUBJECT_REPO`). This one was created on 2026-09-23. The first `deploy.yml` run
+     (T4.5b) was refused because the trust named the repository without the ids, as SPEC and
+     this ADR first did. The ids make the trust tighter as well: a renamed repository, or
+     another created later under the same name, doesn't match;
    - may assume only the three bootstrap roles the CLI uses, of this app's qualifier
      (`cdk-hnb659fds-{deploy,file-publishing,lookup}-role-<account>-us-east-1`);
    - may read what the targets check, in every Region: stack, application, workgroup, stream and
