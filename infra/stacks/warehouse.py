@@ -13,9 +13,11 @@ from constructs import Construct
 from infra.config import (
     AVAILABILITY_ZONES,
     LOADS_PREFIX,
+    REDSHIFT_ADMIN_USER,
     REDSHIFT_BASE_RPU,
     REDSHIFT_DAILY_RPU_HOURS,
     REDSHIFT_MAX_RPU,
+    REDSHIFT_NAMESPACE,
 )
 
 
@@ -60,9 +62,9 @@ class WarehouseStack(cdk.Stack):
         namespace = redshift.CfnNamespace(
             self,
             "Namespace",
-            namespace_name="hirestream",
+            namespace_name=REDSHIFT_NAMESPACE,
             db_name="hirestream",
-            admin_username="hirestream_admin",
+            admin_username=REDSHIFT_ADMIN_USER,
             # Redshift keeps the password in Secrets Manager; nothing to pass or commit.
             manage_admin_password=True,
             iam_roles=[self.copy_role.role_arn],
