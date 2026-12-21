@@ -1,0 +1,83 @@
+name: deploy
+
+# Deploys a cloud session's stacks from GitHub (SPEC §17, ADR-0063): the same `make cloud-deploy`
+# the laptop runs, signed in through GitHub's OIDC, once Shubh approves the job in the aws-demo
+# environment. Billable: say what it creates, the cost (COST.md) and the teardown first. Remove the
+# stacks with destroy.yml, or `make cloud-destroy` from the laptop.
+# Monitoring and GithubOidc are not offered: they stay between sessions and are deployed from the
+# laptop only, so no workflow can rewrite the trust that lets it in (ADR-0059, ADR-0063).
+
+on:
+  workflow_dispatch:
+    inputs:
+      stacks:
+        description: Stacks to deploy (cdk adds the ones they need)
+        type: choice
+        required: true
+        default: HirestreamLake
+        options:
+          - HirestreamLake
+          - HirestreamLake HirestreamCompute
+          - HirestreamLake HirestreamWarehouse
+          - HirestreamLake HirestreamCompute HirestreamWarehouse
+          - HirestreamLake HirestreamStreaming HirestreamCompute HirestreamWarehouse
+
+# actions: read lets the first step read destroy.yml's runs.
+permissions:
+  id-token: write
+  contents: read
+  actions: read
+
+# One deploy or destroy at a time, the next ones waiting in order. GitHub's default queue keeps
+# one pending run and cancels it when a newer one queues, so a later deploy would silently cancel
+# a pending destroy; `queue: max` keeps up to 100. Never cancel-in-progress: stopping a job in the
+# middle of a CloudFormation update leaves the stack half done (RUNBOOK "Deploy and destroy").
+concurrency:
+  group: aws-demo
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: aws-demo
+    # Under the deploy role's one-hour session (T4.5b times a deploy).
+    timeout-minutes: 50
+    steps:
+      # Every action is pinned to a commit: this job holds AWS credentials, and a moved tag would
+      # run code no one reviewed beside them.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the last destroy.yml run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./infra/check-last-destroy.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          enable-cache: false
+      - run: uv sync --locked --no-default-groups --group dev --group infra
+      # The account id is a secret of the environment, so GitHub masks it in every log line,
+      # cdk's stack ARNs included; the role's name is fixed (infra/config.py). The credentials go
+      # into the profile the make targets name, so they run as they do on the laptop.
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: us-east-1
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/hirestream-github-deploy
+          role-session-name: hirestream-deploy-${{ github.run_id }}
+          aws-profile: hirestream
+          mask-aws-account-id: true
+      - name: Deploy
+        env:
+          STACKS: ${{ inputs.stacks }}
+        run: make cloud-deploy STACKS="$STACKS"
+      - name: Remind to destroy
+        if: always()
+        env:
+          STACKS: ${{ inputs.stacks }}
+        run: |
+          echo "::notice title=Destroy when done::$STACKS bill while they run: destroy.yml, or make cloud-destroy, then make aws-status"
+          echo "Deployed (or tried): $STACKS. Destroy with destroy.yml or \`make cloud-destroy\`, then check \`make aws-status\`." >>"$GITHUB_STEP_SUMMARY"
