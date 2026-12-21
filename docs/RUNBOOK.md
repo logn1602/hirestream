@@ -1087,17 +1087,25 @@ from the laptop only: no workflow offers them.
 until the budgets are up), and at the end `make cloud-destroy`, which ends with `make aws-status`.
 
 **Setting GitHub up, once** (free; IAM and GitHub settings):
-1. `make cloud-deploy STACKS=HirestreamGithubOidc`: the OIDC provider and the deploy role, which
-   stay.
+1. Check the subject GitHub's tokens carry: `gh api
+   repos/logn1602/hirestream/actions/oidc/customization/sub --jq .sub_claim_prefix` prints
+   `repo:` and then `GITHUB_SUBJECT_REPO` from `infra/config.py`. A repository created after
+   2026-07-15 gets GitHub's immutable form, with the owner's and the repository's ids
+   (`repo:logn1602@90748064/hirestream@1382675152`). Then
+   `make cloud-deploy STACKS=HirestreamGithubOidc`: the OIDC provider and the deploy role,
+   which stay.
 2. The environment, from the versioned settings (Shubh as the only reviewer, only `main` may
-   deploy), then its secret, which goes from one command to the other and never to the screen:
+   deploy), then its secret, which goes from one command to the other and never to the screen,
+   twelve digits with no newline:
    ```bash
    gh api -X PUT repos/logn1602/hirestream/environments/aws-demo \
      --input .github/environments/aws-demo.json
    gh api -X POST repos/logn1602/hirestream/environments/aws-demo/deployment-branch-policies \
      --input .github/environments/aws-demo.branch-policy.json
-   aws sts get-caller-identity --profile hirestream --query Account --output text \
-     | gh secret set AWS_ACCOUNT_ID --env aws-demo
+   account=$(aws sts get-caller-identity --profile hirestream --query Account --output text \
+     | tr -d '[:space:]')
+   [[ $account =~ ^[0-9]{12}$ ]] && printf '%s' "$account" | gh secret set AWS_ACCOUNT_ID --env aws-demo
+   unset account
    ```
    Check it: `gh api repos/logn1602/hirestream/environments/aws-demo --jq
    '[.protection_rules[].type], .deployment_branch_policy'` and `gh secret list --env aws-demo`.
@@ -1131,8 +1139,10 @@ start the next run only once the last one has finished.
 
 **Failures:**
 - **"Not authorized to perform sts:AssumeRoleWithWebIdentity":** the job's token isn't for
-  `repo:logn1602/hirestream:environment:aws-demo` (the job lost its `environment`, or the trust
-  changed), or `HirestreamGithubOidc` isn't deployed.
+  `repo:logn1602@90748064/hirestream@1382675152:environment:aws-demo`: the job lost its
+  `environment`, the repository's subject format changed (step 1's check), or the trust
+  changed; or `HirestreamGithubOidc` isn't deployed. The first run (T4.5b) failed this way: the
+  trust named the repository without its ids.
 - **The role's ARN shows as `arn:aws:iam:::role/...`, or "Request ARN is invalid":** the
   environment has no `AWS_ACCOUNT_ID`: set it again (step 2).
 - **"Branch ... is not allowed to deploy to aws-demo":** the run was started from a branch: start

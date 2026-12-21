@@ -12,6 +12,12 @@ Serverless workgroup needs subnets in three."""
 TAGS: Final = {"project": "hirestream", "owner": "logn1602", "env": "demo"}
 
 GITHUB_REPO: Final = "logn1602/hirestream"
+GITHUB_SUBJECT_REPO: Final = "logn1602@90748064/hirestream@1382675152"
+"""The repository as the `sub` claim of its OIDC tokens names it. GitHub gives a repository created
+after 2026-07-15, as this one is, its immutable subject format: the owner and the repository each
+with its numeric id, so a renamed repository, or another one created later under the same name,
+can't match. The ids are public; RUNBOOK "Deploy and destroy" checks this value against
+`gh api repos/logn1602/hirestream/actions/oidc/customization/sub` (ADR-0063)."""
 GITHUB_ENVIRONMENT: Final = "aws-demo"
 """The GitHub Environment whose jobs may assume the deploy role (SPEC §17)."""
 GITHUB_DEPLOY_ROLE: Final = "hirestream-github-deploy"

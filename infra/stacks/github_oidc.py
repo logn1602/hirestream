@@ -16,7 +16,7 @@ from infra.config import (
     CDK_QUALIFIER,
     GITHUB_DEPLOY_ROLE,
     GITHUB_ENVIRONMENT,
-    GITHUB_REPO,
+    GITHUB_SUBJECT_REPO,
     REDSHIFT_ADMIN_SECRET,
     SESSION_STACKS,
     TAGS,
@@ -75,9 +75,10 @@ class GithubOidcStack(cdk.Stack):
                     "StringEquals": {
                         f"{GITHUB_OIDC_HOST}:aud": "sts.amazonaws.com",
                         # Only jobs in the Environment that needs Shubh's approval; not any
-                        # branch, pull request or fork.
+                        # branch, pull request or fork. In GitHub's immutable form, with the
+                        # ids: the form without them never matches this repository's tokens.
                         f"{GITHUB_OIDC_HOST}:sub": (
-                            f"repo:{GITHUB_REPO}:environment:{GITHUB_ENVIRONMENT}"
+                            f"repo:{GITHUB_SUBJECT_REPO}:environment:{GITHUB_ENVIRONMENT}"
                         ),
                     }
                 },
