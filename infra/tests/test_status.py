@@ -1,7 +1,8 @@
 """infra/status.sh (`make aws-status`) on what a destroyed stack leaves behind: an EMR Serverless
 application, TERMINATED, and its job runs in the tagging index, and the log groups its Lambdas made
-(T4.3b); a deleted VPC's parts in the tagging index (T4.4b). A stub `aws` on PATH answers the
-calls; every other service reports nothing."""
+(T4.3b); a deleted VPC's parts in the tagging index (T4.4b); GitHub's OIDC provider, which
+carries no stack-name tag (T4.5b). A stub `aws` on PATH answers the calls; every other service
+reports nothing."""
 
 import os
 import subprocess
@@ -22,6 +23,7 @@ case "$*" in
   *"sts get-caller-identity"*"--query Account"*) echo "$STUB_ACCOUNT" ;;
   *"sts get-caller-identity"*) echo "arn:aws:iam::$STUB_ACCOUNT:user/test" ;;
   *"ec2 describe-regions"*) echo us-east-1 ;;
+  *"cloudformation list-stacks"*) cat "$STUB_STACKS" ;;
   *"get-resources"*) cat "$STUB_TAGGED" ;;
   *"describe-log-groups"*) cat "$STUB_LOGS" ;;
   *"secretsmanager list-secrets --include-planned-deletion"*) cat "$STUB_SECRETS" ;;
@@ -56,6 +58,7 @@ def status(
     logs: tuple[str, ...] = (),
     secrets: tuple[str, ...] = (),
     ec2: dict[str, str] | None = None,
+    stacks: tuple[str, ...] = (),
 ) -> tuple[int, str]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -66,6 +69,7 @@ def status(
     (tmp_path / "logs").write_text("\t".join(logs) or "None")
     (tmp_path / "secrets").write_text("\t".join(secrets) or "None")
     (tmp_path / "ec2").write_text("".join(f"{i} {s}\n" for i, s in (ec2 or {}).items()))
+    (tmp_path / "stacks").write_text("".join(f"{s}\tCREATE_COMPLETE\n" for s in stacks))
     env = {
         **os.environ,
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
@@ -75,6 +79,7 @@ def status(
         "STUB_LOGS": str(tmp_path / "logs"),
         "STUB_SECRETS": str(tmp_path / "secrets"),
         "STUB_EC2": str(tmp_path / "ec2"),
+        "STUB_STACKS": str(tmp_path / "stacks"),
     }
     done = subprocess.run(
         ["bash", str(SCRIPT), "test-profile"], env=env, capture_output=True, text=True, check=False
@@ -155,3 +160,32 @@ def test_a_vpc_part_that_exists_or_cannot_be_described_is_left_behind(tmp_path: 
     assert "tagged: arn:aws:ec2:us-east-1:<account>:subnet/subnet-live " in out
     assert "vpce-hidden" in out and "vpce-gone" not in out
     assert ACCOUNT not in out
+
+
+GITHUB_PROVIDER = f"arn:aws:iam::{ACCOUNT}:oidc-provider/token.actions.githubusercontent.com"
+PERSISTENT = ("HirestreamMonitoring", "HirestreamGithubOidc", "CDKToolkit")
+
+
+def test_githubs_oidc_provider_is_not_left_behind_while_its_stack_is_up(tmp_path: Path) -> None:
+    """IAM resources get no `aws:cloudformation:stack-name` tag, so the tagging index lists the
+    provider with the project's tags only (T4.5b: `destroy.yml` failed on it)."""
+    code, out = status(tmp_path, [GITHUB_PROVIDER], {}, stacks=PERSISTENT)
+    assert code == 0, out
+    assert "== nothing of a session left" in out
+    assert ACCOUNT not in out
+
+
+def test_an_oidc_provider_without_its_stack_or_another_one_is_left_behind(tmp_path: Path) -> None:
+    other = f"arn:aws:iam::{ACCOUNT}:oidc-provider/accounts.example.com"
+    code, out = status(tmp_path, [GITHUB_PROVIDER, other], {}, stacks=PERSISTENT)
+    assert code == 1
+    assert "== LEFT BEHIND (1)" in out
+    assert "tagged: arn:aws:iam::<account>:oidc-provider/accounts.example.com " in out
+
+    orphan = tmp_path / "orphan"
+    orphan.mkdir()
+    code, out = status(orphan, [GITHUB_PROVIDER], {}, stacks=("HirestreamMonitoring", "CDKToolkit"))
+    assert code == 1
+    assert (
+        "tagged: arn:aws:iam::<account>:oidc-provider/token.actions.githubusercontent.com " in out
+    )

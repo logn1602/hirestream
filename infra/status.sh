@@ -69,6 +69,14 @@ for region in $regions; do
     # The PII salt (`make cloud-salt`, ADR-0060): a standard parameter, free, kept between
     # sessions like the budgets, since a lake keeps one salt forever.
     case "$arn" in arn:aws:ssm:*:parameter/hirestream/pii-salt) continue ;; esac
+    # GitHub's OIDC provider, HirestreamGithubOidc's (ADR-0063). CloudFormation gives IAM resources
+    # no stack-name tag, so it is known by its ARN, and only while its stack is up: a provider that
+    # outlives the stack is left behind.
+    case "$arn" in
+      arn:aws:iam::*:oidc-provider/token.actions.githubusercontent.com)
+        if grep -qw HirestreamGithubOidc <<<"$stacks"; then continue; fi
+        ;;
+    esac
     # A deleted EMR Serverless application stays listed, TERMINATED, with its job runs, for a
     # while after `cdk destroy` (T4.3b); neither costs anything. One lookup per application; an
     # error other than not found keeps the resource listed.
