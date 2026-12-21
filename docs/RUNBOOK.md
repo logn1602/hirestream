@@ -1152,6 +1152,9 @@ start the next run only once the last one has finished.
   failed first), then `make cloud-deploy STACKS=HirestreamGithubOidc` from the laptop.
 - **"could not stop EMR application ...: is a job still running?", or HirestreamCompute in
   DELETE_FAILED:** as below for the laptop: cancel the job, then run `destroy.yml` again.
+- **Re-running a failed destroy** (Re-run jobs, approved again) is safe: a stack already deleted
+  shows `not deployed, nothing to destroy`. `gh run view <id>` shows the run's last attempt;
+  `gh run view <id> --attempt 1 --log` shows the first, which did the work.
 - **The job stopped at 50 minutes, or "ExpiredToken":** the role's session lasts an hour, and
   the jobs stop before it ends. Look at the stacks' state (`make aws-status`), then run it again.
 

@@ -125,6 +125,18 @@ Facts checked on 2026-12-20:
 - **Not checked before T4.5b:** the provider without a thumbprint (ADR-0058), the role's trust
   from a real token, whether the lookup role is needed, and whether a job waiting for approval
   holds the queue.
+- **Checked in T4.5b (2026-12-21):** the provider without a thumbprint deployed and accepted
+  GitHub's tokens once the trust named GitHub's immutable subject (decision 3). A job waiting for
+  approval holds the concurrency group: the first destroy stayed `pending` behind the waiting
+  deploy. The account id appears in no line of either job's log. CloudTrail shows the CLI
+  assuming only the deploy role and the file-publishing role (the deploy once and three times,
+  the destroy four times the deploy role), never the lookup role, which this app's synth
+  without lookups doesn't need; dropping it from the role is left for Shubh to decide. The
+  destroy stopped a started EMR application through the role, waited for it, destroyed Lake and
+  Compute and deleted the Lake's Lambda log group. Its `aws-status` then failed on GitHub's OIDC
+  provider: IAM resources get no `aws:cloudformation:stack-name` tag, so the tagging index lists
+  the provider with the project's tags alone. `status.sh` now knows it by its ARN while
+  `HirestreamGithubOidc` is up, and lists it as left behind once that stack is gone.
 - **The job logs are public** and show the stacks, their outputs with the account masked, and
   `aws-status`'s budget lines (Shubh's call, 2026-12-20: keep them).
 - **A new AWS call in a cloud target or its scripts must be granted to the deploy role**, or
