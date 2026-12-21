@@ -63,8 +63,11 @@ Facts checked on 2026-12-20:
      (T4.5b) was refused because the trust named the repository without the ids, as SPEC and
      this ADR first did. The ids make the trust tighter as well: a renamed repository, or
      another created later under the same name, doesn't match;
-   - may assume only the three bootstrap roles the CLI uses, of this app's qualifier
-     (`cdk-hnb659fds-{deploy,file-publishing,lookup}-role-<account>-us-east-1`);
+   - may assume only the two bootstrap roles the CLI uses, of this app's qualifier
+     (`cdk-hnb659fds-{deploy,file-publishing}-role-<account>-us-east-1`). Not the lookup role,
+     which the manifest names too: the CLI uses it for context lookups and a template-only
+     diff, and the app makes no lookups and the workflows run no diff. T4.5b's runs never
+     assumed it, and Shubh had it dropped (first granted, as the manifest names it);
    - may read what the targets check, in every Region: stack, application, workgroup, stream and
      secret names and states, tags, budgets, VPC parts, log group names. These are list, describe,
      get and view calls only, and none reads data. A test parses every `aws <service> <operation>`
@@ -131,7 +134,7 @@ Facts checked on 2026-12-20:
   deploy. The account id appears in no line of either job's log. CloudTrail shows the CLI
   assuming only the deploy role and the file-publishing role (the deploy once and three times,
   the destroy four times the deploy role), never the lookup role, which this app's synth
-  without lookups doesn't need; dropping it from the role is left for Shubh to decide. The
+  without lookups doesn't need; Shubh had it dropped from the role (decision 3). The
   destroy stopped a started EMR application through the role, waited for it, destroyed Lake and
   Compute and deleted the Lake's Lambda log group. Its `aws-status` then failed on GitHub's OIDC
   provider: IAM resources get no `aws:cloudformation:stack-name` tag, so the tagging index lists
@@ -139,6 +142,8 @@ Facts checked on 2026-12-20:
   `HirestreamGithubOidc` is up, and lists it as left behind once that stack is gone.
 - **The job logs are public** and show the stacks, their outputs with the account masked, and
   `aws-status`'s budget lines (Shubh's call, 2026-12-20: keep them).
+- **A context lookup in the app, or a `cdk diff --method template` in a workflow,** needs the
+  lookup role back in `CDK_CLI_ROLES`, and `HirestreamGithubOidc` deployed again.
 - **A new AWS call in a cloud target or its scripts must be granted to the deploy role**, or
   `test_every_call_of_the_cloud_targets_is_granted` fails.
 - **The session stacks are named in one place** (`infra/config.py` `SESSION_STACKS`); a test holds
