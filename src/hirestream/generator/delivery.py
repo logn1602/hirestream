@@ -28,11 +28,15 @@ class LineSink(Protocol):
 
 class DeliveryQueue:
     def __init__(self, sink: LineSink) -> None:
-        self._sink = sink
+        self._sinks = [sink]
         self._pending: list[Delivery] = []  # in push order
 
     def __len__(self) -> int:
         return len(self._pending)
+
+    def also_to(self, sink: LineSink) -> None:
+        """Hand every later line to `sink` too, after the sinks it already has (ADR-0065)."""
+        self._sinks.append(sink)
 
     def push(self, delivery: Delivery) -> None:
         self._pending.append(delivery)
@@ -44,10 +48,12 @@ class DeliveryQueue:
             return
         self._pending = [d for d in self._pending if d.arrival_ms >= clock_ms]
         ready.sort(key=_ARRIVAL)  # stable: equal arrivals keep push order
-        self._sink.write(ready)
+        for sink in self._sinks:
+            sink.write(ready)
 
     def close(self) -> None:
         """End of the run: deliver the lag tail (up to a week past the window), then close."""
         if self._pending:
             self.flush_until(max(d.arrival_ms for d in self._pending) + 1)
-        self._sink.close()
+        for sink in self._sinks:
+            sink.close()

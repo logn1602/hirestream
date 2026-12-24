@@ -19,7 +19,7 @@ from hirestream.generator.calendar import CalendarEvent
 from hirestream.generator.candidates import CandidateRegistry
 from hirestream.generator.chaos import ChaosLayer, ChaosTruth
 from hirestream.generator.config import GeneratorConfig
-from hirestream.generator.delivery import DeliveryQueue
+from hirestream.generator.delivery import DeliveryQueue, LineSink
 from hirestream.generator.hris import HrisExport, HrisTruth
 from hirestream.generator.jobboard import JobBoard, JobBoardTruth
 from hirestream.generator.manifest import FileEntry
@@ -151,10 +151,13 @@ class Simulation:
         self.day = day + ONE_DAY
         return day
 
-    def go_live(self) -> None:
-        """Stop replaying: from now on the sinks write what the steps produce."""
+    def go_live(self, transport: LineSink | None = None) -> None:
+        """Stop replaying: from now on the sinks write what the steps produce, and `transport`,
+        if there is one, gets every stream line that the files do (ADR-0065)."""
         self.stream_files.replaying = False
         self.hris.replaying = False
+        if transport is not None:
+            self.queue.also_to(transport)
 
     def finish(self) -> None:
         """After the last day: what the HRIS never exported, and the stream's lag tail."""
