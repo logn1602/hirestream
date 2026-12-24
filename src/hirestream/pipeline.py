@@ -183,16 +183,23 @@ def execute(step: Step, env: Mapping[str, str]) -> tuple[int, float | None]:
     """Run the step with this process's stdout and stderr; its exit code and the peak RSS of its
     processes in MiB: the step's own and every one it started, Spark's JVM included, summed in
     each sample. wait4's peak of the step's own process, exact between samples, is the floor:
-    it can't see the JVM, which the step never waits for."""
+    it can't see the JVM, which the step never waits for.
+
+    Ctrl-C reaches the step too, which shares this process's group. It is waited for before the
+    interrupt goes on, so what it does then is done and seen: a `cloud submit` cancels its job."""
     proc = subprocess.Popen(step.command(), env=dict(env))
     peak_kib = 0
-    while True:
-        pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
-        if pid:
-            break
-        if (found := processes()) is not None:
-            peak_kib = max(peak_kib, tree_kib(found, proc.pid))
-        time.sleep(SAMPLE_EVERY)
+    try:
+        while True:
+            pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
+            if pid:
+                break
+            if (found := processes()) is not None:
+                peak_kib = max(peak_kib, tree_kib(found, proc.pid))
+            time.sleep(SAMPLE_EVERY)
+    except KeyboardInterrupt:
+        proc.wait()
+        raise
     proc.returncode = os.waitstatus_to_exitcode(status)  # reaped here, not by Popen
     return proc.returncode, max(peak_kib / 1024, rss_mib(usage.ru_maxrss))
 
@@ -281,6 +288,17 @@ _PAUSE = re.compile(  # "GC(7) Pause Young (Mixed) (G1 Evacuation Pause) 96M->41
     r"(?P<before>\d+)M->(?P<after>\d+)M\((?P<capacity>\d+)M\) (?P<ms>[\d.]+)ms"
 )
 _MAX = re.compile(r"Heap Max Capacity: (?P<size>\d+)(?P<unit>[MG])")
+
+
+def started(step: Step) -> str:
+    """The line printed before a step runs."""
+    return f"== {step.name}: {step.shown()}"
+
+
+def ended(result: StepResult) -> str:
+    """The line printed after a step ran."""
+    outcome = "ok" if result.ok else f"failed (exit {result.exit_code})"
+    return f"== {result.step.name}: {outcome} in {result.seconds:.1f} s"
 
 
 def read_heap(folder: Path) -> Heap | None:

@@ -23,8 +23,9 @@ regenerated lake starts with no runs. A run's place is the time it registered: t
 lake start one after another (`max_active_runs=1`), and a new run's day is never before the
 latest, so that order is also the order of their days.
 
-Plain files, no Spark: admitting a step must not start a JVM. Like the load and the summary,
-the register needs a local lake for now; Phase 4 keeps it in S3 with conditional writes.
+The rules are the same for both lakes; a `Register` is where the records are kept.
+`LocalRegister` keeps a local lake's as plain files, with no Spark: admitting a step must not
+start a JVM. The lake in S3 has `hirestream.cloud.register`'s, with conditional writes (ADR-0064).
 """
 
 from __future__ import annotations
@@ -32,11 +33,11 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 REGISTER: Final = ("state", "chain_runs")
 RUNS: Final = "_runs"  # the generator's run folders (ADR-0015)
@@ -44,7 +45,8 @@ RUNBOOK: Final = "docs/RUNBOOK.md#a-refused-run"
 
 
 class RegisterError(RuntimeError):
-    """The register can't be used: the lake isn't local, or holds no single generator run."""
+    """The register can't be used: it can't be reached, or the lake holds no single generator
+    run."""
 
 
 class RefusedError(RuntimeError):
@@ -111,39 +113,81 @@ class RefusedAlert:
         )
 
 
-def local_root(lake_root: str) -> Path:
-    """A `file:` lake root as a path."""
-    if not lake_root.startswith("file:"):
-        raise RegisterError(
-            f"the chain's run register needs a local lake, not {lake_root} (Phase 4 keeps it in S3)"
+class Register(Protocol):
+    """Where a lake keeps its generator run's registered runs."""
+
+    def generator_run(self) -> str:
+        """The lake's generator run, whose runs the register keeps: there must be exactly one."""
+        ...
+
+    def runs(self, generator: str) -> list[ChainRun]:
+        """The generator run's registered runs, in the order they registered."""
+        ...
+
+    def add(self, generator: str, record: ChainRun) -> None:
+        """Write the run's record, whole or not at all, unless one is there."""
+        ...
+
+
+@dataclass(frozen=True)
+class LocalRegister:
+    """A local lake's register: a small JSON file per run."""
+
+    lake: Path
+
+    @classmethod
+    def at(cls, lake_root: str) -> LocalRegister:
+        """The register of a `file:` lake root."""
+        if not lake_root.startswith("file:"):
+            raise RegisterError(
+                f"the chain's run register needs a local lake, not {lake_root}: `hirestream cloud "
+                "pipeline` runs the chain on the lake in S3, from a local lake (ADR-0064)"
+            )
+        return cls(Path(lake_root.removeprefix("file:")))
+
+    def generator_run(self) -> str:
+        folder = self.lake / RUNS
+        found = (
+            sorted(p.parent.name for p in folder.glob("*/manifest.json")) if folder.is_dir() else []
         )
-    return Path(lake_root.removeprefix("file:"))
+        if len(found) != 1:
+            raise RegisterError(
+                f"the chain's run register is kept per generator run, but {folder} holds "
+                f"{', '.join(found) or 'none'}"
+            )
+        return found[0]
 
+    def folder(self, generator: str) -> Path:
+        return self.lake.joinpath(*REGISTER, generator)
 
-def generator_run(lake: Path) -> str:
-    """The lake's generator run, whose runs the register keeps: there must be exactly one."""
-    folder = lake / RUNS
-    found = sorted(p.parent.name for p in folder.glob("*/manifest.json")) if folder.is_dir() else []
-    if len(found) != 1:
-        raise RegisterError(
-            f"the chain's run register is kept per generator run, but {folder} holds "
-            f"{', '.join(found) or 'none'}"
+    def runs(self, generator: str) -> list[ChainRun]:
+        return in_order(
+            ChainRun.from_json(json.loads(path.read_text(encoding="utf-8")))
+            for path in self.folder(generator).glob("*.json")
+            if not path.name.startswith(".")
         )
-    return found[0]
+
+    def add(self, generator: str, record: ChainRun) -> None:
+        """The text goes to a hidden temp file that is renamed into place, so a reader sees the
+        whole record or none. Only the steps of one run can race to register it, each with the
+        same run and day, so the rename may replace the record a sibling wrote a moment before:
+        that changes its time by less than a step takes to start, and no other run registers in
+        between."""
+        path = self.folder(generator) / f"{record.run_id}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            return
+        temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            temp.write_text(json.dumps(record.to_json(), indent=2) + "\n", encoding="utf-8")
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
 
 
-def folder(lake: Path, generator: str) -> Path:
-    return lake.joinpath(*REGISTER, generator)
-
-
-def registered(lake: Path, generator: str) -> list[ChainRun]:
-    """The generator run's registered runs, in the order they registered."""
-    found = [
-        ChainRun.from_json(json.loads(path.read_text(encoding="utf-8")))
-        for path in folder(lake, generator).glob("*.json")
-        if not path.name.startswith(".")
-    ]
-    return sorted(found, key=lambda r: (r.registered_at, r.run_id))
+def in_order(runs: Iterable[ChainRun]) -> list[ChainRun]:
+    """Runs in the order they registered."""
+    return sorted(runs, key=lambda r: (r.registered_at, r.run_id))
 
 
 def check(runs: Sequence[ChainRun], run_id: str, day: date) -> ChainRun | None:
@@ -172,44 +216,33 @@ def check(runs: Sequence[ChainRun], run_id: str, day: date) -> ChainRun | None:
     return None
 
 
+def refusal(exc: RefusedError) -> str:
+    """What a refused run's command says: why, and the way forward."""
+    return (
+        f"refused: {exc}. Nothing was written. The next run reads what has changed; to publish "
+        f"sooner, run the latest day again under a new run id ({RUNBOOK})"
+    )
+
+
 def admit(
-    lake_root: str, run_id: str, day: date, mode: str, *, now: datetime | None = None
+    register: Register, run_id: str, day: date, mode: str, *, now: datetime | None = None
 ) -> Admission:
     """Admit a step of the run, registering the run if it is new. Raises RefusedError, having
     written nothing, when the rules refuse it."""
-    lake = local_root(lake_root)
-    generator = generator_run(lake)
-    runs = registered(lake, generator)
+    generator = register.generator_run()
+    runs = register.runs(generator)
     mine = check(runs, run_id, day)
     if mine is not None:
         return Admission(generator, mine, len(runs), registered=False)
     record = ChainRun(run_id, day, mode, now or datetime.now(UTC))
-    _write(folder(lake, generator) / f"{run_id}.json", record)
-    runs = registered(lake, generator)
+    register.add(generator, record)
+    runs = register.runs(generator)
     mine = check(runs, run_id, day)  # another step of the run may have registered it first
     assert mine is not None, f"{run_id} isn't in the register it was just written to"
     return Admission(generator, mine, len(runs), registered=mine == record)
 
 
-def verify(lake_root: str, run_id: str, day: date) -> None:
+def verify(register: Register, run_id: str, day: date) -> None:
     """Raise RefusedError if the register wouldn't admit the run, writing nothing: a run's
     summary publishes only for a run that may still write."""
-    lake = local_root(lake_root)
-    check(registered(lake, generator_run(lake)), run_id, day)
-
-
-def _write(path: Path, record: ChainRun) -> None:
-    """Write the run's record unless it is there. The text goes to a hidden temp file that is
-    renamed into place, so a reader sees the whole record or none. Only the steps of one run can
-    race to register it, each with the same run and day, so the rename may replace the record a
-    sibling wrote a moment before: that changes its time by less than a step takes to start, and
-    no other run registers in between."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        return
-    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        temp.write_text(json.dumps(record.to_json(), indent=2) + "\n", encoding="utf-8")
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
+    check(register.runs(register.generator_run()), run_id, day)
