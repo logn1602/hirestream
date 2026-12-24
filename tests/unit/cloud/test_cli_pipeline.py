@@ -1,8 +1,8 @@
 """`hirestream cloud pipeline` (ADR-0064), with its steps faked and moto's S3 for the register:
 what it runs, with what environment, and what stops it before anything bills."""
 
-import json
 from collections.abc import Mapping
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ from hirestream.cloud.aws import CloudError, WarehouseDeployment
 from hirestream.pipeline import Step
 from tests.cli import cli_runner, plain
 from tests.unit.cloud.conftest import DEPLOYMENT
+from tests.unit.cloud.runs import write_run
 
 runner = cli_runner()
 BUCKET = DEPLOYMENT.lake_bucket
@@ -47,11 +48,7 @@ class Steps:
 def steps(fake_aws: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Steps:
     """The command with a local lake that ends on 2025-12-28 (three days held back), the stacks
     found, and every step faked."""
-    run = tmp_path / "lake" / "_runs" / "g1"
-    run.mkdir(parents=True)
-    window = {"sim_start": "2025-01-01", "sim_end": "2025-12-31"}
-    manifest = {"window": window, "landed_through": "2025-12-28"}
-    (run / "manifest.json").write_text(json.dumps(manifest))
+    write_run(tmp_path / "lake", "g1")
     monkeypatch.setenv("HIRESTREAM_LAKE_ROOT", str(tmp_path / "lake"))
     monkeypatch.setattr(aws, "session", lambda: boto3.Session(region_name="us-east-1"))
     monkeypatch.setattr(aws, "resolve", lambda client: DEPLOYMENT)
@@ -159,6 +156,18 @@ def test_a_dry_run_prints_the_commands_and_calls_nothing(
     code, out = invoke("--dry-run", "--run-id", "p1")
     assert code == 0 and steps.ran == []
     assert "silver-hris: hirestream cloud submit silver --source hris --mode incremental" in out
+
+
+def test_a_day_that_went_through_kinesis_is_listed_by_its_arrival(
+    steps: Steps, tmp_path: Path
+) -> None:
+    arrived = datetime(2026, 12, 27, 15, 42, 10, tzinfo=UTC)
+    day = date(2025, 12, 29)
+    write_run(tmp_path / "lake", "g1", landed_through=day, arrived_by={day: arrived})
+    code, _ = invoke()
+    assert code == 0
+    listed = [a[a.index("--arrived-by") + 1] for a in steps.args if "--arrived-by" in a]
+    assert listed == ["2026-12-27T15:42:10Z"] * 2  # scheduling and the job board
 
 
 @pytest.mark.parametrize(

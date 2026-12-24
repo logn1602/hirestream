@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from hirestream.cloud.aws import STREAMING_OUTPUTS
 from hirestream.generator.sinks import SOURCE_DIRS
 from infra.config import STREAMS
 from infra.tests.conftest import as_list, joined, resources, statements, template
@@ -73,6 +74,21 @@ def test_firehose_may_only_add_objects_under_its_own_prefixes(
         frozenset({f"/bronze/{source}/*", f"/bronze/_firehose_errors/{source}/*"})
         for source in STREAMS
     }
+
+
+def test_the_live_tail_finds_each_stream_and_its_firehose(
+    templates: dict[str, dict[str, Any]],
+) -> None:
+    found = template(templates, STACK)
+    outputs = found.find_outputs("*")
+    assert set(outputs) == set(STREAMING_OUTPUTS["HirestreamStreaming"])
+    firehoses = found.find_resources("AWS::KinesisFirehose::DeliveryStream")
+    streams = found.find_resources("AWS::Kinesis::Stream")
+    for source in STREAMS:
+        stream = outputs[f"{source.capitalize()}StreamName"]["Value"]["Ref"]
+        firehose = outputs[f"{source.capitalize()}DeliveryStreamName"]["Value"]["Ref"]
+        assert streams[stream]["Properties"]["Name"] == STREAMS[source]
+        assert firehoses[firehose]["Properties"]["DeliveryStreamName"].split("-")[1] == source
 
 
 def test_firehose_waits_for_its_role_policy(templates: dict[str, dict[str, Any]]) -> None:

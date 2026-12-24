@@ -108,3 +108,6 @@ class StreamingStack(cdk.Stack):
         )
         # Firehose checks its role's access when it is created, so the policy must exist first.
         delivery.node.add_dependency(role)
+        # `hirestream cloud live-tail` sends to the one and watches the other (ADR-0065).
+        cdk.CfnOutput(self, f"{name}StreamName", value=stream.stream_name)
+        cdk.CfnOutput(self, f"{name}DeliveryStreamName", value=delivery.ref)

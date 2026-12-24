@@ -1,6 +1,8 @@
-"""`hirestream cloud`: the pipeline's jobs on AWS (SPEC §5.3, ADR-0060, ADR-0062, ADR-0064).
+"""`hirestream cloud`: the pipeline's jobs on AWS (SPEC §5.3, ADR-0060, ADR-0062, ADR-0064,
+ADR-0065).
 
-`pipeline` runs the daily chain, each step through the commands that follow. `submit` runs
+`pipeline` runs the daily chain, each step through the commands that follow, and `live-tail` lands
+a held-back lake's next day through Kinesis for it to run. `submit` runs
 silver, gold or a gate on EMR Serverless, `upload` copies a local lake's landed
 files (or its live gold) into the lake bucket, `load` loads gold into Redshift Serverless, and
 `put-salt` puts the PII salt into SSM Parameter Store. Each one bills or writes to the account,
@@ -63,6 +65,13 @@ def submit_silver(
         str, typer.Option(help="incremental: what is new since the last run; bulk: rebuild all.")
     ] = "incremental",
     as_of: AsOf = None,
+    arrived_by: Annotated[
+        str | None,
+        typer.Option(
+            help="scheduling and jobboard: list the bronze that arrived in the window before this "
+            "UTC time, for a day that went through Kinesis (ADR-0065). Default: --as-of."
+        ),
+    ] = None,
     run_id: Annotated[
         str | None, typer.Option(help="Default: <UTC time>-silver-<source>-<4 hex>.")
     ] = None,
@@ -73,12 +82,24 @@ def submit_silver(
         raise typer.BadParameter(f"choose from {', '.join(SILVER_SOURCES)}", param_hint="--source")
     if mode not in SILVER_MODES:
         raise typer.BadParameter(f"choose from {', '.join(SILVER_MODES)}", param_hint="--mode")
+    listing: dict[str, str] = {}
+    if arrived_by is not None:
+        if source in HASHED_SOURCES or mode != "incremental":
+            raise typer.BadParameter(
+                "only an incremental scheduling or jobboard run lists bronze by arrival",
+                param_hint="--arrived-by",
+            )
+        try:
+            listing["arrived_by"] = iso(parse_as_of(arrived_by))
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--arrived-by") from exc
     _submit(
         "silver",
         lambda config: {
             "source": source,
             "mode": mode,
             "window_hours": config.listing_window_hours,
+            **listing,
         },
         as_of=as_of,
         run_id=run_id,
@@ -288,18 +309,25 @@ def upload(
     s3 = session.client("s3")
     try:
         groups = uploads.live_gold(lake) if gold else None
+        stay = 0 if gold else len(uploads.staying(lake))
         found = uploads.plan(s3, bucket, lake, groups)
     except CloudError as exc:
         _fail(f"cloud upload: {exc}")
-    files = len(found.new) + len(found.different)
+    files = len(found.to_send)
     what = "live gold" if gold else "landed files"
+    updated = f"{len(found.updated):,} updated run record(s), " if found.updated else ""
     typer.echo(
-        f"cloud upload: {lake}'s {what} to s3://{bucket}: {len(found.new):,} new, "
+        f"cloud upload: {lake}'s {what} to s3://{bucket}: {len(found.new):,} new, {updated}"
         f"{len(found.different):,} different, {found.same:,} already there; "
         f"{files:,} file{'' if files == 1 else 's'}, {found.bytes_to_send / 2**20:,.1f} MiB to send"
     )
+    if stay:
+        typer.echo(
+            f"cloud upload: {stay:,} stream part(s) stay here: their lines went through Kinesis, "
+            "or their day hasn't landed"
+        )
     if dry_run:
-        for key, _ in [*found.new, *found.different][:20]:
+        for key, _ in found.to_send[:20]:
             typer.echo(f"would send {key}")
         return
     try:
@@ -441,6 +469,7 @@ def cloud_pipeline(
         local = chain_runs.LocalRegister.at(root)
         when = pipeline.window_end(local.lake) if day is None else date.fromisoformat(day)
         landed = local.generator_run()
+        arrived_by = chain.arrived_by(local.lake, landed, when)
     except chain_runs.RegisterError as exc:
         _fail(f"cloud pipeline: {exc}")
     except pipeline.PipelineError as exc:
@@ -449,7 +478,9 @@ def cloud_pipeline(
         raise typer.BadParameter(f"not a YYYY-MM-DD date: {day!r}", param_hint="--date") from exc
     started = datetime.now(UTC)
     rid = run_id or f"{started:%Y%m%dT%H%M%SZ}-pipeline-{secrets.token_hex(2)}"
-    steps = chain.steps(when, cast("pipeline.Mode", mode), rid, local.lake, flex=flex)
+    steps = chain.steps(
+        when, cast("pipeline.Mode", mode), rid, local.lake, flex=flex, arrived_by=arrived_by
+    )
     if from_step is not None:
         try:
             steps = chain.resume(steps, from_step)
@@ -515,6 +546,119 @@ def cloud_pipeline(
         skipped = [step.name for step in steps[len(results) :]]
         after = f"; not run: {', '.join(skipped)}" if skipped else ""
         _fail(f"cloud pipeline: {on} failed{after}. Once it is fixed, `{rest} {on}` runs the rest")
+
+
+@cloud_app.command("live-tail")
+def cloud_live_tail(
+    day: Annotated[
+        str | None,
+        typer.Option(
+            "--date",
+            help="The day to land, YYYY-MM-DD: the next one; one that has landed is left alone. "
+            "Default: the next.",
+        ),
+    ] = None,
+    config: Annotated[
+        Path, typer.Option(exists=True, dir_okay=False, help="Generator config.")
+    ] = Path("config/generator/base.yaml"),
+    timeout_minutes: Annotated[
+        int, typer.Option(min=1, help="How long to wait for Firehose to deliver the day.")
+    ] = 20,
+) -> None:
+    """Land the local lake's next held-back day (ADR-0052) in the cloud lake: its stream lines go
+    through Kinesis and Firehose into the bucket's bronze (ADR-0065), its HRIS file and ATS changes
+    land here, for `cloud pipeline --date` to extract and upload. Returns once Firehose has
+    delivered every line, and records when, so that day's run lists the hours they arrived in.
+    One day at a time: run its chain before landing the next. Needs HirestreamStreaming, the
+    ats-db (`uv run --env-file .env`), and the lake's first `cloud pipeline --mode bulk` run. Bills
+    Kinesis and Firehose by what is sent, a fraction of a cent a dev day (docs/COST.md)."""
+    from datetime import timedelta
+
+    from hirestream import chain_runs
+    from hirestream.cloud import aws, streams
+    from hirestream.cloud.register import S3Register
+    from hirestream.config import PipelineConfigError, load_pipeline_config
+    from hirestream.generator.ats_db import AtsDbError, resolve_ats_dsn
+    from hirestream.generator.config import load_config
+    from hirestream.generator.errors import LiveTailError, StreamDeliveryError
+    from hirestream.generator.live_tail import exit_on_sigterm, run_live_tail, the_run
+
+    try:
+        root = load_pipeline_config("local").lake_paths().root
+    except PipelineConfigError as exc:
+        raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
+    try:
+        lake = chain_runs.LocalRegister.at(root).lake
+        run = the_run(lake)[1]
+        when = None if day is None else date.fromisoformat(day)
+    except (chain_runs.RegisterError, LiveTailError) as exc:
+        _fail(f"cloud live-tail: {exc}")
+    except ValueError as exc:
+        raise typer.BadParameter(f"not a YYYY-MM-DD date: {day!r}", param_hint="--date") from exc
+    if run.complete and when is None:
+        typer.echo(f"cloud live-tail: run {run.run_id} has landed its whole window, nothing to do")
+        return
+    following = run.last_landed + timedelta(days=1)
+    if when is not None and when <= run.last_landed:
+        typer.echo(f"cloud live-tail: {when} has landed already, so nothing to do")
+        return
+    if when is not None and when != following:
+        raise typer.BadParameter(
+            f"the next day to land is {following}: land it and run its chain first",
+            param_hint="--date",
+        )
+    resolved = load_config(config, run.preset)
+    try:
+        session = aws.session()
+        found = aws.resolve_streaming(session.client("cloudformation"))
+        register = S3Register(session.client("s3"), found.lake_bucket, run.run_id)
+        if not register.runs(register.generator_run()):
+            _fail(
+                f"cloud live-tail: s3://{found.lake_bucket} has no run of {run.run_id} yet: the "
+                "tail goes on from a backfill, so upload and build it first with "
+                "`hirestream cloud pipeline --mode bulk`"
+            )
+    except (aws.CloudError, chain_runs.RegisterError) as exc:
+        _fail(f"cloud live-tail: {exc}")
+    typer.echo(
+        f"cloud live-tail: {following} of generator run {run.run_id}, from {lake} into "
+        f"{' and '.join(found.streams.values())}, for Firehose to deliver to "
+        f"s3://{found.lake_bucket}/bronze/"
+    )
+    transport = streams.KinesisTransport(
+        session.client("kinesis"),
+        session.client("cloudwatch"),
+        found,
+        batch_max=resolved.output.kinesis.put_records_batch_max,
+        max_retries=resolved.output.kinesis.max_retries,
+        echo=typer.echo,
+        timeout_s=timeout_minutes * 60.0,
+    )
+    try:
+        with exit_on_sigterm():
+            result = run_live_tail(
+                resolved, lake, 1, ats_dsn=resolve_ats_dsn(), seconds_per_day=0,
+                transport=transport,
+            )  # fmt: skip
+    except (LiveTailError, StreamDeliveryError, AtsDbError, aws.CloudError) as exc:
+        _fail(f"cloud live-tail: {exc}")
+    except KeyboardInterrupt:
+        typer.echo(
+            f"cloud live-tail: interrupted; {following} isn't recorded as landed, so the next "
+            "try sends it again",
+            err=True,
+        )
+        raise typer.Exit(code=130) from None
+    (landed,) = result.landed
+    hris = "no hris file" if landed.hris_rows is None else f"hris {landed.hris_rows:,} rows"
+    typer.echo(
+        f"landed {landed.day}: {landed.stream_lines:,} stream lines, all in the bucket's bronze "
+        f"by {iso(cast('datetime', landed.arrived_by))}; {hris}, ats {landed.ats_rows:,} rows "
+        f"({landed.seconds:.0f} s)"
+    )
+    if result.complete:
+        typer.echo(f"complete: ground_truth={result.ground_truth_path}")
+    typer.echo(f"next: hirestream cloud pipeline --date {landed.day}")
 
 
 @cloud_app.command("put-salt")

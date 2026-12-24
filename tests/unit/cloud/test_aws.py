@@ -10,6 +10,7 @@ from botocore.stub import Stubber
 from hirestream.cloud import aws
 from hirestream.cloud.aws import CloudError, Deployment
 from tests.unit.cloud.conftest import DEPLOYMENT
+from tests.unit.cloud.test_streams import STREAMING
 
 if TYPE_CHECKING:
     from mypy_boto3_cloudformation import CloudFormationClient
@@ -100,6 +101,21 @@ def test_the_warehouse_needs_the_lake_and_the_warehouse_but_not_compute(
         copy_role_arn=WAREHOUSE["CopyRoleArn"],
         secret_arn=SECRET,
     )
+
+
+def test_the_streams_come_with_the_firehoses_that_deliver_them(
+    stubbed: tuple["CloudFormationClient", Stubber],
+) -> None:
+    client, stubber = stubbed
+    names = {
+        "SchedulingStreamName": "interview-events",
+        "SchedulingDeliveryStreamName": "scheduling-to-bronze",
+        "JobboardStreamName": "jobboard-events",
+        "JobboardDeliveryStreamName": "jobboard-to-bronze",
+    }
+    for name, outputs in (("HirestreamLake", LAKE), ("HirestreamStreaming", names)):
+        stubber.add_response("describe_stacks", stack(name, outputs), {"StackName": name})
+    assert aws.resolve_streaming(client) == STREAMING
 
 
 def test_a_namespace_without_its_admin_secret_is_refused(
