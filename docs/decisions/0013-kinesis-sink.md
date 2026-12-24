@@ -90,6 +90,8 @@ that succeeded in that batch, so an entity's order can break exactly then. That'
 - **LocalStack.** Rejected in ADR-0003 as another moving part with partial emulation.
 
 ## Consequences
+- **Amended by ADR-0065 (2026-12-24):** the sink can pace itself (`records_per_s`), and the live tail
+  into Kinesis does, since a simulated day goes out in one burst.
 - **T3.4:** wires `generate live-tail --sink kinesis`. The client comes from the `hirestream`
   profile, stream names from CDK outputs, and `batch_max` and `max_retries` from config. Chaos still
   applies upstream (duplicates, malformed lines); arrival times become Kinesis's own.

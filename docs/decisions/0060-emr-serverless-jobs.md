@@ -88,7 +88,9 @@ deny refuses `s3:GetObject`, which S3 also requires for a HEAD request.
    it goes last). Since the bronze deny also refuses HEAD, an object already there is recognized
    by listing: under SSE-S3 a one-part PUT's ETag is its MD5, and every file goes up in one PUT,
    eight at a time within a prefix. An object that differs is refused, sending nothing, unless
-   `--replace`. `--dry-run` says what would go.
+   `--replace`. `--dry-run` says what would go. (Amended by ADR-0065, 2026-12-24: a changed file
+   under `_runs/` replaces the bucket's, and the stream parts of a day that went through Kinesis
+   stay at home.)
 9. **Every run prints what it ran on:** Python, Spark, Hadoop and AWS SDK versions and the
    driver's Java options, the evidence the first cloud run checks.
 

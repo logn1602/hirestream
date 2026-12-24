@@ -122,7 +122,8 @@
      are written again with the same bytes and mtimes.
 6. **Kinesis waits for Phase 4.** The tail writes stream parts through the `FileSink`, as the
    backfill does. The cloud demo (T4.6) is the first that needs `--sink kinesis`, and the
-   `KinesisSink` (ADR-0013) takes deliveries from the same queue.
+   `KinesisSink` (ADR-0013) takes deliveries from the same queue. (Amended by ADR-0065,
+   2026-12-24: it is `hirestream cloud live-tail`, which writes the parts and sends the lines.)
 7. **A held-back run's `ats_tables`** stay what the backfill loaded (through L+1) until the tail
    lands the last day, which replaces them with the final snapshot's digests. The manifests in
    between don't recompute them: a digest of the whole ATS for every simulated day would cost

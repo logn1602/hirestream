@@ -77,7 +77,7 @@
   run on AWS.
 - An incremental day needs T4.6b first: the live tail moves the run's manifest on, which `cloud
   upload` refuses as a changed file, and Firehose files events under the real arrival hour, which
-  silver's listing window doesn't cover.
+  silver's listing window doesn't cover. Both are settled in ADR-0065.
 
 ## References
 - [Amazon S3: conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
