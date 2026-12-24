@@ -80,12 +80,15 @@ per billed minute, and a run of the daily chain is 7 Spark jobs. The dev lake is
 | T4.4b | About 45 active minutes at 4 RPU; gold uploaded from the local lake, so no EMR | 1.10 | 1.65 |
 | T4.5 | Nothing (code only: the workflows, the deploy role's policy) | 0 | |
 | T4.5b | HirestreamGithubOidc from the laptop (IAM, free); Lake and Compute deployed and destroyed from GitHub, idle, the EMR application started with no workers (billed only while workers run); the buckets' auto-delete Lambda, a few S3 requests | 0.01 | 0.05 |
-| T4.6 | The dev demo, one session of about 5 hours | 3.65 | 5.45 |
+| T4.6, T4.6b, T4.6c | Nothing (code only) | 0 | |
+| T4.6d | The dev demo, one session of about 5 hours | 3.65 | 5.45 |
 | **Phase 4** | | **about 6.15** (4.20 to 9.10) | |
 
-T4.6: the bulk EMR run $0.21; the Redshift load, checks and metrics $0.48; three live-tail days
-$0.72; seven drain-day runs, one for each later day that late lines arrive on, $1.68 (kept, Shubh's call on 2026-12-17; without them T4.6 would be about $2.00); Kinesis and Firehose $0.16; S3 and the rest
-$0.40.
+T4.6d: the bulk EMR run $0.21; the Redshift load, checks and metrics $0.48; three live-tail days
+$0.72; seven drain-day runs, one for each later day that late lines arrive on, $1.68; Kinesis and
+Firehose $0.16; S3 and the rest $0.40. Shubh kept the drain-day runs on 2026-12-17. Since then
+T4.6's plan found that with Kinesis the late lines all arrive with the last day, so those runs
+would find nothing new. Dropping them is proposed (T4.6b): about $2.00, stopping at $3.00.
 
 EMR Serverless Flex runs the executors on spare capacity at about 60% off, the driver staying on
 standard, and may start them later: about 45% off a job at our sizing. Since T4.3c it is an option,
@@ -101,7 +104,7 @@ waits before failing it.
 
 Measured in T4.3b: a small job bills EMR's minimum, a minute of the driver and one executor (0.100
 vCPU-hours and 0.400 GB-hours, $0.006); the dev chain's seven jobs billed $0.18, against the $0.21
-the estimate gives T4.6's bulk run.
+the estimate gives T4.6d's bulk run.
 
 ## Actual cost per session
 | Date | Session | Duration | Services | Actual (USD) | Estimate (USD) | Notes |

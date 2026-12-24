@@ -66,7 +66,7 @@
    - Only the steps of one run can race to register it, and each writes the same record but
      for its time.
    - The register needs a local lake, as the load and the summary do. Anything else fails
-     closed until Phase 4 keeps it in S3 with conditional writes.
+     closed until Phase 4 keeps it in S3 with conditional writes (ADR-0064 does).
 7. **Tests:**
    - **Unit** (`tests/unit/test_chain_runs.py`, the CLI tests): each rule, nothing written on a
      refusal, one register per generator run, and the summary's refusal never connecting to
