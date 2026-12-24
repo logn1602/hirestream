@@ -83,7 +83,7 @@ flowchart LR
 | HRIS drop | Local files into `bronze/hris/` | Generator uploads daily files to S3 `bronze/hris/` |
 | Spark | `local[*]` | EMR Serverless |
 | Warehouse | Postgres container `warehouse-db` | Redshift Serverless via the Redshift Data API |
-| Orchestration | Airflow (docker compose) | Same Airflow; tasks call `hirestream cloud …` |
+| Orchestration | Airflow (docker compose) | `hirestream cloud pipeline` from the laptop: the same chain, each step a `hirestream cloud …` command (ADR-0064) |
 | Dashboards | Metabase on `warehouse-db` | Metabase stays local; Redshift is used for tuning via the Data API and Query Editor v2 screenshots |
 | Alerts | Console (+ optional Slack webhook) | SNS email |
 
@@ -181,6 +181,7 @@ hirestream load --target postgres [--tables ...]
 hirestream metrics check-ground-truth --run-id ...
 hirestream bench --target postgres --suite sql/tuning/suite.yaml --runs 5
 hirestream doctor [--databases]   # ADR-0044: Java, pins, shipped files, lake, Spark, databases
+hirestream cloud pipeline [--date YYYY-MM-DD] [--mode {incremental,bulk}] [--from STEP] [--flex] [--dry-run]   # the daily chain on AWS, billable; ADR-0064
 hirestream cloud {submit,upload,put-salt,load,bench}   # every billable action; deploy, destroy and the status check are make cloud-* and make aws-status (ADR-0059, ADR-0060)
 ```
 Every command logs a `run_id` and writes `ops` records. `hirestream cloud …` refuses to run unless `AWS_PROFILE` is set, and prints what it is about to do before doing it.
@@ -534,7 +535,7 @@ DAGs are thin wrappers over the CLI (`@task.bash` or BashOperator) with 2 retrie
 - `hirestream_backfill` (manual; ADR-0049): bulk mode over a date range, the same chain as `hirestream_daily`: the range ends at the run's logical date and starts at the lake's first day, since a bulk rebuild reads everything bronze holds (`make airflow-backfill`). **Must produce the same tables** as day-by-day incremental runs from the lake's first day to the last day bronze holds (tested at `tiny`: `make equality`, CI's `equality-tiny`).
 - `hirestream_live_tail` (manual; ADR-0052, ADR-0053): advances the simulation N days in real time (default one simulated day per wall-clock minute) to exercise streaming ingestion. It lands the lake's held-back days up to the simulated day of its logical date and triggers `hirestream_daily` for each one through Airflow's REST API, then, after the window's last day, for each later day its late lines arrive on (`make airflow-live-tail`).
 
-Image: the official Airflow image + JRE 17 + pinned pyspark + the project wheel. `HIRESTREAM_ENV` selects local or cloud behavior inside the CLI.
+Image: the official Airflow image + JRE 17 + pinned pyspark + the project wheel. The DAGs run the local mode; on AWS, `hirestream cloud pipeline` runs the chain from the laptop, since Airflow's containers have no AWS credentials (ADR-0064).
 
 ## 16. AWS infrastructure (CDK, Python)
 Every resource is tagged `project=hirestream`, `owner=logn1602`, `env=demo`. `RemovalPolicy.DESTROY` everywhere and `auto_delete_objects=True` on buckets, so `cdk destroy --all` leaves nothing behind (verify with the Resource Groups Tagging API). No context lookups. **No NAT gateways.**

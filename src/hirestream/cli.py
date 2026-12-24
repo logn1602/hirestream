@@ -660,17 +660,12 @@ def run_pipeline(
     only = f" step={step}" if step is not None else ""
     typer.echo(f"run_id={rid} date={when} as_of={_iso(pipeline.as_of(when))} mode={mode}{only}")
     try:
-        admitted = chain_runs.admit(root, rid, when, mode)
+        admitted = chain_runs.admit(chain_runs.LocalRegister.at(root), rid, when, mode)
     except chain_runs.RegisterError as exc:
         typer.echo(f"run pipeline: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     except chain_runs.RefusedError as exc:
-        typer.echo(
-            f"run pipeline: refused: {exc}. Nothing was written. The next run reads what has "
-            "changed; to publish sooner, run the latest day again under a new run id "
-            f"({chain_runs.RUNBOOK})",
-            err=True,
-        )
+        typer.echo(f"run pipeline: {chain_runs.refusal(exc)}", err=True)
         raise typer.Exit(code=1) from exc
     typer.echo(admitted.line())
     results = pipeline.run(
@@ -757,7 +752,7 @@ def run_summary(
         )
         raise typer.Exit(code=1)
     try:
-        chain_runs.verify(lake.paths.root, run_id, when)
+        chain_runs.verify(chain_runs.LocalRegister.at(lake.paths.root), run_id, when)
     except chain_runs.RegisterError as exc:
         typer.echo(f"run summary: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -890,12 +885,15 @@ def _execute(step: Step, env: Mapping[str, str]) -> tuple[int, float | None]:
 
 
 def _step_started(step: Step) -> None:
-    typer.echo(f"== {step.name}: {step.shown()}")
+    from hirestream import pipeline
+
+    typer.echo(pipeline.started(step))
 
 
 def _step_ended(result: StepResult) -> None:
-    outcome = "ok" if result.ok else f"failed (exit {result.exit_code})"
-    typer.echo(f"== {result.step.name}: {outcome} in {result.seconds:.1f} s")
+    from hirestream import pipeline
+
+    typer.echo(pipeline.ended(result))
 
 
 @app.command("load")

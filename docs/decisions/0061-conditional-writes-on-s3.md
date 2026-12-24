@@ -57,7 +57,8 @@ source on 2026-12-17 (HADOOP-19256):
    that honors the conditions and on one that ignores them, which fails three of the four.
 6. **The run register stays local until T4.6.** `chain_runs.py` writes plain files without Spark
    (ADR-0054) and refuses a lake that isn't local; nothing registers runs in S3 yet. T4.6 decides
-   where the register lives when the chain runs against the S3 lake, with these same conditions.
+   where the register lives when the chain runs against the S3 lake, with these same conditions
+   (ADR-0064: in the lake bucket, written from the laptop).
 
 ## Alternatives considered
 - **The JVM's AWS SDK S3 client** with `ifMatch` and `ifNoneMatch`: works on any Hadoop, but a

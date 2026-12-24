@@ -10,7 +10,14 @@ from pathlib import Path
 import pytest
 
 from hirestream import chain_runs
-from hirestream.chain_runs import Admission, ChainRun, RefusedAlert, RefusedError, RegisterError
+from hirestream.chain_runs import (
+    Admission,
+    ChainRun,
+    LocalRegister,
+    RefusedAlert,
+    RefusedError,
+    RegisterError,
+)
 
 D1, D2, D3 = date(2025, 3, 23), date(2025, 3, 24), date(2025, 3, 25)
 T0 = datetime(2026, 12, 6, 4, 0, tzinfo=UTC)
@@ -27,7 +34,7 @@ def lake(tmp_path: Path) -> Path:
 
 def admit(lake: Path, run_id: str, day: date, minute: int = 0) -> Admission:
     when = T0 + timedelta(minutes=minute)
-    return chain_runs.admit(f"file:{lake}", run_id, day, "incremental", now=when)
+    return chain_runs.admit(LocalRegister(lake), run_id, day, "incremental", now=when)
 
 
 def files(lake: Path) -> dict[str, str]:
@@ -55,7 +62,7 @@ def test_a_new_run_is_registered_once(lake: Path) -> None:
 def test_runs_go_on_day_after_day_and_again_on_the_latest_day(lake: Path) -> None:
     for minute, (run_id, day) in enumerate([("r1", D1), ("r2", D2), ("r2b", D2), ("r3", D3)]):
         assert admit(lake, run_id, day, minute).registered
-    found = chain_runs.registered(lake, "g1")
+    found = LocalRegister(lake).runs("g1")
     assert [(r.run_id, r.day) for r in found] == [("r1", D1), ("r2", D2), ("r2b", D2), ("r3", D3)]
 
 
@@ -106,14 +113,14 @@ def test_a_run_id_names_one_day(lake: Path) -> None:
 
 
 def test_verify_checks_without_registering(lake: Path) -> None:
-    chain_runs.verify(f"file:{lake}", "r1", D1)
+    chain_runs.verify(LocalRegister(lake), "r1", D1)
     assert sorted(files(lake)) == ["_runs/g1/manifest.json"]
     admit(lake, "r1", D1)
     admit(lake, "r2", D2, minute=1)
     with pytest.raises(RefusedError, match="isn't the latest run"):
-        chain_runs.verify(f"file:{lake}", "r1", D1)
+        chain_runs.verify(LocalRegister(lake), "r1", D1)
     with pytest.raises(RefusedError, match="is before"):
-        chain_runs.verify(f"file:{lake}", "r0", D1)
+        chain_runs.verify(LocalRegister(lake), "r0", D1)
 
 
 def test_each_generator_run_keeps_a_register_of_its_own(lake: Path) -> None:
@@ -130,20 +137,20 @@ def test_a_sibling_step_that_registers_first_keeps_its_record(
     lake: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Two steps of one run, admitted at once: the second finds the first's record in place."""
-    original = chain_runs.registered
+    original = LocalRegister.runs
     sibling = ChainRun("r1", D1, "incremental", T0 - timedelta(seconds=1))
     calls = []
 
-    def first_read_misses_the_sibling(found: Path, generator: str) -> list[ChainRun]:
+    def first_read_misses_the_sibling(self: LocalRegister, generator: str) -> list[ChainRun]:
         calls.append(generator)
         if len(calls) == 1:
-            path = chain_runs.folder(found, generator) / "r1.json"
+            path = self.folder(generator) / "r1.json"
             path.parent.mkdir(parents=True)
             path.write_text(json.dumps(sibling.to_json()))
             return []
-        return original(found, generator)
+        return original(self, generator)
 
-    monkeypatch.setattr(chain_runs, "registered", first_read_misses_the_sibling)
+    monkeypatch.setattr(LocalRegister, "runs", first_read_misses_the_sibling)
     admitted = admit(lake, "r1", D1)
     assert not admitted.registered and admitted.run == sibling
 
@@ -164,13 +171,14 @@ def test_the_register_needs_one_generator_run(
         (tmp_path / "_runs" / name).mkdir(parents=True)
         (tmp_path / "_runs" / name / "manifest.json").write_text("{}")
     with pytest.raises(RegisterError, match=message):
-        chain_runs.admit(f"file:{tmp_path}", "r1", D1, "incremental")
+        chain_runs.admit(LocalRegister(tmp_path), "r1", D1, "incremental")
     assert not (tmp_path / "state").exists()
 
 
-def test_the_register_needs_a_local_lake() -> None:
+def test_the_local_register_needs_a_local_lake(tmp_path: Path) -> None:
+    assert LocalRegister.at(f"file:{tmp_path}") == LocalRegister(tmp_path)
     with pytest.raises(RegisterError, match="needs a local lake, not s3a://bucket/lake"):
-        chain_runs.verify("s3a://bucket/lake", "r1", D1)
+        LocalRegister.at("s3a://bucket/lake")
 
 
 def test_a_refused_run_alerts_once_naming_why() -> None:

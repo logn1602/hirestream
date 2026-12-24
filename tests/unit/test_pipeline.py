@@ -295,3 +295,21 @@ def test_execute_runs_the_step_and_reaps_it(capfd: pytest.CaptureFixture[str]) -
     assert "pipeline" in capfd.readouterr().out
     bad, _ = pipeline.execute(Step("bad", ("run", "nonesuch"), spark=False), os.environ)
     assert bad == 2
+
+
+def test_ctrl_c_waits_for_the_step_to_finish_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `cloud submit` cancels its job run on Ctrl-C, which reaches it too: the chain must not
+    end before that is done."""
+    done = tmp_path / "cancelled"
+    script = f"import pathlib, time; time.sleep(0.5); pathlib.Path({str(done)!r}).touch()"
+    monkeypatch.setattr(Step, "command", lambda self: [sys.executable, "-c", script])
+
+    def ctrl_c() -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pipeline, "processes", ctrl_c)
+    with pytest.raises(KeyboardInterrupt):
+        pipeline.execute(Step("silver-ats", ()), os.environ)
+    assert done.exists()

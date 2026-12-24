@@ -543,7 +543,8 @@ RUN REFUSED daily-20250323-3e5def28 for 2025-03-23 (incremental): run daily-2025
   let an earlier run through brings back what the refusal prevents.
 - **"the chain's run register is kept per generator run, but … holds none"** (or two): the lake
   needs exactly one generator run in `_runs/`, as `run pipeline` without `--date` does.
-- **"needs a local lake":** the register is local for now; Phase 4 keeps it in S3.
+- **"needs a local lake":** `run pipeline` runs on a local lake. The lake in S3 has a register of
+  its own, which `cloud pipeline` keeps (The whole chain on AWS, below).
 
 ### End to end (T2.15; ADR-0037)
 `tests/e2e/test_pipeline.py` runs `generate backfill`, `run pipeline --mode bulk` and
@@ -1157,6 +1158,36 @@ start the next run only once the last one has finished.
   `gh run view <id> --attempt 1 --log` shows the first, which did the work.
 - **The job stopped at 50 minutes, or "ExpiredToken":** the role's session lasts an hour, and
   the jobs stop before it ends. Look at the stacks' state (`make aws-status`), then run it again.
+
+### The whole chain on AWS (T4.6; ADR-0064)
+`hirestream cloud pipeline` runs a day of the daily chain from the laptop, as `run pipeline` does
+locally: the ATS extract and the HRIS check against the local lake, `cloud upload` of what landed,
+silver, the gates and gold on EMR Serverless, then `cloud load` into Redshift, all under one run
+id. It bills EMR, Redshift and S3 requests, so it is approved first like the commands it runs
+(COST.md). The warehouse gate, the metrics views and the summary aren't on Redshift until T4.6c;
+the command says so.
+
+It needs what those commands need: `aws login --profile hirestream`, HirestreamLake,
+HirestreamCompute and HirestreamWarehouse deployed, the salt in SSM (`make cloud-salt`), the
+ats-db up, and a local lake with one generator run.
+
+```bash
+export AWS_PROFILE=hirestream HIRESTREAM_LAKE_ROOT=data/cloud-dev
+uv run --env-file .env hirestream cloud pipeline --mode bulk --dry-run   # the commands, no AWS call
+uv run --env-file .env hirestream cloud pipeline --mode bulk [--flex]
+```
+
+- **A step failed:** nothing after it ran. The last line gives the command that runs the rest,
+  `--run-id R --from <step>`: the steps before it aren't paid for twice. A Flex job that got no
+  executor goes on the same way, without `--flex`.
+- **Ctrl-C:** it waits for the running step, which cancels its EMR job or its Redshift statement,
+  then prints the same `--from`. A second Ctrl-C stops waiting; check for a job still running
+  (Jobs on EMR Serverless, below).
+- **"refused: run … isn't the latest run"**, or a day before the latest: the lake bucket's
+  register, `state/chain_runs/<generator run>/`, holds a later run (A refused run, above).
+- **"holds generator run A, and the local lake B":** the bucket was filled from another lake.
+  Destroy HirestreamLake and deploy it again, or point `HIRESTREAM_LAKE_ROOT` at A's lake.
+- **"HirestreamWarehouse is not deployed":** all three stacks are checked before the first step.
 
 ### Jobs on EMR Serverless (T4.3; ADR-0060)
 Keep the laptop on power with the lid open for the whole session. `cloud submit` waits for each

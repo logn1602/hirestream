@@ -50,8 +50,8 @@ def test_a_refused_runs_summary_publishes_nothing_and_alerts_once(
     the run wrote, so nothing connects to it."""
     (lake / "_runs" / "g1").mkdir(parents=True)
     (lake / "_runs" / "g1" / "manifest.json").write_text("{}")
-    chain_runs.admit(f"file:{lake}", "r1", date(2025, 3, 31), "incremental")
-    chain_runs.admit(f"file:{lake}", "r2", date(2025, 4, 1), "incremental")
+    chain_runs.admit(chain_runs.LocalRegister(lake), "r1", date(2025, 3, 31), "incremental")
+    chain_runs.admit(chain_runs.LocalRegister(lake), "r2", date(2025, 4, 1), "incremental")
     monkeypatch.setenv("HIRESTREAM_WAREHOUSE_DSN", "dbname=unused")
     monkeypatch.delenv("HIRESTREAM_SLACK_WEBHOOK", raising=False)
 
