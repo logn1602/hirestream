@@ -199,6 +199,19 @@
   blocking: false
   description: at most 5% of the run's lines were copies of an event (a warning above 3%)
 
+# --- bronze: what Firehose couldn't deliver -----------------------------------------------------
+- id: S-FH-01
+  layer: silver
+  table: state.firehose_errors
+  type: cross_source
+  params:
+    # Only the cloud lake has the prefix (ADR-0003 G3). An object stays until someone deals with
+    # it, and fails every run until then: its records are in no table.
+    sql: SELECT source, key, bytes FROM state_firehose_errors
+  severity: error
+  blocking: false
+  description: Firehose left nothing under bronze/_firehose_errors/
+
 # --- silver: ATS --------------------------------------------------------------------------------
 - id: S-ATS-01
   layer: silver

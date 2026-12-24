@@ -466,6 +466,7 @@ Checks are declared in `config/dq/checks.yaml`:
 | S-SCH-06 | Late burst: of the lines that arrived on the logical date over 24 h after they were sent, at most half of any 6-hour window of sends, counted from 5 such lines (ADR-0056) | warn / no |
 | S-JB-06 | Daily volume anomaly: warn at z > 3, fail at z > 4 | error / no |
 | S-JB-07 | Observed duplicate rate: warn > 3%, fail > 5% | error / no |
+| S-FH-01 | Nothing under `bronze/_firehose_errors/` (cloud only; ADR-0003 G3, ADR-0065) | error / no |
 | S-ATS-01 | Primary key unique per table | error / yes |
 | S-ATS-02 | FK integrity (applications → candidates and requisitions; offers → applications) | error / yes |
 | S-ATS-03 | Stage transitions allowed by the state machine | error / yes |

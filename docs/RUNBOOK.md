@@ -1527,6 +1527,19 @@ At most 5% of the run's job board lines were copies of an event (alerts above 5%
 - **Do:** compare the day's events with the same weekday; look for a burst of copies of the same
   `event_id`s in bronze.
 
+### S-FH-01
+Firehose left nothing under `bronze/_firehose_errors/` (alerts, doesn't block). Only the lake in S3
+has that prefix, so it always passes locally.
+- **Means:** each object holds records that Firehose read from Kinesis and couldn't process, so they
+  are in no table. The sample names the source, the object and its size. Each line gives an error
+  code and the record, base64, in `rawData`. Records that S3 itself refused aren't here: Firehose
+  keeps retrying those, and `cloud live-tail` times out waiting for them.
+- **Usual causes:** a change to the Firehose's processing in `infra/stacks/streaming.py`.
+- **Do:** read the error in the Firehose's log group first (it is kept a week); the bucket lets only
+  the pipeline's roles read bronze. Fix the stack, then land the lake again, or accept the loss: the
+  ground-truth check says how much it was. The alert repeats every run while the object is there; it
+  goes with the lake, or after 30 days.
+
 ### S-ATS-01
 One row per primary key in each ATS silver table (blocking): `req_id`, `candidate_id`,
 `application_id`, `offer_id`, `change_id`.

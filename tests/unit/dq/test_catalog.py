@@ -99,7 +99,7 @@ def _spec_catalog() -> dict[str, tuple[str, bool]]:
 
 def test_severity_and_blocking_are_specs() -> None:
     spec = _spec_catalog()
-    assert len(spec) == 35  # S-JB-03 is reserved, not listed
+    assert len(spec) == 36  # S-JB-03 is reserved, not listed
     for check in CATALOG:
         assert (check.severity, check.blocking) == spec[check.id], check.id
 
@@ -595,6 +595,13 @@ def test_s_ats_04_fails_on_a_watermark_moving_back(lake: Lake) -> None:
     assert judge(lake, spec) == ("fail", 2.0)
     extract(lake, at(4), "full", {"applications": (4, at(1)), "application_stage_changes": (4, 50)})
     assert judge(lake, spec) == ("fail", 2.0)  # a new baseline starts over, but history stays
+
+
+def test_s_fh_01_fails_while_an_undelivered_object_is_there(lake: Lake) -> None:
+    spec = catalog("S-FH-01")
+    assert judge(lake, spec) == ("pass", 0.0)
+    lake.write_new_text("bronze/_firehose_errors/scheduling/processing-failed/x", "{}")
+    assert judge(lake, spec) == ("fail", 1.0) and not spec.blocking
 
 
 def _snapshot(day: date, employees: Sequence[str], status: str = "active") -> Rows:
