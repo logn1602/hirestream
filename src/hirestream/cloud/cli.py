@@ -1,6 +1,7 @@
-"""`hirestream cloud`: the pipeline's jobs on AWS (SPEC §5.3, ADR-0060, ADR-0062).
+"""`hirestream cloud`: the pipeline's jobs on AWS (SPEC §5.3, ADR-0060, ADR-0062, ADR-0064).
 
-`submit` runs silver, gold or a gate on EMR Serverless, `upload` copies a local lake's landed
+`pipeline` runs the daily chain, each step through the commands that follow. `submit` runs
+silver, gold or a gate on EMR Serverless, `upload` copies a local lake's landed
 files (or its live gold) into the lake bucket, `load` loads gold into Redshift Serverless, and
 `put-salt` puts the PII salt into SSM Parameter Store. Each one bills or writes to the account,
 so this repository's rules have each one approved before it runs (CLAUDE.md), and each prints
@@ -14,9 +15,9 @@ import dataclasses
 import re
 import secrets
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, NoReturn
+from typing import TYPE_CHECKING, Annotated, Any, NoReturn, cast
 
 import typer
 
@@ -26,6 +27,7 @@ from hirestream.jobs import HASHED_SOURCES, SILVER_MODES, SILVER_SOURCES, iso, p
 if TYPE_CHECKING:
     import boto3
 
+    from hirestream import pipeline
     from hirestream.cloud.aws import Deployment
     from hirestream.config import EmrConfig, PipelineConfig
 
@@ -333,11 +335,7 @@ def load(
         raise typer.BadParameter(str(exc), param_hint="--tables") from exc
     started = datetime.now(UTC)
     rid = run_id or f"{started:%Y%m%dT%H%M%SZ}-load-{secrets.token_hex(2)}"
-    if not RUN_ID.fullmatch(rid):  # it names the manifests' folder and goes into SQL literals
-        raise typer.BadParameter(
-            "letters, digits, '.', '_', ':' and '-', starting with a letter or digit",
-            param_hint="--run-id",
-        )
+    _check_run_id(rid)
     try:
         session = aws.session()
         found = aws.resolve_warehouse(
@@ -380,6 +378,145 @@ def load(
         typer.echo(loads.describe(t))
 
 
+@cloud_app.command("pipeline")
+def cloud_pipeline(
+    day: Annotated[
+        str | None,
+        typer.Option(
+            "--date",
+            help="The day to run for, YYYY-MM-DD: the gates' logical date. Default: the last "
+            "day of the local lake's generator run.",
+        ),
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option(
+            help="incremental: what is new since the last run; bulk: rebuild everything, for a "
+            "freshly backfilled lake's first run."
+        ),
+    ] = "incremental",
+    run_id: Annotated[
+        str | None, typer.Option(help="Every step's run id. Default: <UTC time>-pipeline-<4 hex>.")
+    ] = None,
+    from_step: Annotated[
+        str | None,
+        typer.Option(
+            "--from",
+            help="Start at this step: the rest of a run that stopped there. Needs --run-id.",
+        ),
+    ] = None,
+    flex: Flex = False,
+    dry_run: Annotated[
+        bool, typer.Option(help="Print the run's commands and stop: no AWS call, nothing written.")
+    ] = False,
+) -> None:
+    """Run the daily chain on AWS from this laptop (ADR-0064), each step in a process of its own:
+    the ATS extract and the HRIS check against the local lake, the upload of what landed, silver,
+    the gates and gold on EMR Serverless, then the load into Redshift. Stops at the first step
+    that fails. Refuses, before anything is written, what the run register in the lake bucket
+    refuses (ADR-0054). Bills EMR, Redshift and S3 requests (docs/COST.md). Needs the ats-db and
+    all of a session's stacks but Streaming (`uv run --env-file .env`)."""
+    import os
+
+    from hirestream import chain_runs, pipeline
+    from hirestream.cloud import aws, chain
+    from hirestream.cloud.register import S3Register
+    from hirestream.config import PipelineConfigError, load_pipeline_config
+
+    if mode not in pipeline.MODES:
+        raise typer.BadParameter(f"choose from {', '.join(pipeline.MODES)}", param_hint="--mode")
+    if from_step is not None and run_id is None:
+        raise typer.BadParameter(
+            "the rest of a run needs its id: the gates judge the silver runs that share it",
+            param_hint="--run-id",
+        )
+    if run_id is not None:
+        _check_run_id(run_id)
+    try:
+        # The lake the sources land in, whatever HIRESTREAM_ENV says; S3's comes from the stacks.
+        root = load_pipeline_config("local").lake_paths().root
+    except PipelineConfigError as exc:
+        raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
+    try:
+        local = chain_runs.LocalRegister.at(root)
+        when = pipeline.window_end(local.lake) if day is None else date.fromisoformat(day)
+        landed = local.generator_run()
+    except chain_runs.RegisterError as exc:
+        _fail(f"cloud pipeline: {exc}")
+    except pipeline.PipelineError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--date") from exc
+    except ValueError as exc:
+        raise typer.BadParameter(f"not a YYYY-MM-DD date: {day!r}", param_hint="--date") from exc
+    started = datetime.now(UTC)
+    rid = run_id or f"{started:%Y%m%dT%H%M%SZ}-pipeline-{secrets.token_hex(2)}"
+    steps = chain.steps(when, cast("pipeline.Mode", mode), rid, local.lake, flex=flex)
+    if from_step is not None:
+        try:
+            steps = chain.resume(steps, from_step)
+        except pipeline.PipelineError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--from") from exc
+    typer.echo(
+        f"cloud pipeline: run_id={rid} date={when} as_of={iso(pipeline.as_of(when))} mode={mode} "
+        f"from {local.lake}, generator run {landed}"
+    )
+    for step in steps:
+        typer.echo(f"  {step.name}: {step.shown()}")
+    typer.echo(f"  not on Redshift yet: {', '.join((*chain.NOT_YET, 'summary'))}")
+    if dry_run:
+        return
+    session, deployment = _connect()
+    try:  # now, not after EMR has billed for a chain whose load has nowhere to go
+        warehouse = aws.resolve_warehouse(
+            session.client("cloudformation"), session.client("redshift-serverless")
+        )
+    except aws.CloudError as exc:
+        _fail(f"cloud pipeline: {exc}")
+    typer.echo(
+        f"into s3://{deployment.lake_bucket}, application {deployment.application_id}, "
+        f"workgroup {warehouse.workgroup}"
+    )
+    register = S3Register(session.client("s3"), deployment.lake_bucket, landed)
+    try:
+        admitted = chain_runs.admit(register, rid, when, mode)
+    except chain_runs.RegisterError as exc:
+        _fail(f"cloud pipeline: {exc}")
+    except chain_runs.RefusedError as exc:
+        _fail(f"cloud pipeline: {chain_runs.refusal(exc)}")
+    typer.echo(admitted.line())
+    on = steps[0].name  # the step running, or the last to start
+
+    def on_start(step: pipeline.Step) -> None:
+        nonlocal on
+        on = step.name
+        typer.echo(pipeline.started(step))
+
+    options = f"--date {when} --mode {mode} --run-id {rid}{' --flex' if flex else ''}"
+    rest = f"hirestream cloud pipeline {options} --from"
+    environ = {
+        **os.environ,
+        "HIRESTREAM_ENV": "local",  # the extract and the check read and write the local lake
+        "HIRESTREAM_LAKE_ROOT": str(local.lake),
+    }
+    try:
+        results = pipeline.run(
+            steps,
+            environ,
+            execute=pipeline.execute,
+            on_start=on_start,
+            on_end=lambda result: typer.echo(pipeline.ended(result)),
+        )
+    except KeyboardInterrupt:
+        typer.echo(f"cloud pipeline: interrupted in {on}. `{rest} {on}` runs the rest", err=True)
+        raise typer.Exit(code=130) from None
+    typer.echo("")
+    for line in pipeline.table(results):
+        typer.echo(line)
+    if not results[-1].ok:
+        skipped = [step.name for step in steps[len(results) :]]
+        after = f"; not run: {', '.join(skipped)}" if skipped else ""
+        _fail(f"cloud pipeline: {on} failed{after}. Once it is fixed, `{rest} {on}` runs the rest")
+
+
 @cloud_app.command("put-salt")
 def put_salt(
     replace: Annotated[
@@ -402,6 +539,15 @@ def put_salt(
     except aws.CloudError as exc:
         _fail(f"cloud put-salt: {exc}")
     typer.echo(f"cloud put-salt: {salt.PARAMETER} {outcome} (salt fingerprint {key.fingerprint})")
+
+
+def _check_run_id(run_id: str) -> None:
+    """A run id names keys (the load's manifests, the run's register) and goes into SQL."""
+    if not RUN_ID.fullmatch(run_id):
+        raise typer.BadParameter(
+            "letters, digits, '.', '_', ':' and '-', starting with a letter or digit",
+            param_hint="--run-id",
+        )
 
 
 def _lake_bucket() -> tuple[boto3.Session, str]:
