@@ -1075,8 +1075,8 @@ Metabase's HireStream WBR and Pipeline Health dashboards, built over the `metric
 
 ## Cloud
 Every command here bills or writes to the AWS account. Approve it before it runs, against what it
-creates or runs, the expected cost (COST.md) and how it stops. After a session, `make
-cloud-destroy`, then `make aws-status`.
+creates or runs, the expected cost (COST.md) and how it stops. After a session,
+`make cloud-destroy`, then `make aws-status`.
 
 ### Deploy and destroy (T4.5; ADR-0063)
 A session's stacks go up and come down the same way from the laptop and from GitHub: GitHub's
