@@ -170,6 +170,9 @@ The **HireStream WBR** dashboard in Metabase (SPEC §13.1, §14; ADR-0036), buil
   the quarantine and duplicate rates as their checks last measured them, the quarantine rate by
   reason for each of the 14 newest days (its latest run), and the warehouse loads. The
   screenshot predates the run cards (T3.2d).
+- **On Redshift** the same views answer in Query Editor v2 (T4.6d): the four runs of the cloud demo
+  (`docs/img/aws/redshift_pipeline_runs.jpeg`), their gates (`redshift_dq_gates.jpeg`) and M01's
+  time to hire by channel (`redshift_time_to_hire.jpeg`).
 
 ## Ground-truth verification
 `uv run --env-file .env hirestream metrics check-ground-truth [--run-id <generator run>]` checks

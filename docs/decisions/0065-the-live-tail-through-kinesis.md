@@ -88,8 +88,9 @@
 - **Arrival times on S3 are real ones** (ADR-0003 G13): S-SCH-05, S-SCH-06 and S-JB-05 compare them
   with simulated days, so in the cloud they pass whatever happens. They stay useful locally, where
   the drills test them.
-- Tested with moto's Kinesis and S3 and a scripted CloudWatch, at tiny. T4.6d is the first time
-  real Firehose timing meets it.
+- Tested with moto's Kinesis and S3 and a scripted CloudWatch, at tiny. T4.6d was the first time
+  real Firehose timing met it: three dev days, each delivered in full 339 to 371 s after the tail
+  started, well inside the 20 minutes it waits.
 
 ## References
 - [Amazon Data Firehose: custom S3 prefixes](https://docs.aws.amazon.com/firehose/latest/dev/s3-prefixes.html)
