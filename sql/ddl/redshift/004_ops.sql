@@ -35,8 +35,9 @@ CREATE TABLE IF NOT EXISTS ops.load_audit (
     PRIMARY KEY (run_id, table_name, started_at)
 );
 
--- Every DQ result the lake recorded (SPEC §12.1, ADR-0030), as in Postgres; loaded with the
--- warehouse gate (T4.6).
+-- Every DQ result the lake recorded (SPEC §12.1, ADR-0030), as in Postgres. COPY fills it by
+-- position from one Parquet file (ADR-0066), so its columns' order is redshift_load's
+-- DQ_TABLE_COLUMNS. A sample is cut to what varchar(65535) holds; the lake keeps it whole.
 CREATE TABLE IF NOT EXISTS ops.dq_results (
     run_id varchar(256) NOT NULL,
     layer varchar(256) NOT NULL,

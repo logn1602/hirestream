@@ -1,6 +1,6 @@
--- Each pipeline run's summary on Redshift (SPEC §11, §15; ADR-0048, ADR-0062), as in Postgres,
--- published by `run summary` with the warehouse gate (T4.6). A run publishes once per attempt: a
--- cleared run replaces its rows.
+-- Each pipeline run's summary on Redshift (SPEC §11, §15; ADR-0048, ADR-0066), as in Postgres,
+-- published by `cloud summary`, which `cloud pipeline` ends with. A run publishes once per
+-- attempt: a run continued or run again replaces its rows.
 
 -- One row per run: how it ended, the step that stopped it, and its gates' latest results.
 CREATE TABLE IF NOT EXISTS ops.pipeline_runs (

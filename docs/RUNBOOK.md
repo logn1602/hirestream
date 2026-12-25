@@ -1159,13 +1159,13 @@ start the next run only once the last one has finished.
 - **The job stopped at 50 minutes, or "ExpiredToken":** the role's session lasts an hour, and
   the jobs stop before it ends. Look at the stacks' state (`make aws-status`), then run it again.
 
-### The whole chain on AWS (T4.6; ADR-0064)
+### The whole chain on AWS (T4.6; ADR-0064, ADR-0066)
 `hirestream cloud pipeline` runs a day of the daily chain from the laptop, as `run pipeline` does
 locally: the ATS extract and the HRIS check against the local lake, `cloud upload` of what landed,
-silver, the gates and gold on EMR Serverless, then `cloud load` into Redshift, all under one run
-id. It bills EMR, Redshift and S3 requests, so it is approved first like the commands it runs
-(COST.md). The warehouse gate, the metrics views and the summary aren't on Redshift until T4.6c;
-the command says so.
+silver, the gates and gold on EMR Serverless, then `cloud load`, the warehouse gate and the metrics
+views on Redshift, all under one run id. It ends by publishing the run's summary into Redshift,
+whether the chain succeeded or not. It bills EMR, Redshift and S3 requests, so it is approved first
+like the commands it runs (COST.md).
 
 It needs what those commands need: `aws login --profile hirestream`, HirestreamLake,
 HirestreamCompute and HirestreamWarehouse deployed, the salt in SSM (`make cloud-salt`), the
@@ -1177,12 +1177,15 @@ uv run --env-file .env hirestream cloud pipeline --mode bulk --dry-run   # the c
 uv run --env-file .env hirestream cloud pipeline --mode bulk [--flex]
 ```
 
-- **A step failed:** nothing after it ran. The last line gives the command that runs the rest,
-  `--run-id R --from <step>`: the steps before it aren't paid for twice. A Flex job that got no
+- **A step failed:** nothing after it ran but the summary, which alerts (A failed run, above). The
+  last line gives the command that runs the rest, `--run-id R --from <step>`: the steps before it
+  aren't paid for twice, and the summary it ends with covers the whole run. A Flex job that got no
   executor goes on the same way, without `--flex`.
 - **Ctrl-C:** it waits for the running step, which cancels its EMR job or its Redshift statement,
-  then prints the same `--from`. A second Ctrl-C stops waiting; check for a job still running
-  (Jobs on EMR Serverless, below).
+  then prints the same `--from`. No summary is published. A second Ctrl-C stops waiting; check for a
+  job still running (Jobs on EMR Serverless, below).
+- **"the run's summary wasn't published":** the line gives the `hirestream cloud summary …` command
+  that publishes it, once what stopped it is fixed (a lost sign-in, the usage limit).
 - **"refused: run … isn't the latest run"**, or a day before the latest: the lake bucket's
   register, `state/chain_runs/<generator run>/`, holds a later run (A refused run, above).
 - **"holds generator run A, and the local lake B":** the bucket was filled from another lake.
@@ -1362,7 +1365,8 @@ It prints the bucket, the workgroup, the database and the run id first, then for
 `<table>: merged, N rows (version …) · verified`, `fct_jobboard_event: N dates loaded, N dropped,
 …`, or `unchanged` when the warehouse already holds those files. Every load applies
 `sql/ddl/redshift/` first; each statement is idempotent. `--full` replaces every table from its
-Parquet, whatever the warehouse holds: the way back after a mismatch. Look at the result in Query
+Parquet, whatever the warehouse holds: the way back after a mismatch. It ends by copying the DQ
+attempts the lake recorded and Redshift lacks (ADR-0066). Look at the result in Query
 Editor v2 (workgroup `hirestream`, database `hirestream`, signed in with the admin secret):
 `SELECT * FROM ops.load_audit ORDER BY started_at DESC`.
 
@@ -1402,6 +1406,33 @@ without a recovery window; `infra/sweep-secrets.sh` deletes it if one is still l
 `aws-status` describes a VPC endpoint, subnet, VPC or security group that the tagging index still
 lists after the destroy, and skips those EC2 no longer has: the index kept the warehouse's
 endpoint for more than an hour in T4.4b.
+
+### The warehouse after the load, on Redshift (T4.6c; ADR-0066)
+`cloud pipeline` runs all of this but the ground-truth check. By hand, each command bills a few
+RPU-seconds, a minute at least when the workgroup was idle, and the gate an EMR job as well:
+
+```bash
+export AWS_PROFILE=hirestream HIRESTREAM_LAKE_ROOT=data/cloud-dev
+uv run hirestream cloud submit dq --layer warehouse --as-of "$AS_OF" --run-id cloud-1   # X-04
+uv run hirestream cloud metrics refresh
+uv run hirestream cloud metrics check-ground-truth
+uv run hirestream cloud summary --date D --run-id R --states '{"load": "success", ...}'
+```
+
+- **The gate** counts Redshift's ten gold tables from the laptop, sends the counts with the job, and
+  copies the DQ results into `ops.dq_results` when the job ends, passed or blocked. **"cannot count
+  the warehouse's tables":** no job was started. **"the results stay in the lake, not copied to the
+  warehouse":** the gate ran, and the step still fails; the next `cloud load` or `cloud summary`
+  copies them.
+- **`metrics refresh`** replaces the views in one transaction: if it fails, the old ones are there.
+- **`check-ground-truth`** reads `ground_truth.json` from the local lake. After a held-back
+  backfill there is none until the last day has landed.
+- **The summary** records a step the states don't name as `not_run`, except the steps before the
+  first one named: those keep the state last published for the run, or count as succeeded.
+  **"refused: run … isn't the latest run":** nothing is published; Redshift keeps what that run
+  published when it was the latest.
+- **Look at them** in Query Editor v2 (as after a load, above): `SELECT * FROM ops.pipeline_runs`,
+  `SELECT * FROM metrics.m11_dq_results`.
 
 ## DQ alerts
 `hirestream dq run` checks one gate's checks from `config/dq/checks.yaml` against the live tables

@@ -33,10 +33,10 @@
    | upload | none | `cloud upload` of what landed |
    | silver, the silver and gold gates, gold | local Spark | `cloud submit` |
    | load | `load --target postgres` | `cloud load` |
-   | warehouse gate, metrics views, summary | Postgres | not yet: T4.6c |
+   | warehouse gate, metrics views, summary | Postgres | on Redshift since T4.6c (ADR-0066); left out until then, and the command said so |
 
    A step with no cloud command is an error, so a step added to the local chain can't quietly run
-   on the laptop. The command prints which steps it leaves out.
+   on the laptop.
 3. **Everything is found before anything bills:** the stacks' outputs, the warehouse and its
    secret, then the register. A chain whose load has nowhere to go never starts EMR.
 4. **The register moves behind an interface** (`chain_runs.Register`): the rules and the record

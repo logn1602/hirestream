@@ -34,7 +34,8 @@ Decided in ADR-0030; how to run a gate and what each alert means is in RUNBOOK, 
 - **The checks of a run** (S-SCH-02, S-JB-02, S-JB-07, S-HR-05, X-01) judge the silver runs
   whose run id is the gate's, so a pipeline run gives every step one id.
 - **Tables a run is handed** (ADR-0033): `warehouse.counts`, which `dq run --layer warehouse`
-  counts in Postgres, since Spark code can't reach it.
+  counts in Postgres, since Spark code can't reach it. On AWS the laptop counts Redshift and the
+  EMR job's spec carries the counts (ADR-0066).
 - **Results** go to `ops/dq_results/<run_id>/<layer>/<attempt>/` (SPEC §12.1's columns), then
   the record `state/dq_runs/<run_id>/<layer>/<attempt>.json` marks them complete. A retried gate
   writes a new attempt; nothing is overwritten. Each load copies the attempts the warehouse

@@ -6,8 +6,8 @@ a held-back lake's next day through Kinesis for it to run. `submit` runs silver,
 EMR Serverless, and `upload` copies a local lake's landed files (or its live gold) into the lake
 bucket. On Redshift Serverless, `load` loads gold, `metrics` replaces the views and checks the
 warehouse against the ground truth, and `summary` publishes a run's summary. `put-salt` puts the
-PII salt into SSM Parameter Store. Each one bills or writes to the account, so this repository's
-rules have each one approved before it runs (CLAUDE.md), and each prints what it will do first.
+PII salt into SSM Parameter Store. Each one bills or writes to the account, so each is approved
+before it runs (SPEC §16's cost rules), and each prints what it will do first.
 boto3 is imported inside the commands, so the rest of the CLI doesn't pay for it.
 """
 

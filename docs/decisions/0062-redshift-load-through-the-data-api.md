@@ -93,7 +93,7 @@ What the AWS docs say, read on 2026-12-18:
    for deletion as left behind.
 10. **Scope:** T4.4 loads gold, `ops.load_state` and `ops.load_audit`. The DDL has
     `ops.dq_results` and the run summary's tables; loading them, the metrics views and the
-    warehouse gate on Redshift are T4.6's.
+    warehouse gate on Redshift came in T4.6c (ADR-0066).
 
 ## Alternatives considered
 - **IAM sign-in to the database.** The `IAM:<user>` user would need the admin to grant it every
