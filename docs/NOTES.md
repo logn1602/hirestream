@@ -343,7 +343,7 @@ Entry template:
   - **The sample is small:** at dev those buckets hold about 250 and 340 offers, a standard error
     of about 3 points.
   - **Speed-ups made it worse:** they emptied the > 60 bucket to 1–3 offers.
-- **Fix:** no tuning. ADR-0016 §4 explains the dev miss (Shubh's call). The pipeline gets a
+- **Fix:** no tuning. ADR-0016 §4 explains the dev miss. The pipeline gets a
   realistic tail so full has enough slow offers, and T1.11 checks it there.
 - **Lesson:** before tuning toward a check, work out whether the sample can pass it. A check that
   fails half the time on correct data is measuring noise.
@@ -396,7 +396,7 @@ Entry template:
   WSL, so the socket file existed with nothing behind it. Docker Desktop showed a dialog offering
   to restart it.
 - **Fix:**
-  - Shubh clicked "Restart the WSL integration", and `_ping` answered `OK`.
+  - I clicked "Restart the WSL integration", and `_ping` answered `OK`.
   - The shell had also cached the Windows `docker` shim, so `hash -r` was needed.
 - **Lesson:** "can't connect" with the engine up means the bridge, not the daemon. The reason was
   one grep away in the backend log (now in the RUNBOOK).
@@ -963,7 +963,7 @@ Entry template:
     export, but in the same month, so M09 doesn't see them.
 - **Not fixed here:** each case is structural (what snapshots can show, SPEC's first-match
   order) or the generator's, so reconciling them changes the ground truth or the generator.
-  Shubh chose both for T2.18: ground truth v5 lists each transfer or promotion a snapshot may
+  We chose both for T2.18: ground truth v5 lists each transfer or promotion a snapshot may
   not show, with its reason, and the check allows gold to be short by those and no more; and
   accepting an offer withdraws the candidate's other applications. The double acceptance stays
   off that list: the generator should never make one.
@@ -1008,7 +1008,7 @@ Entry template:
   `late_burst` at dev, which may be what tipped it; I didn't run the commit before it to see.
 - **Fix:** `make drills` collects the drills and runs each in a pytest process of its own, then
   fails if any failed; inside a drill the steps still share one session, as in `make equality`.
-  No heap raised (CLAUDE.md). Both passed at dev in 1,748 s (874 s and 872 s), and at tiny in 562 s.
+  No heap raised. Both passed at dev in 1,748 s (874 s and 872 s), and at tiny in 562 s.
 - **Lesson:** a test that shares a JVM across cases inherits the cases before it. Isolate by the
   unit that has to fit, here a drill, and run a target whole at the largest preset it claims
   before quoting its time.
@@ -1035,7 +1035,7 @@ Entry template:
   - CloudFormation can't delete a started application, and the application auto-stops only
     after 15 idle minutes. The tagging index then keeps a TERMINATED application and its job runs
     listed for a while.
-- **Fix:** `boto3[crt]` as a main dependency (Shubh's call), and a session that resolves its
+- **Fix:** `boto3[crt]` as a main dependency, and a session that resolves its
   credentials as it is made. Jobs start with one executor. A client token per submit, since the
   old one, the entry script's hash, would have handed back the refused run on a resubmit. Submit
   reads an ended run again until EMR reports its usage. `make cloud-destroy` stops the application
@@ -1063,7 +1063,7 @@ Entry template:
   its 15 idle minutes, and the last three jobs started cold.
 - **Fix:** nothing in the code. Nothing billed while the laptop slept: a stopped application costs
   nothing, and the jobs had ended. The RUNBOOK now asks for power and an open lid for a whole
-  session, and says to sign in again if the session expires. Once Shubh was back, plugged in and
+  session, and says to sign in again if the session expires. Once the laptop was plugged in and
   signed in again, the rest of the session ran (one rebuild, the teardown) and `aws-status` was
   clean.
 - **Lesson:** a session's limits include the laptop's. Read EMR's timestamps rather than the

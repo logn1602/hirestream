@@ -22,7 +22,7 @@
 - **The upload would send the day twice:** `cloud upload` copies the local lake's bronze, stream
   parts included, and refuses an object that changed. The tail changes the run's manifest with
   every day it lands.
-- **Shubh's calls (2026-12-24):** a separate arrival-time setting for stream silver's listing, the
+- **Decided (2026-12-24):** a separate arrival-time setting for stream silver's listing, the
   as-of by default; no drain-day runs, since every late line of the window's end is sent with the
   last day and arrives with it.
 

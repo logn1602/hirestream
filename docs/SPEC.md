@@ -2,7 +2,7 @@
 
 Version 1.0 · Owner: Shubh Dave (GitHub `logn1602`) · Status: approved for build
 
-> Read together with `CLAUDE.md` (how to work) and `docs/PROGRESS.md` (what's next). Tasks reference sections as §N. Numbers for the simulation live in `config/generator/base.yaml`, not in this document or in code.
+> Read together with `docs/PROGRESS.md` (what's next). Tasks reference sections as §N. Numbers for the simulation live in `config/generator/base.yaml`, not in this document or in code.
 
 ---
 
@@ -17,7 +17,7 @@ HireStream simulates the recruiting and internal-mobility systems of **Halcyon**
 4. A WBR dashboard (6-week + 12-month views) and a pipeline-health dashboard.
 5. AWS deployment through CDK (Kinesis, Firehose, S3, EMR Serverless, Redshift Serverless), manual deploy/destroy workflows via GitHub OIDC, and a logged cost per run.
 6. `TUNING.md` with at least four measured experiments; `COE-001` with implemented action items.
-7. Docs: README, DESIGN (alternatives considered), DATA_MODEL (ERD), METRICS, DQ, RUNBOOK, COST, NOTES, TALKING_POINTS.
+7. Docs: README, DESIGN (alternatives considered), DATA_MODEL (ERD), METRICS, DQ, RUNBOOK, COST, NOTES.
 
 ### 0.2 Target-role mapping
 | Data engineer responsibility | Where HireStream covers it |
@@ -108,7 +108,6 @@ Verified in T0.4; the Spark, Java, and Python pins are decided in ADR-0002. Othe
 ## 4. Repository layout
 ```
 hirestream/
-├── CLAUDE.md
 ├── README.md
 ├── LICENSE                        # MIT
 ├── pyproject.toml / uv.lock
@@ -116,7 +115,6 @@ hirestream/
 ├── Makefile
 ├── .pre-commit-config.yaml
 ├── .env.example
-├── .claude/                       # settings.json, commands/
 ├── .github/                       # workflows/, pull_request_template.md
 ├── config/
 │   ├── generator/base.yaml        # presets included
@@ -145,7 +143,7 @@ hirestream/
 ├── docker/docker-compose.yml
 ├── infra/                         # CDK app: app.py, stacks/
 ├── docs/                          # SPEC, PROGRESS, DESIGN, DATA_MODEL, METRICS, DQ, TUNING,
-│                                  # COST, RUNBOOK, NOTES, TALKING_POINTS, decisions/, coe/, img/
+│                                  # COST, RUNBOOK, NOTES, decisions/, coe/, img/
 └── tests/{unit,integration,e2e,fixtures}/
 ```
 
@@ -559,7 +557,7 @@ Cost rules: every billable action goes through `hirestream cloud …` or `make c
 - `ci.yml` (pull requests and pushes to main): `lint` (ruff check, ruff format --check, mypy); `test` (pytest `-m "not slow and not e2e"` with coverage on Java 17; ADR-0037); `e2e-tiny` (generator tiny → full local pipeline against a Postgres service container → DQ → ground-truth checks; budget ≤ 10 min); `secrets` (gitleaks); `infra` (`cdk synth`, from Phase 4).
 - `equality.yml` (ADR-0050): `equality-tiny`, bulk against day by day at `tiny` (§15), on a push to main that changes what builds the lake, nightly and on `workflow_dispatch`; never on a pull request, and not a required check.
 - `drills.yml` (ADR-0057): `drills-tiny`, the incident drills at `tiny` (§19), on a push to main that changes what they run or read, nightly and on `workflow_dispatch`; never on a pull request, and not a required check.
-- `deploy.yml` and `destroy.yml` (ADR-0063): `workflow_dispatch` only; GitHub Environment `aws-demo` with Shubh as the required reviewer, admitting only `main`; `permissions: id-token: write, contents: read` (`deploy.yml` also `actions: read`, to warn when the last destroy didn't succeed); `aws-actions/configure-aws-credentials` with the OIDC role, its ARN built from the account id, a secret of the environment (a variable would print it in the public logs), never hard-coded; they run `make cloud-deploy` (session stacks only) and `make cloud-destroy`; one concurrency group `aws-demo` with `queue: max`, so a pending destroy is never cancelled by a later deploy.
+- `deploy.yml` and `destroy.yml` (ADR-0063): `workflow_dispatch` only; GitHub Environment `aws-demo` with the repository owner as the required reviewer, admitting only `main`; `permissions: id-token: write, contents: read` (`deploy.yml` also `actions: read`, to warn when the last destroy didn't succeed); `aws-actions/configure-aws-credentials` with the OIDC role, its ARN built from the account id, a secret of the environment (a variable would print it in the public logs), never hard-coded; they run `make cloud-deploy` (session stacks only) and `make cloud-destroy`; one concurrency group `aws-demo` with `queue: max`, so a pending destroy is never cancelled by a later deploy.
 - `main` ruleset: require a pull request, require the status checks (lint, test, secrets, stack; add e2e-tiny in T2.15 and infra in T4.1), block force pushes and deletion, **0 required approvals** (a solo owner can't approve their own PR). Applied in T0.6 from `.github/rulesets/main.json` (see RUNBOOK → Branch protection).
 
 ## 18. Performance tuning
@@ -610,7 +608,6 @@ v1.0.0 needs at least four completed experiments with measured numbers.
 | COST.md | Estimate, then actual cost per run |
 | RUNBOOK.md | Alert → diagnosis → fix; drills; cloud deploy and destroy |
 | NOTES.md | Honest engineering log: date, problem, symptom, root cause, fix, lesson |
-| TALKING_POINTS.md | Per phase: decisions, trade-offs, numbers, likely interview questions with answers; a Leadership Principles story map |
 | decisions/ | ADRs (`NNNN-title.md`: context, decision, alternatives, consequences) |
 | coe/ | COE write-ups |
 
@@ -626,7 +623,7 @@ v1.0.0 needs at least four completed experiments with measured numbers.
 - **COE**: Correction of Error, Amazon's postmortem format.
 - **Medallion**: bronze (raw) → silver (clean) → gold (modeled).
 
-## 23. Stretch (Phase 6: pick at most two, ask first)
+## 23. Stretch (Phase 6: pick at most two)
 - DynamoDB "current candidate status" table fed by a Lambda on the interview stream (NoSQL serving layer).
 - Debezium CDC for the ATS (captures deletes and intermediate states), compared with watermark extraction.
 - Iceberg tables + Athena for the lake (MERGE in the lake; cost comparison with Redshift).

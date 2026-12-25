@@ -34,7 +34,7 @@
   - templates render inside the task's handler for `AirflowFailException`, so raising it while
     rendering fails the task without retries;
   - `airflow dags clear --run-id` reruns a run's tasks under the same DAG run.
-- **Shubh's call (2026-12-03):** per simulated day. Each run processes the day it is triggered
+- **Decided (2026-12-03):** per simulated day. Each run processes the day it is triggered
   for, its logical date, and T3.4 triggers one per simulated day.
 
 ## Decision
@@ -84,7 +84,7 @@
    - **CI's `airflow` job:** generate tiny inside the scheduler, run `hirestream_daily` in bulk
      for 2025-03-31, and check the ground truth. Then clear that run, wait for it to run again,
      and check the ground truth again.
-10. **`airflow` is a required check** (Shubh, 2026-12-03). The job always reports, and passes
+10. **`airflow` is a required check** (decided 2026-12-03). The job always reports, and passes
     after its first step when nothing it covers changed. It now also covers
     `src/hirestream/pipeline.py`, whose chain the DAG has a task per step of.
 

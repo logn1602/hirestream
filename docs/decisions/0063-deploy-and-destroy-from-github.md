@@ -9,7 +9,7 @@
 
 ## Context
 SPEC §17 asks for `deploy.yml` and `destroy.yml`: started by hand, in a GitHub Environment
-`aws-demo` with Shubh as the required reviewer, `permissions: id-token: write, contents: read`,
+`aws-demo` with a required reviewer, `permissions: id-token: write, contents: read`,
 and `aws-actions/configure-aws-credentials` with the OIDC role, "ARN in a repository variable,
 not hard-coded". SPEC §16's `HirestreamGithubOidc` gives that role nothing but `sts:AssumeRole`
 on the CDK bootstrap roles. SPEC §5.3 and ADR-0059 already make deploy, destroy and the status
@@ -21,7 +21,7 @@ Facts checked on 2026-12-20:
 - The repository is public, so its Actions logs are too. A step's header prints its `with` and
   `env` values with expressions expanded: a variable's value appears in every step that uses it.
   Only secrets are masked, and GitHub masks a secret's value wherever it appears in the job's log.
-  CLAUDE.md forbids logging the account id.
+  The project's rules forbid logging the account id.
 - `configure-aws-credentials` v6.3.3 (2026-12-15) can write the credentials into a named profile
   (`aws-profile`) instead of the environment, and masks the account id it signs in to when asked
   (`mask-aws-account-id`, off by default).
@@ -67,7 +67,7 @@ Facts checked on 2026-12-20:
      (`cdk-hnb659fds-{deploy,file-publishing}-role-<account>-us-east-1`). Not the lookup role,
      which the manifest names too: the CLI uses it for context lookups and a template-only
      diff, and the app makes no lookups and the workflows run no diff. T4.5b's runs never
-     assumed it, and Shubh had it dropped (first granted, as the manifest names it);
+     assumed it, and it was dropped (first granted, as the manifest names it);
    - may read what the targets check, in every Region: stack, application, workgroup, stream and
      secret names and states, tags, budgets, VPC parts, log group names. These are list, describe,
      get and view calls only, and none reads data. A test parses every `aws <service> <operation>`
@@ -97,8 +97,8 @@ Facts checked on 2026-12-20:
 7. **Every action in the two workflows is pinned to a commit**, with its version as a comment,
    and checkout keeps no token: these jobs hold credentials that can deploy anything through
    CloudFormation, and a moved tag would run unreviewed code beside them. `ci.yml` keeps its tags.
-8. **The environment's settings are versioned** in `.github/environments/aws-demo.json` (Shubh,
-   user id 90748064, as the only reviewer; his own runs approvable, as he starts them all; no
+8. **The environment's settings are versioned** in `.github/environments/aws-demo.json` (the
+   owner, user id 90748064, as the only reviewer, who starts every run and may approve it; no
    wait) and `aws-demo.branch-policy.json` (only `main` may deploy), applied with `gh api` as the
    ruleset is (RUNBOOK "Deploy and destroy").
 
@@ -134,14 +134,14 @@ Facts checked on 2026-12-20:
   deploy. The account id appears in no line of either job's log. CloudTrail shows the CLI
   assuming only the deploy role and the file-publishing role (the deploy once and three times,
   the destroy four times the deploy role), never the lookup role, which this app's synth
-  without lookups doesn't need; Shubh had it dropped from the role (decision 3). The
+  without lookups doesn't need; it was dropped from the role (decision 3). The
   destroy stopped a started EMR application through the role, waited for it, destroyed Lake and
   Compute and deleted the Lake's Lambda log group. Its `aws-status` then failed on GitHub's OIDC
   provider: IAM resources get no `aws:cloudformation:stack-name` tag, so the tagging index lists
   the provider with the project's tags alone. `status.sh` now knows it by its ARN while
   `HirestreamGithubOidc` is up, and lists it as left behind once that stack is gone.
 - **The job logs are public** and show the stacks, their outputs with the account masked, and
-  `aws-status`'s budget lines (Shubh's call, 2026-12-20: keep them).
+  `aws-status`'s budget lines (decided 2026-12-20: keep them).
 - **A context lookup in the app, or a `cdk diff --method template` in a workflow,** needs the
   lookup role back in `CDK_CLI_ROLES`, and `HirestreamGithubOidc` deployed again.
 - **A new AWS call in a cloud target or its scripts must be granted to the deploy role**, or

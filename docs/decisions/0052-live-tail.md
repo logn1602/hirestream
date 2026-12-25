@@ -18,7 +18,7 @@
 - **What the generator could do:** only a backfill. It simulates the whole window, then loads
   the ATS's final state and writes the ground truth. Nothing could stop a run partway and go on
   later.
-- **Shubh's calls (2026-12-05):**
+- **Decided (2026-12-05):**
   - The tail plays the window's last days and never goes past `sim_end`. A backfill holds them
     back, and the backfill plus the tail that lands the rest must equal a full backfill.
   - `--sink kinesis` waits for Phase 4, recorded here as a deviation.
@@ -144,7 +144,7 @@
   layout, so every generator change would break the lakes already written. A replay costs the
   simulation's time up to the last landed day and checks itself against the manifest.
 - **Run past `sim_end`:** a longer window needs recalibrating (ADR-0016), and the ground truth
-  would describe a window that keeps growing. Shubh chose the hold-back.
+  would describe a window that keeps growing. We chose the hold-back.
 - **A cursor on `(updated_at, primary key)`, or CDC:** more machinery for the same guarantee.
   CDC is a stretch goal (§23).
 

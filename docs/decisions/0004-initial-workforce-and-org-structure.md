@@ -10,7 +10,7 @@ The world builder creates Halcyon's workforce as it stands on `sim_start`. §6.3
 every team has an L6+ manager, every org has an L8 leader, levels, role families and locations follow
 the configured shares, and spans come from `span_of_control`. It gives no distributions for how long
 initial employees have been at the company or in their role, or whether any are on leave. The code
-may not hard-code distributions (§6), and new parameters or distributions need an ADR (`CLAUDE.md`).
+may not hard-code distributions (§6), and new parameters or distributions need an ADR.
 
 These fields matter downstream:
 - the first-year attrition multiplier (tenure < 365 days)

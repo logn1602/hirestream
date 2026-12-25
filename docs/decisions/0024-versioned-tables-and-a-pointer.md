@@ -19,7 +19,7 @@
     `COPY … FROM 's3://…' FORMAT AS PARQUET` in the cloud (§11, ADR-0003 G6). Both read every
     file under a prefix.
   - Iceberg appears only as a Phase 6 stretch goal, "Iceberg tables + Athena for the lake", one
-    of "at most two, ask first" (§23). There is no table catalog anywhere in the spec.
+    of "at most two" (§23). There is no table catalog anywhere in the spec.
 - **S3:** ADR-0003 G2 already rules that nothing relies on rename-as-commit on S3, which has no
   atomic rename: "write to a staging prefix and then publish". A single PUT is atomic, and reads
   have been strongly consistent since 2020.

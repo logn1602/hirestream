@@ -95,7 +95,7 @@ deny refuses `s3:GetObject`, which S3 also requires for a HEAD request.
    driver's Java options, the evidence the first cloud run checks.
 
 ## Amendment: the first session (T4.3b, 2026-12-17)
-Shubh approved the session: deploy HirestreamLake and HirestreamCompute, write the salt, run the
+The session, as approved: deploy HirestreamLake and HirestreamCompute, write the salt, run the
 chain's seven jobs on a tiny lake and then on the dev lake, destroy. Both chains ran, and the tiny
 chain's every count (silver, quarantine by reason, gold rows, movements, outcomes, the gates)
 matched the same steps run locally on the same lake. At dev both gates gave the local lake's
@@ -115,7 +115,7 @@ results, X-03's one late move included. What the run answered:
 Five changes came out of it, each in its own commit:
 
 1. **`boto3[crt]`.** botocore signs in through an `aws login` profile only with awscrt; without it
-   every cloud command stopped before reaching AWS. Shubh approved it as a main dependency. The
+   every cloud command stopped before reaching AWS. It was approved as a main dependency. The
    session now resolves its credentials when it is made, so such a failure is one line.
 2. **One executor to start.** EMR Serverless starts three executors by default and refused the
    first job: three is more than its maximum of two. Jobs now start with one, and dynamic
@@ -138,7 +138,7 @@ $0.18, near COST.md's $0.21 for T4.6's bulk run; job board silver, the largest, 
 vCPU-hours. The session's actual cost is in COST.md.
 
 ## Amendment: Flex as an option (T4.3c, 2026-12-17)
-Shubh asked for EMR Serverless Flex as an opt-in on `cloud submit`, standard staying the default.
+EMR Serverless Flex becomes an opt-in on `cloud submit`, standard staying the default.
 `--flex` sets `flexExecution.enabled` on `StartJobRun` (botocore 1.45 and later; the bump came
 with it), and the result line says whether EMR ran the job on Flex, from `GetJobRun`. What Flex
 is, from AWS's documentation read on 2026-12-17:

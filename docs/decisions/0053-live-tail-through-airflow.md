@@ -13,7 +13,7 @@
 - **What there was:** ADR-0052's tail (`generate live-tail --days N`) lands a held-back run's
   days and calls `on_landed` for each. `hirestream_daily` processes the simulated day of its
   logical date, one run at a time, and has no schedule (ADR-0046).
-- **Shubh's call (2026-12-05):** the tail starts each day's `hirestream_daily` run through
+- **Decided (2026-12-05):** the tail starts each day's `hirestream_daily` run through
   Airflow's REST API.
 - **What was left to settle:**
   - **Retries:** Airflow retries a task with the same command, so a task told to land N days
@@ -91,7 +91,7 @@
 ## Alternatives considered
 - **A task per day in the DAG, or `TriggerDagRunOperator`:** the DAG would have to know the days,
   but it can't read the lake. Each task would replay the run (3 minutes at full). Waiting a minute
-  between days needs a sensor holding a slot, or a triggerer the stack doesn't run. Shubh chose
+  between days needs a sensor holding a slot, or a triggerer the stack doesn't run. We chose
   the REST API from the tail.
 - **Trigger after the record, as ADR-0052 had it:** a tail killed in between leaves a landed day
   with no run, and finding it afterwards means telling the tail's days from the backfill's.

@@ -31,7 +31,7 @@
     Airflow task with `--step`;
   - `max_active_runs=1`, 2 retries with exponential backoff, and a cleared task's tries are
     numbered after its earlier ones (T3.6).
-- **Shubh's call (2026-12-06):** the daily chain refuses to rerun a day older than the latest
+- **Decided (2026-12-06):** the daily chain refuses to rerun a day older than the latest
   run, checked before any write, so nothing is published under the wrong run, with a test that
   reproduces the `FileExistsError` path and shows nothing is written. Rejected: ATS silver
   recognising a finished run by its touched file.

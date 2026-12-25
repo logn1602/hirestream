@@ -114,7 +114,7 @@
   - T2.12 loads the partitions it touched.
   - T2.13's M10 reads the daily view.
 - **Not run at full:** with dim_employee, this is the second table for the Phase 2 smoke run to
-  watch (pace rule 5).
+  watch.
 
 ## References
 - SPEC §6.5, §7.3, §10.1, §10.4, §10.5, §12.2, §13.1.

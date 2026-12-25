@@ -15,7 +15,7 @@
   leaving tied a candidate's applications together (`left_company`).
 - **What a real candidate does:** someone who accepts an offer stops interviewing. Any offer
   they still hold, they decline.
-- **Shubh's call (2026-12-03):** fix it in the generator, in a follow-up to T2.17, with a unit
+- **Decided (2026-12-03):** fix it in the generator, in a follow-up to T2.17, with a unit
   test that forces the case and fails on the old generator. The double acceptance does not go on
   ground truth v5's list of changes a snapshot may not show (ADR-0041).
 
@@ -42,7 +42,7 @@
    and declined with an offer) ran.
 
 ## Alternatives considered
-- **List the double acceptance as a duplicate in the truth:** rejected by Shubh. The generator
+- **List the double acceptance as a duplicate in the truth:** rejected. The generator
   should never make one, and a list entry would excuse it in every later run.
 - **One open application per candidate:** a candidate couldn't apply while another application
   was open. Real candidates apply to several roles, and the job board's apply rates are

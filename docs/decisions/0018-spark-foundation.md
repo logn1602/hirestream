@@ -5,7 +5,7 @@
 - **Task:** T2.1
 - **Deviates from:** nothing in the spec. It fills in what §5, §8 and §9.1 leave open, and it
   settles how `_ingested_at` (§9.1) coexists with "re-running a job produces identical outputs"
-  (CLAUDE.md).
+  (a project rule).
 
 ## Context
 Every silver and gold job (T2.2–T2.10) needs a SparkSession, paths, a way to list bronze, small
@@ -104,7 +104,7 @@ session applies only modifiable settings.
 - **Quarantine:** `ReasonCode` and `QUARANTINE_SCHEMA` hold §9.1's codes and columns. A test keeps
   `ReasonCode` identical to the generator's ground-truth list. Partitioning and reason precedence
   arrive with T2.2.
-- **Import guard:** `tests/unit/test_spark_imports.py` enforces CLAUDE.md's rule that Spark code
+- **Import guard:** `tests/unit/test_spark_imports.py` enforces the rule that Spark code
   imports only the stdlib, pyspark and `requirements-spark.txt` (created empty). It follows
   first-party imports transitively, so `hirestream.contracts` and package `__init__` files are
   checked too.

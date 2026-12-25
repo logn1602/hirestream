@@ -11,14 +11,14 @@
   load` each do one step (ADR-0060, ADR-0062). T4.3b and T4.3d ran the chain as seven commands
   typed in order. Nothing ran a day as one run, stopped it at a failed gate, or kept it from
   running behind a later one: the run register refused a lake that isn't local (ADR-0054).
-- **T4.6 split (Shubh, 2026-12-24):** code first, at no AWS cost, then the session. T4.6 is the
+- **T4.6 split (decided 2026-12-24):** code first, at no AWS cost, then the session. T4.6 is the
   chain, T4.6b the live tail into Kinesis, T4.6c the operations tables, metrics and warehouse
   gate on Redshift, T4.6d the session.
 - **Who drives it:** SPEC §2.1 has the same Airflow call `hirestream cloud`. Its containers would
   need the laptop's `aws login` credentials: short-lived, tied to a person with MFA, and refreshed
   through a browser. Access keys are ruled out (ADR-0058).
 - **Every billable operation goes through `hirestream cloud` or `make cloud-*`** (SPEC §16's cost
-  rules), so a command's name says whether it needs Shubh's approval.
+  rules), so a command's name says whether it needs approval.
 
 ## Decision
 1. **`hirestream cloud pipeline`** runs the chain for a day from the laptop: `--date`, `--mode`,

@@ -19,7 +19,7 @@
 - **Nothing else holds a hire's first HRIS row back for long:** hires are never exported late
   (ADR-0008), and a missing snapshot day only moves the row to the next file. Late exports
   (1 to 14 days) hold changes to people already in the HRIS.
-- **Shubh's call (2026-12-03):** 14 days, to cover the 10 with margin, recorded as a SPEC change.
+- **Decided (2026-12-03):** 14 days, to cover the 10 with margin, recorded as a SPEC change.
 
 ## Decision
 1. **X-02 judges external hires whose start is 14 or more days before the logical date**

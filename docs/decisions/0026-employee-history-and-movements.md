@@ -5,10 +5,10 @@
 - **Task:** T2.7
 - **Deviates from:**
   - SPEC §10.3 step 5, for an employee first seen already terminated: an inferred active version
-    comes first (Shubh's call).
+    comes first (approved).
   - SPEC §10.2's `dim_employee` columns: adds `is_inferred` and `_first_seen_date`.
   - SPEC §10.4's movement types: adds `leave_start`, `leave_end` and the catch-all `other`
-    (Shubh's call), and gives `new_hire` only to hires inside the window.
+    (approved), and gives `new_hire` only to hires inside the window.
 
 ## Context
 - **What SPEC fixes (§10.3):**
@@ -59,7 +59,7 @@
    `requirements-spark.txt` doesn't have.
    - A start clamped to its snapshot date counts in the run record as
      `clamped_effective_dates`, for T2.11's DQ warning.
-4. **First sighting already terminated** (Shubh's call): when `hire_date` < `termination_date` <=
+4. **First sighting already terminated:** when `hire_date` < `termination_date` <=
    the snapshot date, two versions:
    - an inferred one, `is_inferred = true`, from `hire_date` to the day before
      `termination_date`: the first snapshot's attributes, `employment_status` active,
@@ -88,7 +88,7 @@
      The workforce present when the data begins was hired before anyone watched, so it gets none.
    - Types, first match wins:
      1. `termination`;
-     2. `leave_start` and `leave_end` (Shubh's call). At dev no leave change shares a transition
+     2. `leave_start` and `leave_end`. At dev no leave change shares a transition
         with a job change, so they come right after termination, and a test pins that order;
      3. `reorg_move`: at least 5 people of one (org, team) change org that day;
      4. `internal_transfer`: an ATS internal hire, the employee's own, starts within 7 days.
@@ -98,7 +98,7 @@
      6. `other` for anything else: the dev check fails if any transition lands there.
    - It is rebuilt each run from the live `dim_employee`, and the record counts its rows per
      type.
-9. **Ground truth version 3** (Shubh's call):
+9. **Ground truth version 3:**
    - `hris.unexported_changes` lists the changes still held back at `sim_end`, by day, employee
      and kind.
    - Gold must equal the truth less those changes, exactly.
@@ -163,7 +163,7 @@
   - `dim_interviewer`, a role-playing view, belongs with the warehouse (T2.12).
 - **Leave order:** if leave changes ever coincide with job changes, the order would hide the job
   movement. The dev check fails on "leave with a job change", so that surfaces.
-- **Not run at full:** the window over every snapshot is a memory path. Pace rule 5 leaves it to
+- **Not run at full:** the window over every snapshot is a memory path. It is left to
   the Phase 2 smoke run.
 
 ## References

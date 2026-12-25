@@ -19,7 +19,7 @@
   (ADR-0026). All the changes that first show in one file make one transition, dated by that
   row's `job_effective_date`, the day of its newest change. A change in the first file to show
   the employee makes none.
-- **Shubh's call (2026-12-03):** a bounded check. Ground truth v5 itemizes each transfer or
+- **Decided (2026-12-03):** a bounded check. Ground truth v5 itemizes each transfer or
   promotion a snapshot may not show, with its reason. Gold must be at most the truth and short
   by no more than the listed changes, and the check names each listed change gold missed. The
   double acceptance is fixed instead, not listed.
@@ -77,7 +77,7 @@
   - a transfer held back and exported with a leave start, which gold types `leave_start`;
   - a promotion held back and exported with a termination, which gold types `termination`.
 - **What a bound can't see:** within a month, a listed change gold did show can mask an unlisted
-  one it lost. The check passes that month, as Shubh's rule has it; matching every unlisted
+  one it lost. The check passes that month, as the bound allows; matching every unlisted
   change by employee and day would catch it, and stays an option if a run ever needs it.
 - **Gold is unchanged.** SPEC §10.4's first-match order stays; the check accounts for what it
   can't show.

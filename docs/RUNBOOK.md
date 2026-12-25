@@ -264,7 +264,7 @@ always reports: when nothing it covers changed, it passes after its first step.
 **Cause:** a CI job was renamed or removed, so the required check name never reports.
 **Fix:** rename a job in `ci.yml` and the context in `main.json` in the same PR, then reapply the
 ruleset once it merges. Adding a required check (`e2e-tiny` in T2.15, `airflow` in T3.2, `infra`
-in T4.1) follows the same path and needs Shubh's approval. A required job must report on every
+in T4.1) follows the same path and is a decision of its own. A required job must report on every
 pull request: a job skipped by a workflow-level `paths` filter never does, and blocks the merge.
 So `equality-tiny` and `drills-tiny`, which run only after the merge (`equality.yml`,
 ADR-0050; `drills.yml`, ADR-0057), are never required checks.
@@ -1074,15 +1074,15 @@ Metabase's HireStream WBR and Pipeline Health dashboards, built over the `metric
      delete the cloud lake's `state/pii/salt.json` and rebuild there too.
 
 ## Cloud
-Every command here bills or writes to the AWS account: ask Shubh first, stating what it creates
-or runs, the expected cost (COST.md) and how it stops. After a session, `make cloud-destroy`,
-then `make aws-status`.
+Every command here bills or writes to the AWS account. Approve it before it runs, against what it
+creates or runs, the expected cost (COST.md) and how it stops. After a session, `make
+cloud-destroy`, then `make aws-status`.
 
 ### Deploy and destroy (T4.5; ADR-0063)
 A session's stacks go up and come down the same way from the laptop and from GitHub: GitHub's
-workflows run the same make targets, signed in as the deploy role through OIDC once Shubh approves
-the job. `HirestreamMonitoring` and `HirestreamGithubOidc` stay between sessions and are deployed
-from the laptop only: no workflow offers them.
+workflows run the same make targets, signed in as the deploy role through OIDC once the
+job is approved. `HirestreamMonitoring` and `HirestreamGithubOidc` stay between sessions and are
+deployed from the laptop only: no workflow offers them.
 
 **From the laptop:** `make cloud-deploy STACKS="HirestreamLake HirestreamCompute"` (it refuses
 until the budgets are up), and at the end `make cloud-destroy`, which ends with `make aws-status`.
@@ -1095,7 +1095,7 @@ until the budgets are up), and at the end `make cloud-destroy`, which ends with 
    (`repo:logn1602@90748064/hirestream@1382675152`). Then
    `make cloud-deploy STACKS=HirestreamGithubOidc`: the OIDC provider and the deploy role,
    which stay.
-2. The environment, from the versioned settings (Shubh as the only reviewer, only `main` may
+2. The environment, from the versioned settings (the owner as the only reviewer, only `main` may
    deploy), then its secret, which goes from one command to the other and never to the screen,
    twelve digits with no newline:
    ```bash

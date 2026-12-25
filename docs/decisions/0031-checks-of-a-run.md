@@ -89,7 +89,7 @@
    about 0.08% and the bug still fails.
 
 ## The open question: S-SCH-02 on a quiet day
-Answered by ADR-0045: Shubh chose the recommended minimum of 3 lines (2026-12-03).
+Answered by ADR-0045: the recommended minimum of 3 lines (2026-12-03).
 
 SPEC's lines are kept as written. They first matter when T3.2 runs the gates daily, and Phase 3's
 exit wants 14 days with no manual step. The options, on dev's daily data:
@@ -106,7 +106,7 @@ exit wants 14 days with no manual step. The options, on dev's daily data:
 - A pooled week is no better, because January's days are tiny.
 - **Recommended:** a minimum of 3 quarantined lines before the 1% line applies. At dev it fails
   3 days a year, 2 of them in the bug; at full, the bug's roughly 26 lines a day still fail every
-  day. This is Shubh's call before T3.2, recorded there.
+  day. To be decided before T3.2, and recorded there.
 
 ## Alternatives considered
 - **Computing the checks of a run in code, without record tables:** each check would be a

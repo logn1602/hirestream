@@ -127,7 +127,7 @@
   - T2.12's warehouse merge can take only the rows whose `_updated_run_id` is newer than its last
     load.
   - T2.13 reads M01, M03, M07 and M08 from this table.
-- **Not run at full:** pace rule 5 leaves that to the Phase 2 smoke run.
+- **Not run at full:** that is left to the Phase 2 smoke run.
 
 ## References
 - SPEC §6.6, §6.7, §7.2, §7.4, §10.1, §10.4, §10.5, §13.1, §13.2.

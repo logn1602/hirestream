@@ -9,7 +9,7 @@
 - **T3.5's `late_burst` drill:** the scheduling events sent in six hours of one day arrive three
   days late. Gold and the warehouse caught up on the arrival day, but no gate noticed: every run
   passed without a warning.
-- **Shubh's call (2026-12-06):** yes to a scheduling lateness check, a §12 catalog change.
+- **Decided (2026-12-06):** add a scheduling lateness check, a §12 catalog change.
 - **What silver holds:** each line's `sent_ts`, when the producer sent it, and `_arrival_ts`, when
   its object arrived (the file's mtime locally, LastModified on S3; ADR-0012). The difference is
   the line's delivery lag.
