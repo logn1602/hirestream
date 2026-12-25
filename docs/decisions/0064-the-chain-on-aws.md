@@ -73,8 +73,8 @@
   admission is refused. The chain admits once, at its start, so steps already running go on.
 - The `HIRESTREAM_ENV` switch stays for the pipeline config that `cloud submit` reads; the laptop
   steps of the cloud chain always run as `local`.
-- Tested against moto, which refuses a second `If-None-Match: *` as S3 does. T4.6d is its first
-  run on AWS.
+- Tested against moto, which refuses a second `If-None-Match: *` as S3 does. T4.6d was its first
+  run on AWS: four runs, each admitted and run to the end (ADR-0003, "Checked on AWS").
 - An incremental day needs T4.6b first: the live tail moves the run's manifest on, which `cloud
   upload` refuses as a changed file, and Firehose files events under the real arrival hour, which
   silver's listing window doesn't cover. Both are settled in ADR-0065.

@@ -68,9 +68,9 @@
   register admits one run at a time.
 - Tests run the batch and query text sent to Redshift on Postgres, and require the summary, the
   counts and the ground-truth checks to match what the Postgres code gives. That covers our SQL, not
-  Redshift's dialect. T4.6d is to confirm on a workgroup: the views (a date minus a date as an
-  integer, PERCENTILE_CONT, FULL JOIN), and the COPY of a Parquet file with null doubles and
-  microsecond UTC timestamps into `ops.dq_results`.
+  Redshift's dialect. T4.6d confirmed the rest on a workgroup, without a change: the views (a date
+  minus a date as an integer, PERCENTILE_CONT, FULL JOIN), and the COPY of a Parquet file with null
+  doubles and microsecond UTC timestamps into `ops.dq_results`.
 
 ## References
 - [COPY from columnar data formats](https://docs.aws.amazon.com/redshift/latest/dg/copy-usage_notes-copy-from-columnar.html)

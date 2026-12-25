@@ -31,6 +31,30 @@ Accept the gaps below. Each gap is **contained** (by a design rule) and **covere
 | G12 | Orchestration target | Airflow tasks run the CLI with local Spark | `hirestream cloud pipeline` runs the same chain from the laptop (ADR-0064, amended in T4.6: it was the same Airflow); each step polls EMR / the Data API | Async job polling, timeouts, and retries only exist in the cloud | `hirestream cloud` wraps polling with timeouts and cancels a run it stops waiting for. moto/stubbed unit tests cover state transitions (T4.3, ADR-0060; T4.4) |
 | G13 | Arrival times (added in T4.6b, ADR-0065) | An object's mtime is its simulated arrival (ADR-0012) | `LastModified` is the real time it was uploaded or delivered, a year or so after the simulated day | Checks that compare arrival with the logical date see everything arrive after it: S-SCH-05 and S-JB-05 (freshness) and S-SCH-06 (late burst) pass whatever happens, and the upper bound of S-SCH-04 and S-JB-04 is loose. An incremental listing by the simulated as-of would find nothing Firehose delivered | The listing takes a day's real arrival time, which the live tail records. The three checks only warn, and CI and the drills run them locally, where arrival is simulated. In the cloud, `cloud live-tail`'s wait stands in for freshness, and S-JB-06 judges volume by event date |
 
+## Checked on AWS (T4.6d, 2026-12-25)
+One session on the dev preset: a bulk run through 2025-12-28, then three live days, each through
+Kinesis and then the whole chain. The reference is the local dev lake, built from the same seed.
+After the last day, Redshift's ten gold tables had its row counts exactly (1,630,695 job board
+events, 1,759,181 rows in all), and the ground-truth check passed 10 of 10 on Redshift.
+
+| # | What the session showed |
+|---|---|
+| G1 | Every job ran on `4.1.1-amzn-0`, Python 3.11.18. The outputs match, as above |
+| G2 | S3A from Hadoop 3.4.2 (`3.4.2-amzn-3`). EMR's optimized committer doesn't support S3A, so its log says the default `FileOutputCommitter` writes the files; every version was still published by its pointer. The S3 run register admitted all four runs |
+| G3 | 10,623 lines over three days. Firehose had delivered all of a day's lines 339 to 371 s after the tail started, one object per stream, and wrote nothing under `_firehose_errors/` (S-FH-01: 0) |
+| G4 | The extract ran on the laptop each day. The first upload sent 17,250 files, each later one 12 or 13 |
+| G5 | The 15 metrics views were created from the SQL Postgres runs, and the ground-truth check read them |
+| G6 | Every table of every load matched its Parquet, and X-04 passed on all four runs |
+| G7 | One job made to fail: EventBridge matched it once, SNS delivered once, and Shubh got the email |
+| G8 | Four Query Editor v2 screenshots, in `docs/img/aws/` |
+| G9 | The cap stayed at 16 vCPU. No job waited out its capacity, the bulk run's on Flex included |
+| G10 | The rules are on the bucket (30 days for `bronze/` and `quarantine/`, 1 for `loads/`). A session is too short to see one expire |
+| G11 | The EMR role and Redshift's COPY role had every permission the chain needed |
+| G12 | Four runs of 13 steps from the laptop, all to the end. `--from` and the timeouts weren't needed, so only their tests cover them |
+| G13 | As written: S-SCH-05 and S-JB-05 read about -8,600 hours and passed, and S-SCH-06 had nothing to judge. Listing by the recorded arrival time found every day's objects |
+
+The gold gate's one warning on each run, X-03, is the local dev lake's too.
+
 ## Alternatives considered
 - **Run everything in the cloud.** Rejected. It costs money on every PR and slows the feedback loop
   from seconds to minutes. The guardrails in `CLAUDE.md` require bounded, approved cloud sessions.

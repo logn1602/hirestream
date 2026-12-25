@@ -1367,8 +1367,13 @@ It prints the bucket, the workgroup, the database and the run id first, then for
 `sql/ddl/redshift/` first; each statement is idempotent. `--full` replaces every table from its
 Parquet, whatever the warehouse holds: the way back after a mismatch. It ends by copying the DQ
 attempts the lake recorded and Redshift lacks (ADR-0066). Look at the result in Query
-Editor v2 (workgroup `hirestream`, database `hirestream`, signed in with the admin secret):
-`SELECT * FROM ops.load_audit ORDER BY started_at DESC`.
+Editor v2: `SELECT * FROM ops.load_audit ORDER BY started_at DESC`.
+
+**Signing in to Query Editor v2** (Redshift console, us-east-1): choose the workgroup `hirestream`,
+then **AWS Secrets Manager** and the secret `redshift!hirestream-hirestream_admin`, then the database
+`hirestream`. Don't choose "Database user name and password": it saves the password in a new secret
+(`sqlworkbench...`) that `make cloud-destroy` doesn't know and that would go on billing. For a
+screenshot, crop the console's top bar, which shows the account id.
 
 - **"staging.<t> does not match its Parquet: …"**: the rows COPY staged differ from the files;
   the message names each column whose count or sum differs. Gold is untouched, and
@@ -1399,7 +1404,9 @@ Editor v2 (workgroup `hirestream`, database `hirestream`, signed in with the adm
 What a session billed, in Query Editor v2 or through the Data API: `SELECT start_time,
 charged_seconds FROM sys_serverless_usage ORDER BY start_time`. Each active minute charges at
 least 240 RPU-seconds (60 s at 4 RPU), at $0.375 an RPU-hour (COST.md); T4.4b's four loads came to
-2,400.
+2,400. Read it before `make cloud-destroy`, which takes the view with the workgroup. Don't price a
+session from CloudWatch's `ComputeSeconds`: that is compute used, without the minimum charge, and
+in T4.6d it read less than a third of what was charged (NOTES 2026-12-25).
 
 Teardown: `make cloud-destroy`. Redshift deletes the namespace's admin secret with the namespace,
 without a recovery window; `infra/sweep-secrets.sh` deletes it if one is still listed.

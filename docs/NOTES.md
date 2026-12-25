@@ -1095,3 +1095,20 @@ Entry template:
 - **Lesson:** a column named after a PL/pgSQL special variable is fine in SQL (the batch's
   INSERT before the CALL named `found` and ran) and breaks only inside a procedure. And when a
   client library fails on an answer, its debug log shows the answer itself: look there first.
+
+## 2026-12-25: the session's running cost left out most of Redshift's charges (T4.6d)
+- **Symptom:** the tally kept during the cloud demo said $1.08 at the end, with Redshift at 2,453
+  RPU-seconds, $0.26. The last screenshot, a query of `sys_serverless_usage`, showed 34 charged
+  minutes at 240 RPU-seconds each: about 8,160, $0.85. The session had cost about $1.67.
+- **Root cause:** the tally summed CloudWatch's `ComputeSeconds`, which is the compute used. What
+  Redshift charges is `charged_seconds`, which includes the 60-second minimum. Our load is many
+  short statements with waits between them, so most of what it pays for is the minimum. The
+  RUNBOOK already named the right view. The tally read CloudWatch instead, which is free and
+  doesn't wake the workgroup.
+- **Effect:** none on the session, which stayed under its $2.20 estimate. But the check before the
+  last day compared $0.86 with its $2.50 limit when the true figure was some $0.40 higher. Near the
+  limit, it would have let a day start that should have been stopped.
+- **Fix:** the RUNBOOK says to price a session from `charged_seconds`, before the teardown takes the
+  view away, and not from `ComputeSeconds`.
+- **Lesson:** a number that guards a spending limit has to be the billed one, or err high. A usage
+  metric that leaves out minimum charges errs low, and most of all on short, bursty work like this.
