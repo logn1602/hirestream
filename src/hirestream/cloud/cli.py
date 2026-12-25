@@ -332,7 +332,7 @@ def _copy_dq_results(warehouse: _Warehouse, run_id: str) -> bool:
 
     try:
         copied = redshift_load.load_dq_results(
-            warehouse.api, warehouse.s3, warehouse.lake, run_id, warehouse.target
+            warehouse.api, warehouse.s3, warehouse.lake(), run_id, warehouse.target
         )
     except (CloudError, OSError) as exc:  # OSError: pyarrow's S3 reads
         typer.echo(
@@ -434,7 +434,7 @@ def load(
         result = redshift_load.load(
             warehouse.api,
             warehouse.s3,
-            warehouse.lake,
+            warehouse.lake(),
             names,
             rid,
             warehouse.target,
@@ -568,7 +568,7 @@ def cloud_summary(
     except summaries.SummaryError as exc:
         raise typer.BadParameter(str(exc), param_hint="--states") from exc
     warehouse = _warehouse("cloud summary")
-    api, lake, target = warehouse.api, warehouse.lake, warehouse.target
+    api, target = warehouse.api, warehouse.target
     try:
         register = S3Register(warehouse.s3, target.lake_bucket, local.generator_run())
         chain_runs.verify(register, run_id, when)
@@ -577,6 +577,7 @@ def cloud_summary(
     except chain_runs.RefusedError as exc:
         _fail(f"cloud summary: refused: {exc}; nothing published")
     try:
+        lake = warehouse.lake()
         redshift_load.apply_ddl(api)
         steps = summaries.steps_of(
             names, redshift_ops.with_earlier_states(api, run_id, names, given)
@@ -941,11 +942,19 @@ def _lake_bucket() -> tuple[boto3.Session, str]:
 class _Warehouse:
     """Redshift Serverless as a command reaches it, with the lake bucket it copies from."""
 
+    session: boto3.Session
     found: WarehouseDeployment
     api: DataApi
     s3: S3Client
-    lake: FileSystemLake
     target: Target
+
+    def lake(self) -> FileSystemLake:
+        """The lake bucket as pyarrow reads it. It keeps the short-lived credentials it is opened
+        with, where boto3's clients renew theirs, so it is opened when it is read: the warehouse
+        gate reads it only after an EMR job of minutes."""
+        from hirestream.cloud import redshift_load
+
+        return redshift_load.s3_lake(self.session, self.target.lake_bucket)
 
     def shown(self) -> str:  # never the secret's ARN, which holds the account id
         return f"workgroup {self.found.workgroup}, database {self.found.database}"
@@ -960,7 +969,6 @@ def _warehouse(command: str) -> _Warehouse:
         found = aws.resolve_warehouse(
             session.client("cloudformation"), session.client("redshift-serverless")
         )
-        lake = redshift_load.s3_lake(session, found.lake_bucket)
     except aws.CloudError as exc:
         _fail(f"{command}: {exc}")
     api = redshift.DataApi(
@@ -969,7 +977,7 @@ def _warehouse(command: str) -> _Warehouse:
         echo=lambda line: typer.echo(line, err=True),
     )
     target = redshift_load.Target(found.lake_bucket, found.copy_role_arn)
-    return _Warehouse(found, api, session.client("s3"), lake, target)
+    return _Warehouse(session, found, api, session.client("s3"), target)
 
 
 def _connect() -> tuple[boto3.Session, Deployment]:

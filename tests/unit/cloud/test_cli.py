@@ -188,9 +188,13 @@ def counted(submitted: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) ->
         asked.append(f"copy {run_id} to {target.lake_bucket} from {lake}")
         return 1
 
+    def lake(session: Any, bucket: str) -> str:
+        asked.append("open the lake")
+        return f"lake {bucket}"
+
     monkeypatch.setattr(emr, "run", run)
     monkeypatch.setattr(aws, "resolve_warehouse", lambda cf, serverless: WAREHOUSE)
-    monkeypatch.setattr(redshift_load, "s3_lake", lambda session, bucket: f"lake {bucket}")
+    monkeypatch.setattr(redshift_load, "s3_lake", lake)
     monkeypatch.setattr(redshift_ops, "table_counts", counts)
     monkeypatch.setattr(redshift_load, "load_dq_results", copy)
     return asked
@@ -203,7 +207,8 @@ def test_the_warehouse_gate_takes_redshifts_counts_and_copies_its_results(
     result = runner.invoke(app, [*args, "run-7"])
     assert result.exit_code == 0, result.output
     copied = "copy run-7 to hirestream-lake-test from lake hirestream-lake-test"
-    assert counted == ["counts", "job", copied]
+    # The lake keeps the credentials it is opened with, so it is opened after the job's minutes.
+    assert counted == ["counts", "job", "open the lake", copied]
     spec: JobSpec = submitted[0]["spec"]
     assert spec.name == "dq-warehouse" and [c["id"] for c in spec.args["checks"]] == ["X-04"]
     assert spec.args["counts"] == dict.fromkeys(gold.TABLES, 7)
@@ -223,7 +228,7 @@ def test_results_that_cant_be_copied_fail_the_gates_step(
 
     monkeypatch.setattr(redshift_load, "load_dq_results", refuse)
     result = runner.invoke(app, ["cloud", "submit", "dq", "--layer", "warehouse"])
-    assert result.exit_code == 1 and counted == ["counts", "job"]
+    assert result.exit_code == 1 and counted == ["counts", "job", "open the lake"]
     assert "the results stay in the lake, not copied to the warehouse: cannot start" in plain(
         result.output
     )
