@@ -14,18 +14,25 @@
   truth's, less what HRIS still held back at the window's end, and short by no more than the
   changes the truth lists as ones a snapshot may not show as their own movement. The check names
   each listed change gold has no movement for.
+
+The SQL runs on both warehouses, through `connect.Rows` (ADR-0066).
 """
 
 from __future__ import annotations
 
 import dataclasses
 import itertools
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import Any, Final, Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final, Literal
 
-import psycopg
+from hirestream.warehouse.connect import Rows
+
+if TYPE_CHECKING:
+    from hirestream.generator.config import GeneratorConfig
 
 Bands = Mapping[str, tuple[float, float]]
 Status = Literal["pass", "fail", "warn", "not checked"]
@@ -42,8 +49,70 @@ class Check:
     detail: str
 
 
+class TruthError(RuntimeError):
+    """No ground truth to check against; the message says why."""
+
+
+@dataclass(frozen=True)
+class Truth:
+    """A generator run's `ground_truth.json`."""
+
+    run_id: str
+    preset: str
+    content: Mapping[str, Any]
+
+
+def held(runs: Path, run_id: str | None) -> Truth:
+    """The ground truth of a generator run in a local lake's `_runs/`: `run_id`'s, or the only
+    one's. The live tail writes a held-back run's when it lands the window's last day
+    (ADR-0052)."""
+    found = sorted(p.parent.name for p in runs.glob("*/ground_truth.json")) if runs.is_dir() else []
+    for path in sorted(runs.glob("*/manifest.json")) if runs.is_dir() else []:
+        name = path.parent.name
+        if name in found or run_id not in (None, name):
+            continue
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        landed, end = manifest.get("landed_through"), manifest.get("window", {}).get("sim_end")
+        if landed and end and landed < end:  # ISO dates: text order is date order
+            raise TruthError(
+                f"run {name} has landed through {landed} of a window that ends {end}; "
+                "`hirestream generate live-tail` writes its ground truth when it lands the last "
+                "day (ADR-0052)"
+            )
+    if run_id is None:
+        if len(found) != 1:
+            raise TruthError(
+                f"name the run with --run-id; _runs/ holds {', '.join(found) or 'none'}"
+            )
+        run_id = found[0]
+    if run_id not in found:
+        raise TruthError(f"no ground truth for run {run_id}")
+    content = json.loads((runs / run_id / "ground_truth.json").read_text(encoding="utf-8"))
+    manifest = json.loads((runs / run_id / "manifest.json").read_text(encoding="utf-8"))
+    return Truth(run_id, manifest["preset"], content)
+
+
+def grading(config: GeneratorConfig) -> tuple[Bands, int]:
+    """What `check` grades by: the hidden truths' bands, and HT3's days in a role."""
+    targets = config.calibration_targets.hidden_truth_bands
+    bands = {name: getattr(targets, name) for name in ("ht1", "ht2", "ht3")}
+    return bands, config.workforce.mobility_propensity.tenure_in_role_threshold_days
+
+
+def report(checks: Sequence[Check]) -> tuple[list[str], list[str]]:
+    """The checks as lines to print, and the names of those that failed."""
+    failed = [c.name for c in checks if c.status == "fail"]
+    counts = {s: sum(c.status == s for c in checks) for s in ("pass", "warn", "not checked")}
+    lines = [f"{c.name}: {c.status}: {c.detail}" for c in checks]
+    lines.append(
+        f"checks: {len(checks)} · pass {counts['pass']} · warn {counts['warn']} · "
+        f"fail {len(failed)} · not checked {counts['not checked']}"
+    )
+    return lines, failed
+
+
 def check(
-    conn: psycopg.Connection[Any],
+    rows: Rows,
     truth: Mapping[str, Any],
     bands: Bands,
     long_in_role_days: int,
@@ -52,16 +121,16 @@ def check(
     that many days in a role on, HT3 counts an employee as long in it."""
     ats, hidden = truth["ats"], truth["hidden_truths"]
     return [
-        _cells(conn, "ats.hires", _HIRES, ats["hires"], "hires"),
-        _cells(conn, "ats.offers_accepted", _ACCEPTED, ats["offers_accepted"], "offers"),
-        _cells(conn, "ats.offers_declined", _DECLINED, ats["offers_declined"], "offers"),
-        _jobboard(conn, truth["streams"]["jobboard-web"]),
-        _scheduling(conn, truth["streams"]["scheduling-service"]),
-        _ht1(conn, bands["ht1"], hidden["ht1"]["ratio"]),
-        _ht2(conn, hidden["ht2"], bands["ht2"]),
-        _ht3(conn, hidden["ht3"], truth["window"], bands["ht3"], long_in_role_days),
-        _ht4(conn, bool(hidden["ht4"]["monotonic"])),
-        _movements(conn, truth["workforce"], truth["hris"]),
+        _cells(rows, "ats.hires", _HIRES, ats["hires"], "hires"),
+        _cells(rows, "ats.offers_accepted", _ACCEPTED, ats["offers_accepted"], "offers"),
+        _cells(rows, "ats.offers_declined", _DECLINED, ats["offers_declined"], "offers"),
+        _jobboard(rows, truth["streams"]["jobboard-web"]),
+        _scheduling(rows, truth["streams"]["scheduling-service"]),
+        _ht1(rows, bands["ht1"], hidden["ht1"]["ratio"]),
+        _ht2(rows, hidden["ht2"], bands["ht2"]),
+        _ht3(rows, hidden["ht3"], truth["window"], bands["ht3"], long_in_role_days),
+        _ht4(rows, bool(hidden["ht4"]["monotonic"])),
+        _movements(rows, truth["workforce"], truth["hris"]),
     ]
 
 
@@ -85,11 +154,9 @@ _ACCEPTED: Final = _DECIDED.format("'hired', 'no_start'")  # a no-start's offer 
 _DECLINED: Final = _DECIDED.format("'offer_declined'")
 
 
-def _cells(
-    conn: psycopg.Connection[Any], name: str, query: str, expected: Sequence[Any], unit: str
-) -> Check:
+def _cells(rows: Rows, name: str, query: str, expected: Sequence[Any], unit: str) -> Check:
     want = {(r["month"], r["channel"], bool(r["internal"])): int(r["count"]) for r in expected}
-    got = {(_month(m), c, bool(i)): int(n) for m, c, i, n in _rows(conn, query)}
+    got = {(_month(m), c, bool(i)): int(n) for m, c, i, n in rows(query)}
     diff = sorted(k for k in set(want) | set(got) if want.get(k, 0) != got.get(k, 0))
     total = sum(want.values())
     if not diff:
@@ -98,15 +165,15 @@ def _cells(
     return Check(name, "fail", f"{len(diff)} cells differ, e.g. {shown}")
 
 
-def _jobboard(conn: psycopg.Connection[Any], stream: Mapping[str, Any]) -> Check:
-    found = _one(conn, "SELECT count(*) FROM gold.fct_jobboard_event")
+def _jobboard(rows: Rows, stream: Mapping[str, Any]) -> Check:
+    found = _one(rows, "SELECT count(*) FROM gold.fct_jobboard_event")
     expected = int(stream["expected_silver_events"])
     detail = f"{found:,} events, {expected:,} expected after the injected loss"
     return Check("streams.jobboard", "pass" if found == expected else "fail", detail)
 
 
-def _scheduling(conn: psycopg.Connection[Any], stream: Mapping[str, Any]) -> Check:
-    found = _one(conn, "SELECT count(DISTINCT interview_id) FROM gold.fct_interview")
+def _scheduling(rows: Rows, stream: Mapping[str, Any]) -> Check:
+    found = _one(rows, "SELECT count(DISTINCT interview_id) FROM gold.fct_interview")
     scheduled = int(stream["events_by_type"]["interview_scheduled"])
     lost = int(stream["unusable"])
     short = scheduled - found
@@ -116,10 +183,10 @@ def _scheduling(conn: psycopg.Connection[Any], stream: Mapping[str, Any]) -> Che
     return Check("streams.scheduling", "pass" if 0 <= short <= lost else "fail", detail)
 
 
-def _ht1(conn: psycopg.Connection[Any], band: tuple[float, float], realized: float) -> Check:
+def _ht1(rows: Rows, band: tuple[float, float], realized: float) -> Check:
     medians = {
         flag: _number(
-            conn,
+            rows,
             "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY feedback_latency_hours)"
             " FROM metrics.m05_feedback_sla WHERE is_overloaded = %s",
             (flag,),
@@ -146,12 +213,10 @@ GROUP BY 1
 """
 
 
-def _ht2(
-    conn: psycopg.Connection[Any], truth: Mapping[str, Any], band: tuple[float, float]
-) -> Check:
+def _ht2(rows: Rows, truth: Mapping[str, Any], band: tuple[float, float]) -> Check:
     """The first gate: a decision at applied is an advance, `not_selected` or
     `candidate_withdrew`; closures aren't decisions (ADR-0015 §7)."""
-    found = {c: (int(a), int(d)) for c, a, d in _rows(conn, _FIRST_GATE)}
+    found = {c: (int(a), int(d)) for c, a, d in rows(_FIRST_GATE)}
     want = {c: (int(v["advanced"]), int(v["decided"])) for c, v in truth["by_channel"].items()}
     if found != want:
         diff = sorted(c for c in set(found) | set(want) if found.get(c) != want.get(c))
@@ -203,27 +268,25 @@ class Ht3Counts:
     no_role_start: int  # active versions without a role start: not loaded since ADR-0038
 
 
-def ht3_counts(
-    conn: psycopg.Connection[Any], start: date, end: date, long_in_role_days: int
-) -> Ht3Counts:
+def ht3_counts(rows: Rows, start: date, end: date, long_in_role_days: int) -> Ht3Counts:
     """HT3's counts in the warehouse: internal applications and active employee-days in
     [start, end], long or short in role, as the generator counts them (ADR-0038)."""
     days = long_in_role_days
-    unresolved, apps_long, apps_short = _counts(conn, _HT3_APPLICATIONS, (days, days))
+    unresolved, apps_long, apps_short = _counts(rows, _HT3_APPLICATIONS, (days, days))
     stop = end + timedelta(days=1)
-    missing, days_long, days_short = _counts(conn, _HT3_DAYS, (start, stop, days))
+    missing, days_long, days_short = _counts(rows, _HT3_DAYS, (start, stop, days))
     return Ht3Counts((apps_long, apps_short), (days_long, days_short), unresolved, missing)
 
 
 def _ht3(
-    conn: psycopg.Connection[Any],
+    rows: Rows,
     truth: Mapping[str, Any],
     window: Mapping[str, str],
     band: tuple[float, float],
     long_in_role_days: int,
 ) -> Check:
     found = ht3_counts(
-        conn,
+        rows,
         date.fromisoformat(window["sim_start"]),
         date.fromisoformat(window["sim_end"]),
         long_in_role_days,
@@ -261,11 +324,10 @@ def _ht3(
     return dataclasses.replace(graded, detail=f"{graded.detail}; {counts}")
 
 
-def _ht4(conn: psycopg.Connection[Any], realized: bool) -> Check:
+def _ht4(rows: Rows, realized: bool) -> Check:
     found = {
         b: (int(a), int(d))
-        for b, a, d in _rows(
-            conn,
+        for b, a, d in rows(
             "SELECT days_to_offer, sum(accepted), sum(declined)"
             " FROM metrics.m07_offer_acceptance GROUP BY 1",
         )
@@ -294,11 +356,9 @@ _MOVES: Final = (
 )
 
 
-def _movements(
-    conn: psycopg.Connection[Any], workforce: Mapping[str, Any], hris: Mapping[str, Any]
-) -> Check:
-    months = {_month(m): (int(t), int(p)) for m, t, p in _rows(conn, _M09)}
-    moves = {(e, int(k), str(kind)) for e, k, kind in _rows(conn, _MOVES)}
+def _movements(rows: Rows, workforce: Mapping[str, Any], hris: Mapping[str, Any]) -> Check:
+    months = {_month(m): (int(t), int(p)) for m, t, p in rows(_M09)}
+    moves = {(e, int(k), str(kind)) for e, k, kind in rows(_MOVES)}
     return movements(workforce, hris, months, moves)
 
 
@@ -372,27 +432,23 @@ def _banded(
     return Check(name, "fail", detail)
 
 
-def _rows(conn: psycopg.Connection[Any], query: str, args: tuple[Any, ...] = ()) -> list[Any]:
-    return conn.execute(query.encode(), args).fetchall()
-
-
-def _one(conn: psycopg.Connection[Any], query: str) -> int:
-    row = _rows(conn, query)[0]
+def _one(rows: Rows, query: str) -> int:
+    row = rows(query)[0]
     return int(row[0])
 
 
-def _counts(conn: psycopg.Connection[Any], query: str, args: tuple[Any, ...]) -> list[int]:
+def _counts(rows: Rows, query: str, args: tuple[Any, ...]) -> list[int]:
     """One row of sums; a sum over no rows is 0."""
-    return [int(n or 0) for n in _rows(conn, query, args)[0]]
+    return [int(n or 0) for n in rows(query, args)[0]]
 
 
-def _number(conn: psycopg.Connection[Any], query: str, args: tuple[Any, ...]) -> float | None:
-    value = _rows(conn, query, args)[0][0]
+def _number(rows: Rows, query: str, args: tuple[Any, ...]) -> float | None:
+    value = rows(query, args)[0][0]
     return None if value is None else float(value)
 
 
-def _month(value: date) -> str:
-    return value.strftime("%Y-%m")
+def _month(value: date | str) -> str:
+    return str(value)[:7]  # a date's text is ISO, as Redshift's is
 
 
 def _date_key(day: str) -> int:

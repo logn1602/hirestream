@@ -81,14 +81,17 @@ per billed minute, and a run of the daily chain is 7 Spark jobs. The dev lake is
 | T4.5 | Nothing (code only: the workflows, the deploy role's policy) | 0 | |
 | T4.5b | HirestreamGithubOidc from the laptop (IAM, free); Lake and Compute deployed and destroyed from GitHub, idle, the EMR application started with no workers (billed only while workers run); the buckets' auto-delete Lambda, a few S3 requests | 0.01 | 0.05 |
 | T4.6, T4.6b, T4.6c | Nothing (code only) | 0 | |
-| T4.6d | The dev demo, one session of about 3 hours | 2.00 | 3.00 |
-| **Phase 4** | | **about 4.50** | |
+| T4.6d | The dev demo, one session of about 3 hours | 2.20 | 3.00 |
+| **Phase 4** | | **about 4.70** | |
 
 T4.6d: the bulk EMR run $0.21; the Redshift load, checks and metrics $0.48; three live-tail days
 $0.72; Kinesis and Firehose $0.16; S3 and the rest $0.40: $1.97. It was $3.65 with seven drain-day
 runs, one for each later day that late lines arrive on, which Shubh had kept on 2026-12-17. With
 Kinesis the late lines all arrive with the last day, so those runs would find nothing new, and Shubh
-dropped them on 2026-12-24 (ADR-0065).
+dropped them on 2026-12-24 (ADR-0065). T4.6c then added two things to each of its four runs: a small
+EMR job for the warehouse gate ($0.006 to $0.03), and a second wake of the Redshift workgroup after
+that job, to copy the gate's results, replace the views and publish the summary (a minute at least,
+$0.025). That is about $0.05 a run: $2.20 for the session. The $3.00 stop stays.
 
 EMR Serverless Flex runs the executors on spare capacity at about 60% off, the driver staying on
 standard, and may start them later: about 45% off a job at our sizing. Since T4.3c it is an option,

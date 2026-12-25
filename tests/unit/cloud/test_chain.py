@@ -28,6 +28,8 @@ def test_a_bulk_runs_commands() -> None:
         "gold": ("cloud", "submit", "gold", "--mode", "full", *RUN),
         "dq-gold": ("cloud", "submit", "dq", "--layer", "gold", *RUN),
         "load": ("cloud", "load", "--full", "--run-id", "r1"),
+        "dq-warehouse": ("cloud", "submit", "dq", "--layer", "warehouse", *RUN),
+        "metrics": ("cloud", "metrics", "refresh"),
     }
 
 
@@ -36,7 +38,7 @@ def test_the_cloud_chain_is_the_local_one_with_an_upload(mode: pipeline.Mode) ->
     local = [s.name for s in pipeline.steps(DAY, mode, "r1")]
     names = [s.name for s in chain.steps(DAY, mode, "r1", LAKE)]
     assert names[2] == "upload"  # once both landings are done, before the first job reads
-    assert [n for n in names if n != "upload"] == [n for n in local if n not in chain.NOT_YET]
+    assert [n for n in names if n != "upload"] == local
 
 
 def test_flex_goes_to_every_emr_job_and_nothing_else() -> None:
@@ -66,9 +68,18 @@ def test_only_the_extract_starts_spark_here() -> None:
 
 def test_the_rest_of_a_run_starts_at_the_step_named() -> None:
     steps = chain.steps(DAY, "bulk", "r1", LAKE)
-    assert [s.name for s in chain.resume(steps, "gold")] == ["gold", "dq-gold", "load"]
-    with pytest.raises(PipelineError, match="no step 'metrics': choose from"):
-        chain.resume(steps, "metrics")
+    assert [s.name for s in chain.resume(steps, "load")] == ["load", "dq-warehouse", "metrics"]
+    with pytest.raises(PipelineError, match="no step 'summary': choose from"):
+        chain.resume(steps, "summary")
+
+
+def test_the_summary_is_the_local_ones_as_a_cloud_command() -> None:
+    started = datetime(2026, 12, 27, 15, 0, tzinfo=UTC)
+    states = {"gold": "failed"}
+    found = chain.summary(DAY, "bulk", "r1", states, started)
+    local = pipeline.summary(DAY, "bulk", "r1", states, started)
+    assert found.args == ("cloud", "summary", *local.args[2:]) and found.name == "summary"
+    assert """--states '{"gold":"failed"}' --started-at 2026-12-27T15:00:00Z""" in found.shown()
 
 
 def test_a_step_without_a_cloud_command_is_an_error() -> None:

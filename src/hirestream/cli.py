@@ -713,8 +713,6 @@ def run_summary(
     once published, whatever the run's status. A run the chain refuses (ADR-0054) publishes
     nothing, so the warehouse keeps the summary of what the run did write: it alerts once and
     exits 0. Needs the warehouse (`uv run --env-file .env`)."""
-    import json
-
     import psycopg
 
     from hirestream import alerts, chain_runs, pipeline
@@ -729,15 +727,9 @@ def run_summary(
     except ValueError as exc:
         raise typer.BadParameter(f"not a YYYY-MM-DD date: {day!r}", param_hint="--date") from exc
     started = None if started_at is None else _as_of(started_at)
-    try:
-        given = json.loads(states)
-    except json.JSONDecodeError as exc:
-        raise typer.BadParameter(f"not JSON: {exc}", param_hint="--states") from exc
-    if not isinstance(given, dict) or not all(isinstance(v, str | None) for v in given.values()):
-        raise typer.BadParameter("want an object of step names to states", param_hint="--states")
     chain = [s.name for s in pipeline.steps(when, cast("pipeline.Mode", mode), run_id)]
     try:
-        steps = summaries.steps_of(chain, given)
+        steps = summaries.steps_of(chain, summaries.parse_states(states))
         lake = gold_files.LocalLake.at(load_pipeline_config().lake_paths())
     except summaries.SummaryError as exc:
         raise typer.BadParameter(str(exc), param_hint="--states") from exc
@@ -781,25 +773,8 @@ def run_summary(
         f"run_id={run_id} date={when} mode={mode} status={summary.status}{stopped} "
         f"warehouse={connect.describe(dsn)}"
     )
-    typer.echo(f"steps: {summary.succeeded} of {len(steps)} succeeded")
-    if summary.not_run:
-        typer.echo(f"not run: {', '.join(summary.not_run)}")
-    for c in silver:
-        reasons = ", ".join(
-            f"{q.reason} {q.lines:,}"
-            for q in quarantine
-            if (q.source, q.table) == (c.source, c.table)
-        )
-        typer.echo(
-            f"silver {c.table}: {c.lines:,} lines, {c.written:,} written, {c.duplicates:,} "
-            f"duplicates, {c.quarantined:,} quarantined{f' ({reasons})' if reasons else ''}"
-        )
-    w, f = published.dq_warnings, published.dq_failures
-    typer.echo(
-        f"dq: {w} warning{'' if w == 1 else 's'}, {f} failure{'' if f == 1 else 's'} (the latest "
-        f"attempt per gate); {attempts} attempt{'' if attempts == 1 else 's'} copied"
-    )
-    typer.echo("published: ops.pipeline_runs")
+    for line in summaries.report(published, attempts):
+        typer.echo(line)
     if summary.status != summaries.SUCCESS:
         to, problems = alerts.sinks(lambda line: typer.echo(line, err=True))
         for line in [*problems, *alerts.send([summaries.RunAlert(published)], to)]:
@@ -1001,8 +976,6 @@ def metrics_check_ground_truth(
     """Check the warehouse against the generator's ground truth (SPEC §13.2, ADR-0035): ATS
     counts exactly, stream counts within the injected loss, hidden truths within their bands.
     Exits 1 if any check fails."""
-    import json
-
     import psycopg
 
     from hirestream.config import PipelineConfigError, load_pipeline_config
@@ -1013,40 +986,12 @@ def metrics_check_ground_truth(
         lake = LocalLake.at(load_pipeline_config().lake_paths())
     except (PipelineConfigError, GoldFilesError) as exc:
         raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
-    runs = lake.path("_runs")
-    found = sorted(p.parent.name for p in runs.glob("*/ground_truth.json")) if runs.is_dir() else []
-    for held in sorted(runs.glob("*/manifest.json")) if runs.is_dir() else []:
-        name = held.parent.name
-        if name in found or run_id not in (None, name):
-            continue
-        manifest = json.loads(held.read_text(encoding="utf-8"))
-        landed, end = manifest.get("landed_through"), manifest.get("window", {}).get("sim_end")
-        if landed and end and landed < end:  # ISO dates: text order is date order
-            typer.echo(
-                f"metrics check-ground-truth: run {name} has landed through {landed} "
-                f"of a window that ends {end}; `hirestream generate live-tail` writes its ground "
-                "truth when it lands the last day (ADR-0052)",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-    if run_id is None:
-        if len(found) != 1:
-            typer.echo(
-                f"metrics check-ground-truth: name the run with --run-id; _runs/ holds "
-                f"{', '.join(found) or 'none'}",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-        run_id = found[0]
-    if run_id not in found:
-        typer.echo(f"metrics check-ground-truth: no ground truth for run {run_id}", err=True)
-        raise typer.Exit(code=1)
-    truth = json.loads((runs / run_id / "ground_truth.json").read_text(encoding="utf-8"))
-    preset = json.loads((runs / run_id / "manifest.json").read_text(encoding="utf-8"))["preset"]
-    generator = load_config(config, preset)
-    targets = generator.calibration_targets.hidden_truth_bands
-    bands = {name: tuple(getattr(targets, name)) for name in ("ht1", "ht2", "ht3")}
-    long_in_role = generator.workforce.mobility_propensity.tenure_in_role_threshold_days
+    try:
+        truth = ground_truth.held(lake.path("_runs"), run_id)
+    except ground_truth.TruthError as exc:
+        typer.echo(f"metrics check-ground-truth: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    bands, long_in_role = ground_truth.grading(load_config(config, truth.preset))
     dsn = connect.resolve_dsn()
     if dsn is None:
         typer.echo(
@@ -1057,19 +1002,14 @@ def metrics_check_ground_truth(
         raise typer.Exit(code=1)
     try:
         with psycopg.connect(dsn, autocommit=True) as conn:
-            checks = ground_truth.check(conn, truth, bands, long_in_role)
+            checks = ground_truth.check(connect.rows(conn), truth.content, bands, long_in_role)
     except psycopg.Error as exc:
         typer.echo(f"metrics check-ground-truth: {exc}", err=True)
         raise typer.Exit(code=1) from exc
-    typer.echo(f"run_id={run_id} preset={preset} warehouse={connect.describe(dsn)}")
-    for c in checks:
-        typer.echo(f"{c.name}: {c.status}: {c.detail}")
-    failed = [c.name for c in checks if c.status == "fail"]
-    counts = {s: sum(c.status == s for c in checks) for s in ("pass", "warn", "not checked")}
-    typer.echo(
-        f"checks: {len(checks)} · pass {counts['pass']} · warn {counts['warn']} · "
-        f"fail {len(failed)} · not checked {counts['not checked']}"
-    )
+    typer.echo(f"run_id={truth.run_id} preset={truth.preset} warehouse={connect.describe(dsn)}")
+    lines, failed = ground_truth.report(checks)
+    for line in lines:
+        typer.echo(line)
     if failed:
         typer.echo(f"metrics check-ground-truth: failed: {', '.join(failed)}", err=True)
         raise typer.Exit(code=1)

@@ -27,6 +27,8 @@ def test_a_spec_survives_json_and_names_its_job() -> None:
     assert JobSpec.from_json(original.to_json()) == original
     assert original.name == "silver-ats"
     assert spec(job="dq", args={"layer": "gold", "checks": []}).name == "dq-gold"
+    counted = {"layer": "warehouse", "checks": [], "counts": {"dim_date": 3}}
+    assert spec(job="dq", args=counted).name == "dq-warehouse"
     gold = {"tables": None, "mode": "full", "reprocess_days": 7, "interviewer_soft_cap": 4}
     assert spec(job="gold", args=gold).name == "gold"
     check = spec(job="check", args={}, pii_salt_parameter=None)
@@ -59,7 +61,8 @@ def test_the_entry_script_holds_the_spec_and_calls_main() -> None:
         ({"version": 2}, "job spec version 2; this code reads 1"),
         ({"job": "load"}, "no job 'load'"),
         ({"args": {"source": "ats"}}, "silver job spec lacks mode, window_hours"),
-        ({"job": "dq", "args": {"layer": "warehouse", "checks": []}}, "warehouse gate doesn't"),
+        ({"job": "dq", "args": {"layer": "bronze", "checks": []}}, "no bronze gate; choose from"),
+        ({"job": "dq", "args": {"layer": "warehouse", "checks": []}}, "lacks the warehouse's co"),
         ({"lake_root": "/Users/x/lake"}, "is not an s3a:// or file: URI"),
         ({"as_of": "2025-03-02T00:00:00+01:00"}, "is not UTC"),
         ({"shuffle_partitions": 0}, "must be positive"),

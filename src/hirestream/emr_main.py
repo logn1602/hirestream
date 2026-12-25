@@ -113,19 +113,24 @@ def _run(spec: JobSpec, lake: Any, context: Any, read_parameter: ParameterReader
             echo=print,
         )
         return 0
+    from hirestream.dq import tables as dq_tables
     from hirestream.dq.spec import CheckSpec
 
     try:
         specs = [CheckSpec(**check) for check in args["checks"]]
     except (TypeError, ValueError) as exc:
         raise jobs.JobError(f"dq run: the spec's checks: {exc}") from exc
+    provided = {}
+    if (counts := args.get("counts")) is not None:  # the warehouse's, counted on the laptop
+        name = "warehouse.counts"
+        provided[name] = lake.spark.createDataFrame(list(counts.items()), dq_tables.PROVIDED[name])
     result = jobs.dq(
         lake,
         specs,
         layer=cast("Layer", args["layer"]),
         run_id=context.run_id,
         as_of=as_of,
-        provided={},  # the silver and gold gates read only the lake
+        provided=provided,
         echo=print,
     )
     jobs.send_dq_alerts(result, _warn)

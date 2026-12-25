@@ -13,7 +13,7 @@ from typing import Any, Final
 
 SPEC_VERSION: Final = 1
 JOBS: Final = ("silver", "gold", "dq", "check")  # check: the store's writes (ADR-0061)
-EMR_DQ_LAYERS: Final = ("silver", "gold")  # the warehouse gate counts the warehouse, not the lake
+EMR_DQ_LAYERS: Final = ("silver", "gold", "warehouse")
 _REQUIRED: Final[Mapping[str, frozenset[str]]] = {
     "silver": frozenset({"source", "mode", "window_hours"}),
     "gold": frozenset({"tables", "mode", "reprocess_days", "interviewer_soft_cap"}),
@@ -47,7 +47,10 @@ class JobSpec:
         if missing := sorted(_REQUIRED[self.job] - set(self.args)):
             raise JobSpecError(f"{self.job} job spec lacks {', '.join(missing)}")
         if self.job == "dq" and self.args["layer"] not in EMR_DQ_LAYERS:
-            raise JobSpecError(f"the {self.args['layer']} gate doesn't run on EMR")
+            raise JobSpecError(f"no {self.args['layer']} gate; choose from {EMR_DQ_LAYERS}")
+        if self.job == "dq" and self.args["layer"] == "warehouse" and "counts" not in self.args:
+            # The jobs run outside the warehouse's VPC, so the laptop counts its tables (ADR-0066).
+            raise JobSpecError("the warehouse gate's job spec lacks the warehouse's counts")
         if not self.lake_root.startswith(("s3a://", "file:")):  # file: for tests in process
             raise JobSpecError(f"lake root {self.lake_root!r} is not an s3a:// or file: URI")
         if not self.as_of.endswith("Z"):

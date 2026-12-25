@@ -1,6 +1,7 @@
 """`hirestream cloud pipeline` (ADR-0064), with its steps faked and moto's S3 for the register:
 what it runs, with what environment, and what stops it before anything bills."""
 
+import json
 from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -22,7 +23,7 @@ BUCKET = DEPLOYMENT.lake_bucket
 WAREHOUSE = WarehouseDeployment(BUCKET, "hirestream", "hirestream", "hirestream", "role", "secret")
 CHAIN = [
     "ingest-ats", "ingest-hris", "upload", "silver-scheduling", "silver-jobboard", "silver-ats",
-    "silver-hris", "dq-silver", "gold", "dq-gold", "load",
+    "silver-hris", "dq-silver", "gold", "dq-gold", "load", "dq-warehouse", "metrics",
 ]  # fmt: skip
 
 
@@ -66,6 +67,13 @@ def invoke(*args: str) -> tuple[int, str]:
     return result.exit_code, plain(result.output)
 
 
+def summarized(steps: Steps) -> dict[str, str]:
+    """The options of the summary the run ended with."""
+    assert steps.ran[-1] == "summary" and steps.args[-1][:2] == ("cloud", "summary")
+    options = steps.args[-1][2:]
+    return dict(zip(options[::2], options[1::2], strict=True))
+
+
 def registered() -> list[str]:
     s3: Any = boto3.client("s3", region_name="us-east-1")
     return [o["Key"] for o in s3.list_objects_v2(Bucket=BUCKET).get("Contents", [])]
@@ -77,10 +85,17 @@ def test_it_runs_the_chain_for_the_local_lakes_last_day(
     monkeypatch.setenv("HIRESTREAM_ENV", "cloud")
     code, out = invoke("--mode", "bulk", "--run-id", "p1", "--flex")
     assert code == 0, out
-    assert steps.ran == CHAIN
+    assert steps.ran == [*CHAIN, "summary"]
+    summary = summarized(steps)
+    assert json.loads(summary["--states"]) == dict.fromkeys(CHAIN, "success")
+    assert (summary["--date"], summary["--mode"], summary["--run-id"]) == (
+        "2025-12-28",
+        "bulk",
+        "p1",
+    )
     assert steps.args[2] == ("cloud", "upload", "--lake", str(tmp_path / "lake"))
     assert "run_id=p1 date=2025-12-28 as_of=2025-12-29T00:00:00Z mode=bulk" in out
-    assert "not on Redshift yet: dq-warehouse, metrics, summary" in out
+    assert "then the run's summary, whatever happened: hirestream cloud summary" in out
     assert (
         "into s3://hirestream-lake-test, application 00app, workgroup hirestream run register: "
         "p1 for 2025-12-28, registered (1 on generator run g1)" in out
@@ -97,13 +112,26 @@ def test_a_failed_step_stops_it_and_says_how_to_go_on(
 ) -> None:
     failing = use(monkeypatch, Steps(fail="gold"))
     code, out = invoke("--run-id", "p1", "--flex")
-    assert code == 1 and failing.ran == CHAIN[:9]
+    assert code == 1 and failing.ran == [*CHAIN[:9], "summary"]
+    summary = summarized(failing)
+    assert json.loads(summary["--states"]) == {
+        **dict.fromkeys(CHAIN[:8], "success"),
+        "gold": "failed",
+        **dict.fromkeys(CHAIN[9:], "upstream_failed"),
+    }
     rest = "cloud pipeline --date 2025-12-28 --mode incremental --run-id p1 --flex --from gold"
-    assert "cloud pipeline: gold failed; not run: dq-gold, load. Once it is fixed" in out
+    left = "dq-gold, load, dq-warehouse, metrics"
+    assert f"cloud pipeline: gold failed; not run: {left}. Once it is fixed" in out
     assert f"`hirestream {rest}` runs the rest" in out
     resumed = use(monkeypatch, Steps())
     code, out = invoke(*rest.split()[2:])
-    assert code == 0 and resumed.ran == ["gold", "dq-gold", "load"]
+    assert code == 0 and resumed.ran == [*CHAIN[8:], "summary"]
+    rest_of = summarized(resumed)  # the steps this try ran, in a run that started with the first
+    assert json.loads(rest_of["--states"]) == dict.fromkeys(CHAIN[8:], "success")
+    s3: Any = boto3.client("s3", region_name="us-east-1")
+    record = json.loads(s3.get_object(Bucket=BUCKET, Key=registered()[0])["Body"].read())
+    started = datetime.fromisoformat(record["registered_at"])
+    assert datetime.fromisoformat(rest_of["--started-at"]) == started
     assert "p1 for 2025-12-28, the latest run (1 on generator run g1)" in out
 
 
@@ -112,8 +140,21 @@ def test_an_interrupted_run_says_how_to_go_on(
 ) -> None:
     stopped = use(monkeypatch, Steps(stop="silver-ats"))
     code, out = invoke("--run-id", "p1")
-    assert code == 130 and stopped.ran[-1] == "silver-ats"
+    assert code == 130 and stopped.ran[-1] == "silver-ats"  # no summary: Ctrl-C means stop
     assert "interrupted in silver-ats" in out and "--from silver-ats` runs the rest" in out
+
+
+def test_a_summary_that_isnt_published_fails_the_run_and_says_how_to(
+    steps: Steps, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use(monkeypatch, Steps(fail="summary"))
+    code, out = invoke("--run-id", "p1")
+    assert code == 1 and "runs the rest" not in out
+    command = "`hirestream cloud summary --date 2025-12-28 --mode incremental --run-id p1 --states"
+    assert f"cloud pipeline: the run's summary wasn't published. {command} '{{" in out
+    use(monkeypatch, Steps(stop="summary"))
+    code, out = invoke("--run-id", "p1")
+    assert code == 130 and f"cloud pipeline: interrupted in the summary. {command}" in out
 
 
 def test_a_run_behind_a_later_one_runs_nothing(steps: Steps) -> None:
@@ -176,7 +217,7 @@ def test_a_day_that_went_through_kinesis_is_listed_by_its_arrival(
         (["--mode", "weekly"], "choose from incremental, bulk"),
         (["--date", "28/12/2025"], "not a YYYY-MM-DD date"),
         (["--from", "gold"], "the rest of a run needs its id"),
-        (["--from", "metrics", "--run-id", "p1"], "no step 'metrics': choose from"),
+        (["--from", "summary", "--run-id", "p1"], "no step 'summary': choose from"),
         (["--run-id", "p1/../p2"], "letters, digits"),
     ],
 )

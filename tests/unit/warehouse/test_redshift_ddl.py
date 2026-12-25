@@ -7,6 +7,7 @@ step's check procedure is there."""
 import re
 from pathlib import Path
 
+from hirestream.cloud import redshift_load
 from hirestream.transforms import gold
 from hirestream.warehouse import load
 
@@ -134,6 +135,11 @@ def test_the_ops_tables_have_the_columns_postgres_has() -> None:
                     for line in expected
                 ]
             assert found == expected, name
+
+
+def test_the_dq_copy_fills_the_tables_columns_by_position() -> None:
+    body = _lines(tables("004_ops.sql", "ops")["dq_results"])
+    assert tuple(line.split()[0] for line in body) == redshift_load.DQ_TABLE_COLUMNS
 
 
 def test_the_publish_step_has_its_check_table_and_procedure() -> None:

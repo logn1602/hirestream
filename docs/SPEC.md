@@ -183,6 +183,8 @@ hirestream bench --target postgres --suite sql/tuning/suite.yaml --runs 5
 hirestream doctor [--databases]   # ADR-0044: Java, pins, shipped files, lake, Spark, databases
 hirestream cloud pipeline [--date YYYY-MM-DD] [--mode {incremental,bulk}] [--from STEP] [--flex] [--dry-run]   # the daily chain on AWS, billable; ADR-0064
 hirestream cloud live-tail [--date YYYY-MM-DD]   # the next held-back day's stream lines through Kinesis and Firehose, billable; ADR-0065
+hirestream cloud metrics {refresh,check-ground-truth}   # the views and the ground-truth check on Redshift, billable; ADR-0066
+hirestream cloud summary --date YYYY-MM-DD --run-id ... --states JSON   # a run's summary into Redshift, billable; `cloud pipeline` ends with it; ADR-0066
 hirestream cloud {submit,upload,put-salt,load,bench}   # every billable action; deploy, destroy and the status check are make cloud-* and make aws-status (ADR-0059, ADR-0060)
 ```
 Every command logs a `run_id` and writes `ops` records. `hirestream cloud …` refuses to run unless `AWS_PROFILE` is set, and prints what it is about to do before doing it.

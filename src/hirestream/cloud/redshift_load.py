@@ -18,10 +18,15 @@ between calls (`redshift`).
 
 A table that fails at either step records an audit row of its own, `mismatch` when it didn't
 match its Parquet and `failed` when a statement failed for another reason, and stops the load.
+
+After the tables, as in Postgres, the DQ attempts the warehouse lacks go into `ops.dq_results`
+(ADR-0066): their rows are written as one Parquet file under `loads/<run id>/` and copied from
+there. Their samples are JSON, whose backslashes `literal` refuses, and COPY takes any text.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import math
 from collections.abc import Callable, Mapping, Sequence
@@ -30,7 +35,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.fs as pafs
+import pyarrow.parquet as pq
 
 from hirestream import resources
 from hirestream.cloud.aws import REGION, CloudError
@@ -42,6 +50,8 @@ from hirestream.warehouse import gold_files
 from hirestream.warehouse.gold_files import BIGINT_BITS, MICROS_BITS, Checksum, GoldTable
 from hirestream.warehouse.load import (
     DOUBLE_TOLERANCE,
+    DQ_COLUMNS,
+    DQ_HELD,
     GRAIN,
     LoadError,
     Plan,
@@ -59,6 +69,23 @@ DDL: Final = resources.home() / "sql" / "ddl" / "redshift"
 LOADS_PREFIX: Final = "loads/"  # the COPY role reads it; the lake bucket expires it after a day
 STATE_ROWS: Final = 100  # ops.load_state rows per INSERT, so a statement stays small
 MISMATCH: Final = "does not match its Parquet"  # what ops.require_checks raises
+# ops.dq_results' columns in its DDL's order, which COPY fills by position.
+DQ_TABLE_COLUMNS: Final = (
+    "run_id",
+    "layer",
+    "attempt",
+    "check_id",
+    "table_name",
+    "partition_value",
+    "status",
+    "observed_value",
+    "threshold",
+    "violations_sample",
+    "executed_at",
+)
+# A sample's characters that always fit varchar(65535), which counts bytes, at most 4 a character.
+# The lake keeps the whole sample.
+SAMPLE_CHARS: Final = 65535 // 4
 # A partitioned table's partition column, made from its rows: Spark keeps it in folder names, so
 # the files and the staging table lack it. Gold makes event_date_key from event_ts_utc's UTC date.
 DERIVED: Final[Mapping[str, Mapping[str, str]]] = {
@@ -110,7 +137,32 @@ def load(
     started = clock()
     apply_ddl(api)
     found = [_load_table(api, s3, lake, name, run_id, target, full, echo, clock) for name in tables]
-    return Run(run_id, tuple(found), started)
+    return Run(run_id, tuple(found), started, load_dq_results(api, s3, lake, run_id, target))
+
+
+def load_dq_results(
+    api: DataApi, s3: S3Client, lake: gold_files.GoldLake, run_id: str, target: Target
+) -> int:
+    """Every DQ attempt the lake recorded and the warehouse doesn't have, in one COPY, which
+    loads all of them or none; returns the attempts loaded. `run_id` is the run copying them, not
+    the one that made them."""
+    held = {gold_files.DqAttempt(*(str(v) for v in row)) for row in api.query(DQ_HELD)}
+    new = [a for a in gold_files.dq_attempts(lake) if a not in held]
+    batches = [b for a in new for b in gold_files.dq_results(lake, a)]
+    if not batches:
+        return 0
+    results = pa.Table.from_batches(batches).rename_columns(list(DQ_COLUMNS))
+    at = DQ_COLUMNS.index("violations_sample")
+    cut = pc.utf8_slice_codeunits(results.column(at), 0, SAMPLE_CHARS)
+    results = results.set_column(at, "violations_sample", cut).select(list(DQ_TABLE_COLUMNS))
+    body = io.BytesIO()
+    pq.write_table(results, body)
+    found = _put(s3, target, f"{run_id}/dq_results.parquet", body.getvalue())
+    api.run(
+        f"COPY ops.dq_results FROM {literal(found)}"
+        f" IAM_ROLE {literal(target.copy_role_arn)} FORMAT AS PARQUET"
+    )
+    return len(new)
 
 
 def apply_ddl(api: DataApi, folder: Path = DDL) -> None:
@@ -222,18 +274,10 @@ def _stage(
     listed = manifest(table, todo.load, target.lake_bucket)
     steps = [f"DELETE FROM staging.{table.name}"]
     if listed["entries"]:
-        key = f"{LOADS_PREFIX}{run_id}/{table.name}.manifest"
-        try:
-            s3.put_object(
-                Bucket=target.lake_bucket,
-                Key=key,
-                Body=json.dumps(listed, indent=1).encode("utf-8"),
-                ContentType="application/json",
-            )
-        except Exception as exc:  # botocore's errors, or no credentials
-            raise CloudError(f"cannot write s3://{target.lake_bucket}/{key}: {exc}") from exc
+        body = json.dumps(listed, indent=1).encode("utf-8")
+        listing = _put(s3, target, f"{run_id}/{table.name}.manifest", body)
         steps.append(
-            f"COPY staging.{table.name} FROM {literal(f's3://{target.lake_bucket}/{key}')}"
+            f"COPY staging.{table.name} FROM {literal(listing)}"
             f" IAM_ROLE {literal(target.copy_role_arn)} FORMAT AS PARQUET MANIFEST"
         )
     files = len(listed["entries"])
@@ -253,6 +297,17 @@ def _stage(
     if problems:
         raise LoadError(f"staging.{table.name} {MISMATCH}: {'; '.join(problems)}")
     return rows
+
+
+def _put(s3: S3Client, target: Target, name: str, body: bytes) -> str:
+    """Write a file for COPY to read under `loads/`; returns its URL."""
+    key = f"{LOADS_PREFIX}{name}"
+    url = f"s3://{target.lake_bucket}/{key}"
+    try:
+        s3.put_object(Bucket=target.lake_bucket, Key=key, Body=body)
+    except Exception as exc:  # botocore's errors, or no credentials
+        raise CloudError(f"cannot write {url}: {exc}") from exc
+    return url
 
 
 def staged_checksum(api: DataApi, table: GoldTable) -> tuple[int, Checksum]:

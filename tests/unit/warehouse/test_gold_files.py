@@ -1,16 +1,19 @@
 """The gold side of a load (ADR-0032): live versions, partitions, batches, CSV and checksums."""
 
+import json
 import re
 import shutil
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from hirestream.transforms.common.lake import LakePaths
 from hirestream.warehouse import gold_files
-from hirestream.warehouse.gold_files import WHOLE, LocalLake
+from hirestream.warehouse.gold_files import WHOLE, DqAttempt, LocalLake
 from tests.unit.warehouse.gold_lake import write_gold
 
 T1 = datetime(2025, 3, 1, 10, 0, 0, 123456, tzinfo=UTC)
@@ -127,19 +130,31 @@ def test_an_empty_partitioned_table_has_no_partitions(tmp_path: Path) -> None:
 
 
 def test_a_dq_attempt_reads_as_its_results_and_the_attempt(tmp_path: Path) -> None:
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    folder = tmp_path / "ops" / "dq_results" / "r1" / "silver" / "a1"
-    folder.mkdir(parents=True)
+    results = "ops/dq_results/r1/silver/a1"
+    (tmp_path / results).mkdir(parents=True)
     rows = pa.table({"run_id": ["r1"], "check_id": ["S-JB-01"], "status": ["pass"]})
-    pq.write_table(rows, folder / "part-0.parquet")
-    (batch,) = gold_files.dq_results(folder, "a1")
+    pq.write_table(rows, tmp_path / results / "part-0.parquet")
+    for run, layer, attempt, where in (
+        ("r1", "silver", "a1", results),
+        ("r1", "silver", "a2", "ops/dq_results/r1/silver/a2"),  # recorded, with no results
+        ("r0", "gold", "a9", "ops/dq_results/r0/gold/a9"),
+    ):
+        record = tmp_path / "state" / "dq_runs" / run / layer / f"{attempt}.json"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps({"results": where}))
+        (record.parent / f".{attempt}.json.crc").write_text("")  # Hadoop's, beside its files
+    first, second = DqAttempt("r1", "silver", "a1"), DqAttempt("r1", "silver", "a2")
+    assert gold_files.dq_attempts(lake(tmp_path)) == [DqAttempt("r0", "gold", "a9"), first, second]
+    (batch,) = gold_files.dq_results(lake(tmp_path), first)
     assert batch.schema.names == ["run_id", "check_id", "status", "attempt"]
     assert batch.to_pylist() == [
         {"run_id": "r1", "check_id": "S-JB-01", "status": "pass", "attempt": "a1"}
     ]
-    assert list(gold_files.dq_results(tmp_path / "nowhere", "a1")) == []
+    assert list(gold_files.dq_results(lake(tmp_path), second)) == []
+
+
+def test_a_lake_no_gate_ran_on_has_no_dq_attempts(tmp_path: Path) -> None:
+    assert gold_files.dq_attempts(lake(tmp_path)) == []
 
 
 def test_a_lake_on_another_file_system_reads_the_same(tmp_path: Path) -> None:

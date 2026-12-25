@@ -10,7 +10,7 @@ ground-truth check (if any).
 Each metric is a view in the `metrics` schema, one file per view in `sql/metrics/`, applied by
 `hirestream metrics refresh` (ADR-0034). They are plain views over gold, so they always show
 what the warehouse holds, and their SQL is portable to Redshift (a test bans Postgres-only
-spellings).
+spellings), where `hirestream cloud metrics refresh` applies the same files (ADR-0066).
 
 - **A metric reported as a percentile** (M01, M02, M04, M05) has a row per measured unit. A
   percentile can't be summed across cuts, so a dashboard computes p50 and p90 over whatever cut
@@ -174,6 +174,7 @@ The **HireStream WBR** dashboard in Metabase (SPEC §13.1, §14; ADR-0036), buil
 ## Ground-truth verification
 `uv run --env-file .env hirestream metrics check-ground-truth [--run-id <generator run>]` checks
 the warehouse against the run's ground truth (ADR-0035). It exits 1 if any check fails.
+`hirestream cloud metrics check-ground-truth` runs the same checks on Redshift (ADR-0066).
 
 | Check | Compared | Rule |
 |---|---|---|

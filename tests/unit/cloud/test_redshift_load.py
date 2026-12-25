@@ -2,6 +2,7 @@
 publish step's statements, against a fake warehouse that answers from the files COPY was given
 (moto's S3 holds the manifest; the lake is local files under a bucket-like folder)."""
 
+import io
 import json
 import re
 from collections.abc import Callable, Sequence
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import boto3
+import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
@@ -23,8 +25,9 @@ from hirestream.transforms import gold
 from hirestream.transforms.common.lake import LakePaths
 from hirestream.warehouse import gold_files
 from hirestream.warehouse.gold_files import WHOLE
-from hirestream.warehouse.load import LoadError, Plan
+from hirestream.warehouse.load import DQ_HELD, LoadError, Plan
 from tests.unit.cloud.conftest import DEPLOYMENT
+from tests.unit.warehouse.dq_lake import write_attempt
 from tests.unit.warehouse.gold_lake import write_gold
 
 BUCKET = DEPLOYMENT.lake_bucket
@@ -43,13 +46,14 @@ EVENTS = [
 
 
 class FakeWarehouse:
-    """Answers `ops.load_state` from `state` and a staging table's checksum from the files its
-    last COPY listed, as an honest COPY would load them; `stage` can change that answer. A batch
-    holding `fail_on` fails with `error`."""
+    """Answers `ops.load_state` from `state`, the DQ attempts held from `dq_held`, and a staging
+    table's checksum from the files its last COPY listed, as an honest COPY would load them;
+    `stage` can change that answer. A batch holding `fail_on` fails with `error`."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
         self.state: dict[str, list[tuple[str, str, str]]] = {}
+        self.dq_held: list[tuple[str, str, str]] = []
         self.batches: list[list[str]] = []
         self.runs: list[str] = []
         self.copied: dict[str, list[str]] = {}
@@ -75,6 +79,8 @@ class FakeWarehouse:
     def query(self, sql: str) -> list[tuple[Any, ...]]:
         if found := re.search(r"FROM ops\.load_state WHERE table_name = '(\w+)'", sql):
             return list(self.state.get(found.group(1), []))
+        if sql == DQ_HELD:
+            return list(self.dq_held)
         found = re.search(r"FROM staging\.(\w+)$", sql)
         assert found, sql
         return [self.stage(self._checksum(found.group(1)))]
@@ -319,6 +325,67 @@ def test_a_manifest_lists_only_files_in_the_lake_bucket() -> None:
     )
     with pytest.raises(LoadError, match="not in the lake bucket"):
         redshift_load.manifest(table, [WHOLE], BUCKET)
+
+
+def copied_dq(run_id: str = "r1") -> pq.ParquetFile:
+    body = boto3.client("s3").get_object(Bucket=BUCKET, Key=f"loads/{run_id}/dq_results.parquet")
+    return pq.ParquetFile(io.BytesIO(body["Body"].read()))
+
+
+def test_a_load_ends_by_copying_the_dq_attempts_the_warehouse_lacks(
+    warehouse: FakeWarehouse,
+) -> None:
+    root = warehouse.root / BUCKET
+    write_gold(root, "dim_source_channel", "v1", CHANNELS)
+    sample = '[{"title": "a\\"b\\\\c\\n"}]'  # what `literal` refuses, so it goes through a file
+    write_attempt(root, "r1", "silver", "a1", [{"check_id": "S-JB-01"}])
+    write_attempt(
+        root,
+        "r1",
+        "silver",
+        "a2",
+        [{"check_id": "S-JB-01", "status": "warn", "violations_sample": sample}],
+    )
+    write_attempt(root, "r1", "gold", "a3", [{"check_id": "G-01"}, {"check_id": "G-02"}])
+    warehouse.dq_held = [("r1", "silver", "a1")]
+    result = run_load(warehouse, ["dim_source_channel"])
+
+    assert result.dq_attempts == 2
+    assert warehouse.runs[-1] == (
+        f"COPY ops.dq_results FROM 's3://{BUCKET}/loads/r1/dq_results.parquet'"
+        f" IAM_ROLE '{ROLE}' FORMAT AS PARQUET"
+    )
+    found = copied_dq()
+    assert tuple(found.schema_arrow.names) == redshift_load.DQ_TABLE_COLUMNS  # by position
+    assert found.schema_arrow.field("executed_at").type == pa.timestamp("us", tz="UTC")
+    rows = found.read().to_pylist()
+    assert [(r["layer"], r["attempt"], r["check_id"]) for r in rows] == [
+        ("gold", "a3", "G-01"),
+        ("gold", "a3", "G-02"),
+        ("silver", "a2", "S-JB-01"),
+    ]
+    assert rows[-1]["violations_sample"] == sample and rows[-1]["status"] == "warn"
+
+
+def test_no_new_dq_attempt_copies_nothing(warehouse: FakeWarehouse) -> None:
+    root = warehouse.root / BUCKET
+    write_attempt(root, "r1", "silver", "a1", [{"check_id": "S-JB-01"}])
+    warehouse.dq_held = [("r1", "silver", "a1")]
+    api, s3 = cast(DataApi, warehouse), boto3.client("s3")
+    assert redshift_load.load_dq_results(api, s3, lake(warehouse.root), "r2", TARGET) == 0
+    assert warehouse.runs == []
+    assert "Contents" not in s3.list_objects_v2(Bucket=BUCKET)
+
+
+def test_a_long_dq_sample_is_cut_to_what_its_column_holds(warehouse: FakeWarehouse) -> None:
+    long = "\N{GRINNING FACE}" * 20_000  # 4 bytes each: 80,000, and varchar(65535) counts bytes
+    results = [{"check_id": "S-JB-01", "violations_sample": long}, {"check_id": "S-JB-02"}]
+    write_attempt(warehouse.root / BUCKET, "r1", "silver", "a1", results)
+    api, s3 = cast(DataApi, warehouse), boto3.client("s3")
+    assert redshift_load.load_dq_results(api, s3, lake(warehouse.root), "r1", TARGET) == 1
+    cut, none = copied_dq().read().column("violations_sample").to_pylist()
+    assert none is None
+    assert long.startswith(cut) and 65_000 < len(cut.encode("utf-8")) <= 65_535
 
 
 def test_every_partitioned_table_has_its_partition_column_made() -> None:

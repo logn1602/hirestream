@@ -10,9 +10,11 @@ import boto3
 import pytest
 
 from hirestream.cli import app
-from hirestream.cloud import aws, emr, redshift_load
+from hirestream.cloud import aws, emr, redshift_load, redshift_ops
+from hirestream.cloud.aws import CloudError
 from hirestream.cloud.emr import JobRun
 from hirestream.cloud.jobspec import JobSpec
+from hirestream.transforms import gold
 from hirestream.warehouse.load import LoadError, Run, TableLoad
 from tests.cli import cli_runner, plain
 from tests.pii import TEST_KEY, TEST_SALT
@@ -157,6 +159,101 @@ def test_submit_dq_sends_the_gates_checks(submitted: list[dict[str, Any]]) -> No
     assert JobSpec.from_json(spec.to_json()) == spec  # the checks survive JSON
 
 
+WAREHOUSE = aws.WarehouseDeployment(
+    lake_bucket="hirestream-lake-test",
+    workgroup="hirestream",
+    namespace="hirestream",
+    database="hirestream",
+    copy_role_arn="arn:aws:iam::000000000000:role/copy",
+    secret_arn="arn:aws:secretsmanager:us-east-1:000000000000:secret:redshift!hirestream-x",
+)
+
+
+@pytest.fixture
+def counted(submitted: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """`cloud submit dq --layer warehouse` with Redshift replaced: what it was asked, in order,
+    beside EMR's run."""
+    asked: list[str] = []
+    ran = emr.run
+
+    def run(*args: Any, **kw: Any) -> JobRun:
+        asked.append("job")
+        return ran(*args, **kw)
+
+    def counts(api: Any, names: Any) -> dict[str, int]:
+        asked.append("counts")
+        return {name: 7 for name in names}
+
+    def copy(api: Any, s3: Any, lake: Any, run_id: str, target: Any) -> int:
+        asked.append(f"copy {run_id} to {target.lake_bucket} from {lake}")
+        return 1
+
+    def lake(session: Any, bucket: str) -> str:
+        asked.append("open the lake")
+        return f"lake {bucket}"
+
+    monkeypatch.setattr(emr, "run", run)
+    monkeypatch.setattr(aws, "resolve_warehouse", lambda cf, serverless: WAREHOUSE)
+    monkeypatch.setattr(redshift_load, "s3_lake", lake)
+    monkeypatch.setattr(redshift_ops, "table_counts", counts)
+    monkeypatch.setattr(redshift_load, "load_dq_results", copy)
+    return asked
+
+
+def test_the_warehouse_gate_takes_redshifts_counts_and_copies_its_results(
+    submitted: list[dict[str, Any]], counted: list[str]
+) -> None:
+    args = ["cloud", "submit", "dq", "--layer", "warehouse", "--run-id"]
+    result = runner.invoke(app, [*args, "run-7"])
+    assert result.exit_code == 0, result.output
+    copied = "copy run-7 to hirestream-lake-test from lake hirestream-lake-test"
+    # The lake keeps the credentials it is opened with, so it is opened after the job's minutes.
+    assert counted == ["counts", "job", "open the lake", copied]
+    spec: JobSpec = submitted[0]["spec"]
+    assert spec.name == "dq-warehouse" and [c["id"] for c in spec.args["checks"]] == ["X-04"]
+    assert spec.args["counts"] == dict.fromkeys(gold.TABLES, 7)
+    out = plain(result.output)
+    assert "counted 10 gold tables in workgroup hirestream, database hirestream" in out
+    assert "dq results: 1 attempt copied to the warehouse" in out and "secret" not in out
+    counted.clear()
+    result = runner.invoke(app, [*args, "fails"])  # a gate that blocked is copied too
+    assert result.exit_code == 1 and counted[-1].startswith("copy fails ")
+
+
+def test_results_that_cant_be_copied_fail_the_gates_step(
+    counted: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: Any) -> int:
+        raise CloudError("cannot start a statement: expired")
+
+    monkeypatch.setattr(redshift_load, "load_dq_results", refuse)
+    result = runner.invoke(app, ["cloud", "submit", "dq", "--layer", "warehouse"])
+    assert result.exit_code == 1 and counted == ["counts", "job", "open the lake"]
+    assert "the results stay in the lake, not copied to the warehouse: cannot start" in plain(
+        result.output
+    )
+
+
+def test_a_warehouse_that_cant_be_counted_starts_no_job(
+    counted: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: Any) -> dict[str, int]:
+        raise CloudError("cannot start a statement: expired")
+
+    monkeypatch.setattr(redshift_ops, "table_counts", refuse)
+    result = runner.invoke(app, ["cloud", "submit", "dq", "--layer", "warehouse"])
+    assert result.exit_code == 1 and counted == []
+    assert "cannot count the warehouse's tables: cannot start a statement" in plain(result.output)
+
+
+def test_the_other_gates_leave_redshift_alone(
+    submitted: list[dict[str, Any]], counted: list[str]
+) -> None:
+    result = runner.invoke(app, ["cloud", "submit", "dq", "--layer", "gold"])
+    assert result.exit_code == 0 and counted == ["job"]
+    assert "counts" not in submitted[0]["spec"].args
+
+
 @pytest.mark.parametrize(
     ("args", "message"),
     [
@@ -164,7 +261,8 @@ def test_submit_dq_sends_the_gates_checks(submitted: list[dict[str, Any]]) -> No
         (["silver", "--source", "ats", "--mode", "full"], "choose from incremental, bulk"),
         (["silver", "--source", "ats", "--as-of", "soon"], "not an ISO-8601 time"),
         (["gold", "--tables", "dim_colour"], "no such gold table: dim_colour"),
-        (["dq", "--layer", "warehouse"], "choose from silver, gold"),
+        (["dq", "--layer", "bronze"], "choose from silver, gold, warehouse"),
+        (["dq", "--layer", "gold", "--run-id", "../up"], "letters, digits"),
         (["dq", "--layer", "gold", "--checks", "S-JB-01"], "no gold check S-JB-01"),
     ],
 )
@@ -242,16 +340,6 @@ def test_upload_gold_needs_a_built_table(moto_session: None, tmp_path: Path) -> 
     assert "no gold table in" in plain(result.output)
 
 
-WAREHOUSE = aws.WarehouseDeployment(
-    lake_bucket="hirestream-lake-test",
-    workgroup="hirestream",
-    namespace="hirestream",
-    database="hirestream",
-    copy_role_arn="arn:aws:iam::000000000000:role/copy",
-    secret_arn="arn:aws:secretsmanager:us-east-1:000000000000:secret:redshift!hirestream-x",
-)
-
-
 @pytest.fixture
 def loaded(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     """`cloud load` with the warehouse found and the load replaced: each load's arguments."""
@@ -270,7 +358,7 @@ def loaded(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
             TableLoad("dim_date", "v1", "merge", "loaded", 1, 0, 3, 3),
             TableLoad("fct_jobboard_event", "v1", "partitions", "unchanged", 0, 0, 0, 5),
         )
-        return Run(run_id, rows, when)
+        return Run(run_id, rows, when, dq_attempts=2)
 
     monkeypatch.setattr(redshift_load, "load", load)
     return calls
@@ -288,6 +376,7 @@ def test_load_says_what_it_loads_then_reports_each_table(loaded: list[dict[str, 
     )
     assert "dim_date: merged, 3 rows (version v1) · verified" in out
     assert "fct_jobboard_event: unchanged, 5 rows (version v1)" in out
+    assert "dq results: 2 attempts copied to the warehouse" in out
     (call,) = loaded
     assert call["tables"] == ["dim_date", "fct_jobboard_event"]  # gold's order
     assert call["lake"] == "lake hirestream-lake-test"

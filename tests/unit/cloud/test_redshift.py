@@ -275,6 +275,16 @@ def test_a_value_without_a_certain_literal_is_refused(given: object) -> None:
         redshift.literal(object())
 
 
+def test_arguments_are_bound_as_literals() -> None:
+    query = "SELECT 1 FROM t WHERE a = %s AND b >= %s::date AND c LIKE 'x%'"
+    assert redshift.bind(query, ("it's %s", date(2025, 3, 1))) == (
+        "SELECT 1 FROM t WHERE a = 'it''s %s' AND b >= DATE '2025-03-01'::date AND c LIKE 'x%'"
+    )
+    assert redshift.bind("SELECT 1", ()) == "SELECT 1"
+    with pytest.raises(ValueError, match="2 placeholders and 1 arguments"):
+        redshift.bind(query, ("a",))
+
+
 def test_free_text_is_made_quotable() -> None:
     text = redshift.plain("a\\b\nc\td 'é'")
     assert text == "a/b c d 'é'"

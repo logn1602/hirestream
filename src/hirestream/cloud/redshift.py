@@ -231,6 +231,15 @@ def literal(found: object) -> str:
     raise TypeError(f"no Redshift literal for {type(found).__name__}")
 
 
+def bind(query: str, args: Sequence[object]) -> str:
+    """`query` with each `%s` replaced by the next argument's literal, so that SQL written for
+    psycopg's placeholders runs here too (`hirestream.warehouse.connect.Rows`)."""
+    parts = query.split("%s")
+    if len(parts) != len(args) + 1:
+        raise ValueError(f"{len(parts) - 1} placeholders and {len(args)} arguments")
+    return parts[0] + "".join(literal(a) + rest for a, rest in zip(args, parts[1:], strict=True))
+
+
 def plain(text: str, limit: int = 65535) -> str:
     """Free text, such as an error message, made safe for `literal`: a backslash becomes a
     slash, a control character a space, and it is cut to `limit` bytes."""

@@ -11,6 +11,8 @@ pointer (ADR-0024) and read with pyarrow, from local files for Postgres or from 
 - A **checksum** is, per column, its non-null values and a sum that a coercion would change: a
   string's length, an integer itself (a bigint's low 20 bits, so it can't overflow), a date's
   days, a timestamp's low 30 bits of microseconds, a boolean's trues, a double itself.
+
+The gates' recorded results are read the same way, for `ops.dq_results`.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from hirestream.transforms.common.lake import LakePaths
 WHOLE: Final = ""  # the partition of an unpartitioned table
 BATCH_ROWS: Final = 100_000
 FOOTER_THREADS: Final = 8
+DQ_RUNS: Final = "state/dq_runs"  # <run id>/<layer>/<attempt>.json, a gate's records (ADR-0030)
 BIGINT_BITS: Final = (1 << 20) - 1
 MICROS_BITS: Final = (1 << 30) - 1
 ARROW: Final[Mapping[str, pa.DataType]] = {
@@ -108,7 +111,7 @@ class LocalLake:
 @dataclass(frozen=True)
 class FileSystemLake:
     """A lake on any pyarrow file system: S3 for Redshift's load (ADR-0062), where `base` is the
-    bucket. Reads only gold and its pointers, never bronze."""
+    bucket. Reads gold, its pointers and the runs' records, never bronze."""
 
     paths: LakePaths
     filesystem: pafs.FileSystem
@@ -219,14 +222,45 @@ def batches(
     yield from found.scanner(columns=schema.names, batch_size=rows).to_batches()
 
 
-def dq_results(folder: Path, attempt: str) -> Iterator[pa.RecordBatch]:
-    """A DQ attempt's results (`ops/dq_results/<run>/<layer>/<attempt>/`) as ops.dq_results'
-    rows: the lake's columns in order, then the attempt."""
-    files = [str(f) for f in _local_files(folder)]
+@dataclass(frozen=True)
+class DqAttempt:
+    """One attempt at a run's gate, complete once its record exists (ADR-0030)."""
+
+    run_id: str
+    layer: str
+    attempt: str
+
+    @property
+    def record(self) -> str:
+        return f"{DQ_RUNS}/{self.run_id}/{self.layer}/{self.attempt}.json"
+
+
+def dq_attempts(lake: GoldLake) -> list[DqAttempt]:
+    """Every attempt the lake recorded, in the order of their records' names."""
+    root = lake.location(DQ_RUNS)
+    found = lake.filesystem.get_file_info(
+        pafs.FileSelector(root, recursive=True, allow_not_found=True)
+    )
+    names = sorted(f.path for f in found if f.type == pafs.FileType.File)
+    parts = [n.removeprefix(f"{root}/").removesuffix(".json").split("/") for n in names]
+    return [DqAttempt(*p) for n, p in zip(names, parts, strict=True) if _is_record(n, p)]
+
+
+def _is_record(name: str, parts: Sequence[str]) -> bool:
+    """Whether a file under DQ_RUNS is a gate's record, not a checksum Hadoop hid beside it."""
+    return len(parts) == 3 and name.endswith(".json") and not parts[-1].startswith((".", "_"))
+
+
+def dq_results(lake: GoldLake, attempt: DqAttempt) -> Iterator[pa.RecordBatch]:
+    """An attempt's results (`ops/dq_results/<run>/<layer>/<attempt>/`) as ops.dq_results' rows:
+    the lake's columns in order, then the attempt."""
+    folder = lake.location(str(lake.read_json(attempt.record)["results"]))
+    files = [f.path for f in _files(lake.filesystem, folder)]
     if not files:
         return
-    for batch in ds.dataset(files, format="parquet").to_batches(batch_size=BATCH_ROWS):
-        column = pa.array([attempt] * batch.num_rows, pa.string())
+    found = ds.dataset(files, format="parquet", filesystem=lake.filesystem)
+    for batch in found.to_batches(batch_size=BATCH_ROWS):
+        column = pa.array([attempt.attempt] * batch.num_rows, pa.string())
         yield pa.RecordBatch.from_arrays([*batch.columns, column], [*batch.schema.names, "attempt"])
 
 
@@ -261,12 +295,6 @@ def _sum(column: pa.Array, kind: pa.DataType) -> Any:
         projected = column
     total = pc.sum(projected).as_py()
     return 0 if total is None else total
-
-
-def _local_files(folder: Path) -> tuple[Path, ...]:
-    if not folder.is_dir():
-        return ()
-    return tuple(sorted(f for f in folder.glob("*.parquet") if not f.name.startswith((".", "_"))))
 
 
 def _listing(fs: pafs.FileSystem, folder: str) -> list[pafs.FileInfo]:
