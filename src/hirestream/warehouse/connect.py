@@ -1,16 +1,36 @@
 """Where the warehouse is: `HIRESTREAM_WAREHOUSE_DSN`, else the `WAREHOUSE_DB_*` keys the local
 stack's warehouse-db is set up from (`.env`). No message includes the password: `describe`
-names the host, port and database only."""
+names the host, port and database only.
+
+`Rows` is a query's rows from either warehouse, for the SQL both run: Postgres through `rows`,
+Redshift through `hirestream.cloud.redshift.rows` (ADR-0066). A `%s` stands for each argument."""
 
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
-from typing import Final
+from collections.abc import Mapping, Sequence
+from typing import Any, Final, Protocol
 
+import psycopg
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 DSN_ENV: Final = "HIRESTREAM_WAREHOUSE_DSN"
+
+
+class Rows(Protocol):
+    """A query's rows. A date comes as a date or as its ISO text, a NUMERIC as a Decimal or as
+    its text: Redshift's Data API returns both as strings."""
+
+    def __call__(self, query: str, args: Sequence[Any] = ()) -> list[tuple[Any, ...]]: ...
+
+
+def rows(conn: psycopg.Connection[Any]) -> Rows:
+    """A Postgres connection's `Rows`."""
+
+    def run(query: str, args: Sequence[Any] = ()) -> list[tuple[Any, ...]]:
+        return conn.execute(query.encode(), tuple(args)).fetchall()
+
+    return run
 
 
 def resolve_dsn(env: Mapping[str, str] | None = None) -> str | None:

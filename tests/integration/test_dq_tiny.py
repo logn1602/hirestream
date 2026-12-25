@@ -31,7 +31,7 @@ from hirestream.transforms import gold, silver_ats, silver_hris, silver_jobboard
 from hirestream.transforms.common import stream_silver, versions
 from hirestream.transforms.common.lake import Lake, LakePaths
 from hirestream.transforms.common.lineage import RunContext
-from hirestream.warehouse import ground_truth, load, metrics
+from hirestream.warehouse import connect, ground_truth, load, metrics
 from hirestream.warehouse.gold_files import LocalLake
 from tests.pg import integration, throwaway_db
 from tests.pii import TEST_KEY
@@ -155,7 +155,7 @@ def test_tiny_matches_its_ground_truth_in_the_warehouse(
     with psycopg.connect(fresh_db, autocommit=True) as conn:
         load.load(conn, LocalLake.at(tiny.lake.paths), list(gold.TABLES), RUN)
         metrics.refresh(conn)
-        checks = ground_truth.check(conn, truth, bands, long_in_role)
+        checks = ground_truth.check(connect.rows(conn), truth, bands, long_in_role)
     found = {c.name: (c.status, c.detail) for c in checks}
     exact = ("ats.hires", "ats.offers_accepted", "ats.offers_declined", "streams.jobboard")
     assert {name: found[name][0] for name in (*exact, "streams.scheduling", "workforce")} == {

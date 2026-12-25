@@ -15,7 +15,7 @@ import pytest
 
 from hirestream.transforms.common.lake import LakePaths
 from hirestream.transforms.dim_employee import OPEN_END
-from hirestream.warehouse import ground_truth, load
+from hirestream.warehouse import connect, ground_truth, load
 from hirestream.warehouse.gold_files import LocalLake
 from tests.pg import integration
 from tests.unit.warehouse.gold_lake import write_gold
@@ -106,7 +106,7 @@ def wh(tmp_path: Path, fresh_db: str) -> Iterator[psycopg.Connection[Any]]:
 
 
 def test_each_application_and_day_counts_by_time_in_role(wh: psycopg.Connection[Any]) -> None:
-    found = ground_truth.ht3_counts(wh, START, END, LONG)
+    found = ground_truth.ht3_counts(connect.rows(wh), START, END, LONG)
     assert found == ground_truth.Ht3Counts(
         applications=(3, 2),
         employee_days=(72 + 31 + 17, 18 + 28 + 21),
@@ -122,7 +122,7 @@ def test_ht3_is_graded_against_its_band(wh: psycopg.Connection[Any]) -> None:
         "employee_days": {"long": 120, "short": 67},
     }
     ratio = (3 / 120) / (2 / 67)
-    graded = ground_truth._ht3(wh, truth, WINDOW, (0.5, 1.0), LONG)
+    graded = ground_truth._ht3(connect.rows(wh), truth, WINDOW, (0.5, 1.0), LONG)
     assert graded.status == "pass", graded
     what = "internal applications per employee-day, long / short in role"
     assert graded.detail.startswith(f"{what}: {ratio:.3f}, band [0.5, 1.0]; applications 3 / 2")
@@ -130,12 +130,12 @@ def test_ht3_is_graded_against_its_band(wh: psycopg.Connection[Any]) -> None:
     assert graded.detail.endswith("; 1 unresolved")
     # Out of band fails where the truth's own is in band, and only warns where it isn't either.
     in_band = {**truth, "ratio": 3.0}
-    assert ground_truth._ht3(wh, in_band, WINDOW, (2.4, 3.6), LONG).status == "fail"
-    assert ground_truth._ht3(wh, truth, WINDOW, (2.4, 3.6), LONG).status == "warn"
+    assert ground_truth._ht3(connect.rows(wh), in_band, WINDOW, (2.4, 3.6), LONG).status == "fail"
+    assert ground_truth._ht3(connect.rows(wh), truth, WINDOW, (2.4, 3.6), LONG).status == "warn"
 
 
 def test_a_version_loaded_without_a_role_start_fails_ht3(wh: psycopg.Connection[Any]) -> None:
     wh.execute("UPDATE gold.dim_employee SET role_start_date = NULL WHERE employee_sk = 22")
     truth = {"ratio": 0.84, "applications": {}, "employee_days": {}}
-    graded = ground_truth._ht3(wh, truth, WINDOW, (0.5, 1.0), LONG)
+    graded = ground_truth._ht3(connect.rows(wh), truth, WINDOW, (0.5, 1.0), LONG)
     assert graded.status == "fail" and graded.detail.startswith("1 active versions have no role")

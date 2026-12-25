@@ -154,7 +154,6 @@ def table_counts(conn: psycopg.Connection[Any], names: Iterable[str]) -> dict[st
     return found
 
 
-DQ_RUNS: Final = "state/dq_runs"
 DQ_COLUMNS: Final = (  # ops.dq_results' columns, in the lake's results' order, then the attempt
     "run_id",
     "check_id",
@@ -170,22 +169,19 @@ DQ_COLUMNS: Final = (  # ops.dq_results' columns, in the lake's results' order, 
 )
 
 
+DQ_HELD: Final = "SELECT DISTINCT run_id, layer, attempt FROM ops.dq_results"
+
+
 def load_dq_results(conn: psycopg.Connection[Any], lake: LocalLake) -> int:
     """Every DQ attempt the lake recorded and the warehouse doesn't have, each in a transaction
     of its own; returns the attempts loaded. An attempt is complete once its record exists
     (ADR-0030), so only recorded attempts load, and each loads once."""
-    folder = lake.path(DQ_RUNS)
-    records = sorted(folder.glob("*/*/*.json")) if folder.is_dir() else []
-    held = {
-        tuple(r) for r in conn.execute("SELECT DISTINCT run_id, layer, attempt FROM ops.dq_results")
-    }
+    held = {gold_files.DqAttempt(*r) for r in conn.execute(DQ_HELD).fetchall()}
     loaded = 0
-    for path in records:
-        record = json.loads(path.read_text(encoding="utf-8"))
-        key = (record["run_id"], record["layer"], record["attempt"])
-        if key in held:
+    for attempt in gold_files.dq_attempts(lake):
+        if attempt in held:
             continue
-        results = gold_files.dq_results(lake.path(record["results"]), record["attempt"])
+        results = gold_files.dq_results(lake, attempt)
         columns = sql.SQL(", ").join(sql.Identifier(c) for c in DQ_COLUMNS)
         copy = sql.SQL("COPY ops.dq_results ({}) FROM STDIN WITH (FORMAT csv)").format(columns)
         with conn.transaction(), conn.cursor() as cur, cur.copy(copy) as out:

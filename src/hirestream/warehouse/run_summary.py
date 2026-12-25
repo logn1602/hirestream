@@ -15,6 +15,7 @@ republishes, and no reader sees half a summary. No Spark: the records are small 
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -25,7 +26,8 @@ import psycopg
 from hirestream.alerts import RUNBOOK
 from hirestream.dq.records import run_counts
 from hirestream.transforms.common import manifest, versions
-from hirestream.warehouse.gold_files import LocalLake
+from hirestream.warehouse.connect import Rows, rows
+from hirestream.warehouse.gold_files import GoldLake
 
 SUCCESS: Final = "success"
 FAILED: Final = "failed"
@@ -116,6 +118,17 @@ class RunAlert:
         )
 
 
+def parse_states(text: str) -> dict[str, str | None]:
+    """`--states`: each step's state, as a JSON object."""
+    try:
+        given = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise SummaryError(f"not JSON: {exc}") from exc
+    if not isinstance(given, dict) or not all(isinstance(v, str | None) for v in given.values()):
+        raise SummaryError("want an object of step names to states")
+    return given
+
+
 def steps_of(chain: Sequence[str], states: Mapping[str, str | None]) -> tuple[tuple[str, str], ...]:
     """Each step of the chain with its state; a step `states` doesn't name has none (NOT_RUN)."""
     if unknown := sorted(set(states) - set(chain)):
@@ -126,7 +139,7 @@ def steps_of(chain: Sequence[str], states: Mapping[str, str | None]) -> tuple[tu
 
 
 def silver_counts(
-    lake: LocalLake, run_id: str
+    lake: GoldLake, run_id: str
 ) -> tuple[tuple[SilverCount, ...], tuple[Quarantined, ...]]:
     """What the run's silver runs recorded, from each source's live version: a source the run
     didn't build (it failed, or never ran) has no record there and adds nothing."""
@@ -176,7 +189,7 @@ def publish(conn: psycopg.Connection[Any], summary: Summary) -> Published:
             " (run_id, source, table_name, reason, quarantined) VALUES (%s, %s, %s, %s, %s)",
             [(run, q.source, q.table, q.reason, q.lines) for q in summary.quarantine],
         )
-        warnings, failures = cur.execute(_DQ_COUNTS, {"run": run}).fetchone() or (0, 0)
+        warnings, failures = dq_counts(rows(conn), run)
         cur.execute(
             _UPSERT_RUN,
             (
@@ -193,20 +206,51 @@ def publish(conn: psycopg.Connection[Any], summary: Summary) -> Published:
                 summary.finished_at,
             ),
         )
-    return Published(summary, int(warnings), int(failures))
+    return Published(summary, warnings, failures)
+
+
+def dq_counts(rows: Rows, run_id: str) -> tuple[int, int]:
+    """The run's DQ warnings and failures, from its latest attempt per gate."""
+    warnings, failures = rows(_DQ_COUNTS, (run_id, run_id))[0]
+    return int(warnings), int(failures)
+
+
+def report(published: Published, attempts: int) -> list[str]:
+    """What was published, as lines to print; `attempts` is the DQ attempts copied first."""
+    s = published.summary
+    lines = [f"steps: {s.succeeded} of {len(s.steps)} succeeded"]
+    if s.not_run:
+        lines.append(f"not run: {', '.join(s.not_run)}")
+    for c in s.silver:
+        reasons = ", ".join(
+            f"{q.reason} {q.lines:,}"
+            for q in s.quarantine
+            if (q.source, q.table) == (c.source, c.table)
+        )
+        lines.append(
+            f"silver {c.table}: {c.lines:,} lines, {c.written:,} written, {c.duplicates:,} "
+            f"duplicates, {c.quarantined:,} quarantined{f' ({reasons})' if reasons else ''}"
+        )
+    w, f = published.dq_warnings, published.dq_failures
+    lines.append(
+        f"dq: {w} warning{'' if w == 1 else 's'}, {f} failure{'' if f == 1 else 's'} (the latest "
+        f"attempt per gate); {attempts} attempt{'' if attempts == 1 else 's'} copied"
+    )
+    lines.append("published: ops.pipeline_runs")
+    return lines
 
 
 # The run's latest attempt per gate, as metrics.m11_dq_results takes it (attempts are UTC
 # timestamps, so the greatest is the newest): its warnings and failures.
-_DQ_COUNTS: Final = b"""
+_DQ_COUNTS: Final = """
 SELECT
     coalesce(sum(CASE WHEN r.status = 'warn' THEN 1 ELSE 0 END), 0),
     coalesce(sum(CASE WHEN r.status = 'fail' THEN 1 ELSE 0 END), 0)
 FROM ops.dq_results AS r
 JOIN (
-    SELECT layer, max(attempt) AS attempt FROM ops.dq_results WHERE run_id = %(run)s GROUP BY layer
+    SELECT layer, max(attempt) AS attempt FROM ops.dq_results WHERE run_id = %s GROUP BY layer
 ) AS latest ON latest.layer = r.layer AND latest.attempt = r.attempt
-WHERE r.run_id = %(run)s
+WHERE r.run_id = %s
 """
 
 _UPSERT_RUN: Final = b"""
