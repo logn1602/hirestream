@@ -127,11 +127,11 @@ def test_only_pipeline_roles_may_read_bronze(templates: dict[str, dict[str, Any]
 
 # The destroy path (ADR-0059). `cdk destroy` deletes the stack with the bootstrap's
 # CloudFormation execution role; before the bucket goes, the auto-delete custom resource's
-# Lambda role empties it. Shubh's IAM user may need to empty or delete a bucket by hand. The bronze
-# deny must stop only reads of objects, so none of them is ever refused.
+# Lambda role empties it. The laptop's IAM user may need to empty or delete a bucket by hand. The
+# bronze deny must stop only reads of objects, so none of them is ever refused.
 
 ACCOUNT = "{AWS::AccountId}"
-IAM_USER = f"arn:aws:iam::{ACCOUNT}:user/shubh-admin"
+IAM_USER = f"arn:aws:iam::{ACCOUNT}:user/laptop-admin"
 CFN_EXEC_ROLE = f"arn:aws:iam::{ACCOUNT}:role/cdk-hnb659fds-cfn-exec-role-{ACCOUNT}-us-east-1"
 PIPELINE_ROLE = f"arn:aws:iam::{ACCOUNT}:role/{PIPELINE_ROLE_PREFIX}emr"
 

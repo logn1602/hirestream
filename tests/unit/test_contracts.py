@@ -167,7 +167,7 @@ def test_source_names_match_the_rest_of_the_generator() -> None:
 
 
 def test_the_loader_needs_only_the_standard_library() -> None:
-    """Silver's Spark jobs will import it; they may not import jsonschema (CLAUDE.md). It finds
+    """Silver's Spark jobs will import it; they may not import jsonschema (ADR-0014). It finds
     the folder through `hirestream.resources`, which is standard library only too."""
     for module in (contracts_module, resources):
         tree = ast.parse(Path(module.__file__ or "").read_text())

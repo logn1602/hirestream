@@ -159,8 +159,8 @@ infra-test: ## The stack tests: every template checked against SPEC §16
 infra-synth: ## Synthesize the six stacks into infra/cdk.out, with no credentials and no lookups
 	cd infra && $(CDK) synth --quiet
 
-# --- Cloud (T4.2, ADR-0059): every cloud-* target acts on the billable AWS account. Ask Shubh
-# first, saying what it creates or removes, its cost and its teardown. aws-status only reads. ---
+# --- Cloud (T4.2, ADR-0059): every cloud-* target acts on the billable AWS account. Approve
+# one before it runs: what it creates or removes, its cost, its teardown. aws-status only reads. ---
 CLOUD_PROFILE ?= hirestream
 CLOUD_CDK := cd infra && $(CDK) --profile $(CLOUD_PROFILE)
 CLOUD_AWS := aws --profile $(CLOUD_PROFILE) --region us-east-1

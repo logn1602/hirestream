@@ -1,4 +1,4 @@
-"""Spark code imports only what EMR Serverless will have (CLAUDE.md, ADR-0018).
+"""Spark code imports only what EMR Serverless will have (ADR-0018).
 
 The check follows first-party imports transitively. If a stdlib-only helper such as
 `hirestream.contracts` gained a pydantic import, every Spark job using it would break on EMR, so

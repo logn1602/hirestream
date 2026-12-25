@@ -173,11 +173,11 @@ def test_session_stacks_are_named_alike_everywhere() -> None:
     assert set(persistent.group(1).split()) == set(STACKS) - set(SESSION_STACKS) | {"CDKToolkit"}
 
 
-def test_the_environment_waits_for_shubh_and_admits_only_main() -> None:
+def test_the_environment_waits_for_the_owner_and_admits_only_main() -> None:
     settings = json.loads((ROOT / ".github" / "environments" / "aws-demo.json").read_text())
     assert settings == {
         "wait_timer": 0,
-        # The only reviewer starts every run, so he must be able to approve his own.
+        # The only reviewer starts every run, so they must be able to approve their own.
         "prevent_self_review": False,
         "reviewers": [{"type": "User", "id": 90748064}],  # logn1602
         "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True},

@@ -37,7 +37,7 @@ class FakeMetabase:
         self.ids = iter(range(100, 10_000))
         self.databases: dict[int, dict[str, Any]] = {1: {"id": 1, "name": "Sample Database"}}
         self.collections: dict[int, dict[str, Any]] = {
-            9: {"id": 9, "name": "Shubh's Personal Collection"}
+            9: {"id": 9, "name": "Admin's Personal Collection"}
         }
         self.cards: dict[int, dict[str, Any]] = {}
         self.dashboards: dict[int, dict[str, Any]] = {}

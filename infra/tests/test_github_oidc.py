@@ -173,7 +173,7 @@ def test_reads_are_reads_and_grant_no_data(templates: dict[str, dict[str, Any]])
         ("ssm:GetParameter", f"arn:aws:ssm:us-east-1:{ACCOUNT}:parameter/hirestream/pii-salt"),
         ("kms:Decrypt", f"arn:aws:kms:us-east-1:{ACCOUNT}:key/any"),
         ("secretsmanager:GetSecretValue", f"{SECRETS}{REDSHIFT_ADMIN_SECRET}-Ab12Cd"),
-        ("iam:CreateAccessKey", f"arn:aws:iam::{ACCOUNT}:user/shubh-admin"),
+        ("iam:CreateAccessKey", f"arn:aws:iam::{ACCOUNT}:user/laptop-admin"),
         ("iam:PassRole", f"arn:aws:iam::{ACCOUNT}:role/hirestream-pipeline-emr"),
         ("cloudformation:DeleteStack", f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/x/1"),
         ("emr-serverless:StartJobRun", APPLICATION),

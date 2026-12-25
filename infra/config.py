@@ -66,7 +66,7 @@ EMR_IDLE_STOP_MINUTES: Final = 15
 
 EMR_ACCOUNT_VCPU_QUOTA: Final = 16
 """Service Quotas L-D05C8A75, "Max concurrent vCPUs per account", read on 2026-12-17 (the
-default). The application's cap may not exceed it (ADR-0003 G9); raising it is Shubh's call."""
+default). The application's cap may not exceed it (ADR-0003 G9); raising it needs a new decision."""
 EMR_MAX_VCPU: Final = 16
 EMR_MAX_MEMORY_GB: Final = 64
 EMR_MAX_DISK_GB: Final = 200
@@ -87,7 +87,7 @@ above T4.4's stop point (1.5 times its 3 RPU-hour estimate) and every other sess
 BUDGET_TOTAL_USD: Final = 15
 BUDGET_START: Final = "2026-12-01"
 BUDGET_END: Final = "2027-05-31"
-"""Shubh's budget for Phases 4 and 5 (2026-12-07): a custom period, which AWS deletes after its
+"""The budget for Phases 4 and 5 (2026-12-07): a custom period, which AWS deletes after its
 end date. It alerts on actual spend; forecasts need weeks of history this account doesn't have."""
 BUDGET_ALERT_PERCENTS: Final = (50, 80, 100)
 
