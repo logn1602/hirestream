@@ -1,14 +1,14 @@
-"""`hirestream cloud`: the pipeline's jobs on AWS (SPEC §5.3, ADR-0060, ADR-0062, ADR-0064,
-ADR-0065).
+"""`hirestream cloud`: the pipeline's jobs on AWS (SPEC §5.3, ADR-0060, ADR-0062, ADR-0064 to
+ADR-0066).
 
 `pipeline` runs the daily chain, each step through the commands that follow, and `live-tail` lands
-a held-back lake's next day through Kinesis for it to run. `submit` runs
-silver, gold or a gate on EMR Serverless, `upload` copies a local lake's landed
-files (or its live gold) into the lake bucket, `load` loads gold into Redshift Serverless, and
-`put-salt` puts the PII salt into SSM Parameter Store. Each one bills or writes to the account,
-so this repository's rules have each one approved before it runs (CLAUDE.md), and each prints
-what it will do first. boto3 is imported inside the commands, so the rest of the CLI doesn't pay
-for it.
+a held-back lake's next day through Kinesis for it to run. `submit` runs silver, gold or a gate on
+EMR Serverless, and `upload` copies a local lake's landed files (or its live gold) into the lake
+bucket. On Redshift Serverless, `load` loads gold, `metrics` replaces the views and checks the
+warehouse against the ground truth, and `summary` publishes a run's summary. `put-salt` puts the
+PII salt into SSM Parameter Store. Each one bills or writes to the account, so this repository's
+rules have each one approved before it runs (CLAUDE.md), and each prints what it will do first.
+boto3 is imported inside the commands, so the rest of the CLI doesn't pay for it.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
 
     from hirestream import pipeline
+    from hirestream.chain_runs import LocalRegister
     from hirestream.cloud.aws import Deployment, WarehouseDeployment
     from hirestream.cloud.redshift import DataApi
     from hirestream.cloud.redshift_load import Target
@@ -45,6 +46,10 @@ submit_app = typer.Typer(
     no_args_is_help=True, help="Run one job on EMR Serverless, wait for it, print its output."
 )
 cloud_app.add_typer(submit_app, name="submit")
+metrics_app = typer.Typer(
+    no_args_is_help=True, help="The metrics views on Redshift, and the ground-truth check."
+)
+cloud_app.add_typer(metrics_app, name="metrics")
 
 AsOf = Annotated[
     str | None,
@@ -60,6 +65,7 @@ Flex = Annotated[
 ]
 FLEX_MIN_EXECUTOR_CORES = 4  # EMR refuses Flex executors of 1 or 2 vCPU
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
+GENERATOR_CONFIG = Path("config/generator/base.yaml")
 
 
 @submit_app.command("silver")
@@ -450,6 +456,152 @@ def load(
         typer.echo(_dq_copied(result.dq_attempts))
 
 
+@metrics_app.command("refresh")
+def metrics_refresh() -> None:
+    """Create or replace the metrics views on Redshift from sql/metrics/ (docs/METRICS.md), in one
+    transaction, as `metrics refresh` does in Postgres (ADR-0066). Bills a few RPU-seconds."""
+    from hirestream.cloud import redshift_ops
+    from hirestream.cloud.aws import CloudError
+    from hirestream.warehouse.load import LoadError
+
+    warehouse = _warehouse("cloud metrics refresh")
+    try:
+        views = redshift_ops.refresh_metrics(warehouse.api)
+    except (LoadError, CloudError) as exc:
+        _fail(f"cloud metrics refresh: {exc}")
+    typer.echo(f"{warehouse.shown()}, views: {len(views)}")
+    for name in views:
+        typer.echo(name)
+
+
+@metrics_app.command("check-ground-truth")
+def metrics_check_ground_truth(
+    run_id: Annotated[
+        str | None,
+        typer.Option(
+            help="The generator run whose truth to check. Default: the local lake's only run."
+        ),
+    ] = None,
+    config: Annotated[
+        Path,
+        typer.Option(
+            exists=True, dir_okay=False, help="The generator config holding the hidden-truth bands."
+        ),
+    ] = GENERATOR_CONFIG,
+) -> None:
+    """Check Redshift against the generator's ground truth, which the local lake holds, by the
+    rules `metrics check-ground-truth` checks Postgres with (SPEC §13.2, ADR-0035). Exits 1 if any
+    check fails. Bills the workgroup's RPU-seconds while its queries run."""
+    from hirestream.cloud import redshift_ops
+    from hirestream.cloud.aws import CloudError
+    from hirestream.generator.config import load_config
+    from hirestream.warehouse import ground_truth
+
+    command = "cloud metrics check-ground-truth"
+    lake = _local_register(command).lake
+    try:
+        truth = ground_truth.held(lake / "_runs", run_id)
+    except ground_truth.TruthError as exc:
+        _fail(f"{command}: {exc}")
+    bands, long_in_role = ground_truth.grading(load_config(config, truth.preset))
+    warehouse = _warehouse(command)
+    try:
+        checks = ground_truth.check(
+            redshift_ops.rows(warehouse.api), truth.content, bands, long_in_role
+        )
+    except CloudError as exc:
+        _fail(f"{command}: {exc}")
+    typer.echo(f"run_id={truth.run_id} preset={truth.preset}, {warehouse.shown()}")
+    lines, failed = ground_truth.report(checks)
+    for line in lines:
+        typer.echo(line)
+    if failed:
+        _fail(f"{command}: failed: {', '.join(failed)}")
+
+
+@cloud_app.command("summary")
+def cloud_summary(
+    day: Annotated[str, typer.Option("--date", help="The run's day, YYYY-MM-DD.")],
+    run_id: Annotated[str, typer.Option(help="The run's id, every step's.")],
+    states: Annotated[
+        str,
+        typer.Option(
+            help='Each step\'s state, as JSON: {"ingest-ats": "success", ...}. Steps before the '
+            "first one named keep the state last published for the run, or succeeded; any other "
+            "step left out has none (not_run)."
+        ),
+    ],
+    mode: Annotated[str, typer.Option(help="The run's mode: incremental or bulk.")] = "incremental",
+    started_at: Annotated[
+        str | None, typer.Option(help="When the run started, ISO-8601 (default: unknown).")
+    ] = None,
+) -> None:
+    """Publish a run's summary into Redshift's ops tables, as `run summary` does into Postgres
+    (SPEC §15, ADR-0048, ADR-0066): each step's state, what its silver runs read and quarantined,
+    and its gates' latest results, after copying the DQ attempts Redshift lacks. `cloud pipeline`
+    ends with it. Alerts once when the run failed; exits 0 once published, whatever the run's
+    status, and 1 for a run the register refuses, which publishes nothing. Bills a few
+    RPU-seconds."""
+    from hirestream import alerts, chain_runs, pipeline
+    from hirestream.cloud import chain, redshift_load, redshift_ops
+    from hirestream.cloud.aws import CloudError
+    from hirestream.cloud.register import S3Register
+    from hirestream.warehouse import run_summary as summaries
+    from hirestream.warehouse.load import LoadError
+
+    if mode not in pipeline.MODES:
+        raise typer.BadParameter(f"choose from {', '.join(pipeline.MODES)}", param_hint="--mode")
+    _check_run_id(run_id)
+    try:
+        when = date.fromisoformat(day)
+    except ValueError as exc:
+        raise typer.BadParameter(f"not a YYYY-MM-DD date: {day!r}", param_hint="--date") from exc
+    try:
+        started = None if started_at is None else parse_as_of(started_at)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--started-at") from exc
+    local = _local_register("cloud summary")
+    names = [s.name for s in chain.steps(when, cast("pipeline.Mode", mode), run_id, local.lake)]
+    try:
+        given = summaries.parse_states(states)
+        summaries.steps_of(names, given)  # before anything is read or billed
+    except summaries.SummaryError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--states") from exc
+    warehouse = _warehouse("cloud summary")
+    api, lake, target = warehouse.api, warehouse.lake, warehouse.target
+    try:
+        register = S3Register(warehouse.s3, target.lake_bucket, local.generator_run())
+        chain_runs.verify(register, run_id, when)
+    except chain_runs.RegisterError as exc:
+        _fail(f"cloud summary: {exc}")
+    except chain_runs.RefusedError as exc:
+        _fail(f"cloud summary: refused: {exc}; nothing published")
+    try:
+        redshift_load.apply_ddl(api)
+        steps = summaries.steps_of(
+            names, redshift_ops.with_earlier_states(api, run_id, names, given)
+        )
+        silver, quarantine = summaries.silver_counts(lake, run_id)
+        summary = summaries.Summary(
+            run_id, when, mode, steps, started, datetime.now(UTC), silver, quarantine
+        )
+        attempts = redshift_load.load_dq_results(api, warehouse.s3, lake, run_id, target)
+        published = redshift_ops.publish_summary(api, summary)
+    except (LoadError, CloudError, OSError) as exc:  # OSError: pyarrow's S3 reads
+        _fail(f"cloud summary: {exc}")
+    stopped = f" failed_step={summary.failed_step}" if summary.failed_step else ""
+    typer.echo(
+        f"run_id={run_id} date={when} mode={mode} status={summary.status}{stopped}, "
+        f"{warehouse.shown()}"
+    )
+    for line in summaries.report(published, attempts):
+        typer.echo(line)
+    if summary.status != summaries.SUCCESS:
+        to, problems = alerts.sinks(lambda line: typer.echo(line, err=True))
+        for line in [*problems, *alerts.send([summaries.RunAlert(published)], to)]:
+            typer.echo(line, err=True)
+
+
 @cloud_app.command("pipeline")
 def cloud_pipeline(
     day: Annotated[
@@ -484,16 +636,17 @@ def cloud_pipeline(
 ) -> None:
     """Run the daily chain on AWS from this laptop (ADR-0064), each step in a process of its own:
     the ATS extract and the HRIS check against the local lake, the upload of what landed, silver,
-    the gates and gold on EMR Serverless, then the load into Redshift. Stops at the first step
-    that fails. Refuses, before anything is written, what the run register in the lake bucket
-    refuses (ADR-0054). Bills EMR, Redshift and S3 requests (docs/COST.md). Needs the ats-db and
-    all of a session's stacks but Streaming (`uv run --env-file .env`)."""
+    the gates and gold on EMR Serverless, then the load, the warehouse gate and the metrics views
+    on Redshift. Stops at the first step that fails, then publishes the run's summary into
+    Redshift (`cloud summary`), whatever happened. Refuses, before anything is written, what the
+    run register in the lake bucket refuses (ADR-0054). Bills EMR, Redshift and S3 requests
+    (docs/COST.md). Needs the ats-db and all of a session's stacks but Streaming
+    (`uv run --env-file .env`)."""
     import os
 
     from hirestream import chain_runs, pipeline
     from hirestream.cloud import aws, chain
     from hirestream.cloud.register import S3Register
-    from hirestream.config import PipelineConfigError, load_pipeline_config
 
     if mode not in pipeline.MODES:
         raise typer.BadParameter(f"choose from {', '.join(pipeline.MODES)}", param_hint="--mode")
@@ -504,13 +657,8 @@ def cloud_pipeline(
         )
     if run_id is not None:
         _check_run_id(run_id)
+    local = _local_register("cloud pipeline")
     try:
-        # The lake the sources land in, whatever HIRESTREAM_ENV says; S3's comes from the stacks.
-        root = load_pipeline_config("local").lake_paths().root
-    except PipelineConfigError as exc:
-        raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
-    try:
-        local = chain_runs.LocalRegister.at(root)
         when = pipeline.window_end(local.lake) if day is None else date.fromisoformat(day)
         landed = local.generator_run()
         arrived_by = chain.arrived_by(local.lake, landed, when)
@@ -535,7 +683,7 @@ def cloud_pipeline(
     )
     for step in steps:
         typer.echo(f"  {step.name}: {step.shown()}")
-    typer.echo(f"  not on Redshift yet: {', '.join((*chain.NOT_YET, 'summary'))}")
+    typer.echo("  then the run's summary, whatever happened: hirestream cloud summary")
     if dry_run:
         return
     session, deployment = _connect()
@@ -557,6 +705,8 @@ def cloud_pipeline(
     except chain_runs.RefusedError as exc:
         _fail(f"cloud pipeline: {chain_runs.refusal(exc)}")
     typer.echo(admitted.line())
+    # The rest of a run belongs to the run that stopped, which started when it registered.
+    started = datetime.now(UTC) if from_step is None else admitted.run.registered_at
     on = steps[0].name  # the step running, or the last to start
 
     def on_start(step: pipeline.Step) -> None:
@@ -571,24 +721,43 @@ def cloud_pipeline(
         "HIRESTREAM_ENV": "local",  # the extract and the check read and write the local lake
         "HIRESTREAM_LAKE_ROOT": str(local.lake),
     }
-    try:
-        results = pipeline.run(
-            steps,
+
+    def run(what: list[pipeline.Step]) -> list[pipeline.StepResult]:
+        return pipeline.run(
+            what,
             environ,
             execute=pipeline.execute,
             on_start=on_start,
             on_end=lambda result: typer.echo(pipeline.ended(result)),
         )
+
+    try:
+        results = run(steps)
     except KeyboardInterrupt:
         typer.echo(f"cloud pipeline: interrupted in {on}. `{rest} {on}` runs the rest", err=True)
         raise typer.Exit(code=130) from None
+    last = on
+    states = pipeline.states(steps, results)
+    closing = chain.summary(when, cast("pipeline.Mode", mode), rid, states, started)
+    publishes = f"`{closing.shown()}` publishes it"
+    try:
+        published = run([closing])
+    except KeyboardInterrupt:
+        typer.echo(f"cloud pipeline: interrupted in the summary. {publishes}", err=True)
+        raise typer.Exit(code=130) from None
     typer.echo("")
-    for line in pipeline.table(results):
+    for line in pipeline.table([*results, *published]):
         typer.echo(line)
+    if not published[0].ok:
+        typer.echo(f"cloud pipeline: the run's summary wasn't published. {publishes}", err=True)
     if not results[-1].ok:
         skipped = [step.name for step in steps[len(results) :]]
         after = f"; not run: {', '.join(skipped)}" if skipped else ""
-        _fail(f"cloud pipeline: {on} failed{after}. Once it is fixed, `{rest} {on}` runs the rest")
+        _fail(
+            f"cloud pipeline: {last} failed{after}. Once it is fixed, `{rest} {last}` runs the rest"
+        )
+    if not published[0].ok:
+        raise typer.Exit(code=1)
 
 
 @cloud_app.command("live-tail")
@@ -603,7 +772,7 @@ def cloud_live_tail(
     ] = None,
     config: Annotated[
         Path, typer.Option(exists=True, dir_okay=False, help="Generator config.")
-    ] = Path("config/generator/base.yaml"),
+    ] = GENERATOR_CONFIG,
     timeout_minutes: Annotated[
         int, typer.Option(min=1, help="How long to wait for Firehose to deliver the day.")
     ] = 20,
@@ -620,21 +789,16 @@ def cloud_live_tail(
     from hirestream import chain_runs
     from hirestream.cloud import aws, streams
     from hirestream.cloud.register import S3Register
-    from hirestream.config import PipelineConfigError, load_pipeline_config
     from hirestream.generator.ats_db import AtsDbError, resolve_ats_dsn
     from hirestream.generator.config import load_config
     from hirestream.generator.errors import LiveTailError, StreamDeliveryError
     from hirestream.generator.live_tail import exit_on_sigterm, run_live_tail, the_run
 
+    lake = _local_register("cloud live-tail").lake
     try:
-        root = load_pipeline_config("local").lake_paths().root
-    except PipelineConfigError as exc:
-        raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
-    try:
-        lake = chain_runs.LocalRegister.at(root).lake
         run = the_run(lake)[1]
         when = None if day is None else date.fromisoformat(day)
-    except (chain_runs.RegisterError, LiveTailError) as exc:
+    except LiveTailError as exc:
         _fail(f"cloud live-tail: {exc}")
     except ValueError as exc:
         raise typer.BadParameter(f"not a YYYY-MM-DD date: {day!r}", param_hint="--date") from exc
@@ -743,6 +907,20 @@ def _check_run_id(run_id: str) -> None:
             "letters, digits, '.', '_', ':' and '-', starting with a letter or digit",
             param_hint="--run-id",
         )
+
+
+def _local_register(command: str) -> LocalRegister:
+    """The run register of the local lake, where the sources land, whatever HIRESTREAM_ENV says;
+    the lake in S3 comes from the stacks. Exits 1, in `command`'s name, if it isn't local."""
+    from hirestream import chain_runs
+    from hirestream.config import PipelineConfigError, load_pipeline_config
+
+    try:
+        return chain_runs.LocalRegister.at(load_pipeline_config("local").lake_paths().root)
+    except PipelineConfigError as exc:
+        raise typer.BadParameter(str(exc), param_hint="config/pipeline") from exc
+    except chain_runs.RegisterError as exc:
+        _fail(f"{command}: {exc}")
 
 
 def _lake_bucket() -> tuple[boto3.Session, str]:

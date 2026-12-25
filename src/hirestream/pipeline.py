@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -55,7 +56,8 @@ class Step:
         return [sys.executable, "-m", "hirestream", *self.args]
 
     def shown(self) -> str:
-        return " ".join(("hirestream", *self.args))
+        """The command as a shell takes it: a summary's states are JSON, which needs quotes."""
+        return shlex.join(("hirestream", *self.args))
 
 
 def as_of(day: date) -> datetime:

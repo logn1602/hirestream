@@ -65,13 +65,15 @@ def with_earlier_states(
     Such a step keeps the state the run's last summary published. If nothing was published, as
     when a lost sign-in stopped the run and its summary alike, a step before the first given one
     succeeded: a chain stops at the first step that fails, and the run was resumed after it."""
+    first = min((chain.index(step) for step in given if step in chain), default=0)
+    if not first:
+        return dict(given)
     published = {
         str(step): str(state)
         for step, state in api.query(
             f"SELECT step, state FROM ops.pipeline_run_steps WHERE run_id = {literal(run_id)}"
         )
     }
-    first = min((chain.index(step) for step in given if step in chain), default=0)
     earlier: dict[str, str | None] = {
         step: published.get(step, SUCCESS) for step in chain[:first] if step not in given
     }
