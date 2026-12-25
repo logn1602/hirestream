@@ -234,6 +234,38 @@ def test_a_gate_whose_blocking_check_failed_exits_1(
     assert "dq run: 1 blocking check failed: S-JB-90 (silver.jobboard_events)" in captured.err
 
 
+@pytest.mark.parametrize(("held", "code"), [(3, 0), (2, 1)])
+def test_the_warehouse_gate_judges_the_counts_the_spec_brings(
+    spark: SparkSession,
+    board_lake: Lake,
+    capsys: pytest.CaptureFixture[str],
+    held: int,
+    code: int,
+) -> None:
+    against_lake = CheckSpec(
+        "X-90",
+        "warehouse",
+        "warehouse.counts",
+        "reconciliation",
+        "error",
+        True,
+        "the warehouse holds the lake's events",
+        {
+            "tables": ["silver.jobboard_events"],
+            "sql": "SELECT w.table_name, w.rows AS left, s.n AS right FROM warehouse_counts w "
+            "CROSS JOIN (SELECT count(*) AS n FROM silver_jobboard_events) s",
+        },
+    )
+    args = {
+        "layer": "warehouse",
+        "checks": [dataclasses.asdict(against_lake)],
+        "counts": {"jobboard_events": held},
+    }
+    assert run(spark, board_lake, "dq", args, run_id=f"dq-w{held}") == code
+    outcome = "pass 0" if code == 0 else "fail 1"
+    assert f"X-90 warehouse.counts: {outcome} (threshold 0)" in capsys.readouterr().out
+
+
 def test_a_job_that_stops_on_its_inputs_exits_1(
     spark: SparkSession, emr_lake: Lake, capsys: pytest.CaptureFixture[str]
 ) -> None:

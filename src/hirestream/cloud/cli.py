@@ -28,10 +28,14 @@ from hirestream.jobs import HASHED_SOURCES, SILVER_MODES, SILVER_SOURCES, iso, p
 
 if TYPE_CHECKING:
     import boto3
+    from mypy_boto3_s3 import S3Client
 
     from hirestream import pipeline
-    from hirestream.cloud.aws import Deployment
+    from hirestream.cloud.aws import Deployment, WarehouseDeployment
+    from hirestream.cloud.redshift import DataApi
+    from hirestream.cloud.redshift_load import Target
     from hirestream.config import EmrConfig, PipelineConfig
+    from hirestream.warehouse.gold_files import FileSystemLake
 
 cloud_app = typer.Typer(
     no_args_is_help=True,
@@ -153,7 +157,7 @@ def submit_gold(
 
 @submit_app.command("dq")
 def submit_dq(
-    layer: Annotated[str, typer.Option(help="The gate: silver or gold.")],
+    layer: Annotated[str, typer.Option(help="The gate: silver, gold or warehouse.")],
     checks: Annotated[
         str | None,
         typer.Option(help="Comma-separated check ids, e.g. S-JB-01. Default: the layer's all."),
@@ -164,11 +168,16 @@ def submit_dq(
     ] = None,
     flex: Flex = False,
 ) -> None:
-    """Run a gate's checks on EMR Serverless, as `dq run` does locally. The warehouse gate
-    counts the warehouse, so it runs where the warehouse is reachable, not here."""
+    """Run a gate's checks on EMR Serverless, as `dq run` does locally. For the warehouse gate,
+    which EMR can't reach the warehouse for, Redshift's gold tables are counted from here first,
+    and the DQ results Redshift lacks are copied into it afterwards, whatever the gate found
+    (ADR-0066): that bills a few RPU-seconds as well."""
     if layer not in EMR_DQ_LAYERS:
         raise typer.BadParameter(f"choose from {', '.join(EMR_DQ_LAYERS)}", param_hint="--layer")
     wanted = None if checks is None else [c.strip() for c in checks.split(",") if c.strip()]
+    rid = run_id or _new_run_id("dq")
+    _check_run_id(rid)
+    warehouse = _warehouse("cloud submit") if layer == "warehouse" else None
 
     def args(config: PipelineConfig) -> dict[str, Any]:
         from hirestream.config import PipelineConfigError, load_dq_checks
@@ -186,9 +195,14 @@ def submit_dq(
                     param_hint="--checks",
                 )
             specs = [s for s in specs if s.id in wanted]
-        return {"layer": layer, "checks": [dataclasses.asdict(s) for s in specs]}
+        counts = {} if warehouse is None else {"counts": _warehouse_counts(warehouse)}
+        return {"layer": layer, "checks": [dataclasses.asdict(s) for s in specs], **counts}
 
-    _submit("dq", args, as_of=as_of, run_id=run_id, kind="dq", flex=flex)
+    passed = _run_job("dq", args, as_of=as_of, run_id=rid, kind="dq", flex=flex)
+    # The last gate of a run, so no load follows it to bring its results in.
+    copied = warehouse is None or _copy_dq_results(warehouse, rid)
+    if not (passed and copied):
+        raise typer.Exit(code=1)
 
 
 @submit_app.command("check")
@@ -201,7 +215,13 @@ def submit_check(
     _submit("check", lambda config: {}, as_of=None, run_id=run_id, kind="check", flex=flex)
 
 
-def _submit(
+def _submit(job: str, args: Callable[[PipelineConfig], Mapping[str, Any]], **options: Any) -> None:
+    """Run the job (`_run_job`); exits 1 unless it succeeded."""
+    if not _run_job(job, args, **options):
+        raise typer.Exit(code=1)
+
+
+def _run_job(
     job: str,
     args: Callable[[PipelineConfig], Mapping[str, Any]],
     *,
@@ -210,7 +230,8 @@ def _submit(
     kind: str,
     hashes: bool = False,
     flex: bool = False,
-) -> None:
+) -> bool:
+    """Run one job on EMR Serverless and print what it printed; whether it succeeded."""
     from hirestream.cloud import emr, package
     from hirestream.cloud.aws import CloudError
     from hirestream.cloud.jobspec import JobSpec
@@ -232,10 +253,9 @@ def _submit(
         built = package.build()
     except package.PackagingError as exc:
         _fail(f"cloud submit: {exc}")
-    started = datetime.now(UTC)
     spec = JobSpec(
         job=job,
-        run_id=run_id or f"{started:%Y%m%dT%H%M%SZ}-{kind}-{secrets.token_hex(2)}",
+        run_id=run_id or _new_run_id(kind),
         as_of=iso(moment),
         lake_root=deployment.lake_root,
         region=deployment.region,
@@ -280,8 +300,42 @@ def _submit(
         f"{billed.get('vCPUHour', 0):.3f} vCPU-hours, {billed.get('memoryGBHour', 0):.3f} "
         f"GB-hours, {billed.get('storageGBHour', 0):.3f} storage GB-hours"
     )
-    if result.state != "SUCCESS":
-        raise typer.Exit(code=1)
+    return bool(result.state == "SUCCESS")
+
+
+def _warehouse_counts(warehouse: _Warehouse) -> dict[str, int]:
+    """Each gold table's rows in Redshift, for X-04; exits 1 if it can't be asked."""
+    from hirestream.cloud import redshift_ops
+    from hirestream.cloud.aws import CloudError
+    from hirestream.transforms import gold
+    from hirestream.warehouse.load import LoadError
+
+    try:
+        counts = redshift_ops.table_counts(warehouse.api, gold.TABLES)
+    except (LoadError, CloudError) as exc:
+        _fail(f"cloud submit: cannot count the warehouse's tables: {exc}")
+    typer.echo(f"cloud submit: counted {len(counts)} gold tables in {warehouse.shown()}")
+    return counts
+
+
+def _copy_dq_results(warehouse: _Warehouse, run_id: str) -> bool:
+    """Every recorded DQ attempt Redshift lacks, into `ops.dq_results`. False, said on stderr,
+    when they can't be copied: they stay in the lake for the next load or summary."""
+    from hirestream.cloud import redshift_load
+    from hirestream.cloud.aws import CloudError
+
+    try:
+        copied = redshift_load.load_dq_results(
+            warehouse.api, warehouse.s3, warehouse.lake, run_id, warehouse.target
+        )
+    except (CloudError, OSError) as exc:  # OSError: pyarrow's S3 reads
+        typer.echo(
+            f"cloud submit: the results stay in the lake, not copied to the warehouse: {exc}",
+            err=True,
+        )
+        return False
+    typer.echo(_dq_copied(copied))
+    return True
 
 
 @cloud_app.command("upload")
@@ -354,42 +408,30 @@ def load(
     ADR-0062), as `hirestream load` does into Postgres: only what changed, each table copied
     into staging, checked against its Parquet, then published in one transaction that checks it
     again. Bills the workgroup's RPU-seconds while statements run (docs/COST.md)."""
-    from hirestream.cloud import aws, redshift, redshift_load
+    from hirestream.cloud import aws, redshift_load
     from hirestream.warehouse import load as loads
 
     try:
         names = loads.chosen(tables)
     except ValueError as exc:
         raise typer.BadParameter(str(exc), param_hint="--tables") from exc
-    started = datetime.now(UTC)
-    rid = run_id or f"{started:%Y%m%dT%H%M%SZ}-load-{secrets.token_hex(2)}"
+    rid = run_id or _new_run_id("load")
     _check_run_id(rid)
-    try:
-        session = aws.session()
-        found = aws.resolve_warehouse(
-            session.client("cloudformation"), session.client("redshift-serverless")
-        )
-    except aws.CloudError as exc:
-        _fail(f"cloud load: {exc}")
+    warehouse = _warehouse("cloud load")
     count = len(names)
     typer.echo(
-        f"cloud load: {count} gold table{'' if count == 1 else 's'} from s3://{found.lake_bucket}"
-        f" into workgroup {found.workgroup}, database {found.database}, run {rid}"
+        f"cloud load: {count} gold table{'' if count == 1 else 's'} from "
+        f"s3://{warehouse.target.lake_bucket} into {warehouse.shown()}, run {rid}"
         f"{', every table in full' if full else ''}"
-    )
-    api = redshift.DataApi(
-        session.client("redshift-data"),
-        redshift.Warehouse(found.workgroup, found.database, found.secret_arn),
-        echo=lambda line: typer.echo(line, err=True),
     )
     try:
         result = redshift_load.load(
-            api,
-            session.client("s3"),
-            redshift_load.s3_lake(session, found.lake_bucket),
+            warehouse.api,
+            warehouse.s3,
+            warehouse.lake,
             names,
             rid,
-            redshift_load.Target(found.lake_bucket, found.copy_role_arn),
+            warehouse.target,
             full=full,
             echo=typer.echo,
         )
@@ -404,6 +446,8 @@ def load(
         raise typer.Exit(code=130) from None
     for t in result.tables:
         typer.echo(loads.describe(t))
+    if result.dq_attempts:
+        typer.echo(_dq_copied(result.dq_attempts))
 
 
 @cloud_app.command("pipeline")
@@ -476,8 +520,7 @@ def cloud_pipeline(
         raise typer.BadParameter(str(exc), param_hint="--date") from exc
     except ValueError as exc:
         raise typer.BadParameter(f"not a YYYY-MM-DD date: {day!r}", param_hint="--date") from exc
-    started = datetime.now(UTC)
-    rid = run_id or f"{started:%Y%m%dT%H%M%SZ}-pipeline-{secrets.token_hex(2)}"
+    rid = run_id or _new_run_id("pipeline")
     steps = chain.steps(
         when, cast("pipeline.Mode", mode), rid, local.lake, flex=flex, arrived_by=arrived_by
     )
@@ -685,6 +728,14 @@ def put_salt(
     typer.echo(f"cloud put-salt: {salt.PARAMETER} {outcome} (salt fingerprint {key.fingerprint})")
 
 
+def _new_run_id(kind: str) -> str:
+    return f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{kind}-{secrets.token_hex(2)}"
+
+
+def _dq_copied(attempts: int) -> str:
+    return f"dq results: {attempts:,} attempt{'' if attempts == 1 else 's'} copied to the warehouse"
+
+
 def _check_run_id(run_id: str) -> None:
     """A run id names keys (the load's manifests, the run's register) and goes into SQL."""
     if not RUN_ID.fullmatch(run_id):
@@ -706,6 +757,41 @@ def _lake_bucket() -> tuple[boto3.Session, str]:
     if "LakeBucketName" not in outputs:
         _fail("cloud: HirestreamLake has no output LakeBucketName: deploy it again")
     return session, outputs["LakeBucketName"]
+
+
+@dataclasses.dataclass(frozen=True)
+class _Warehouse:
+    """Redshift Serverless as a command reaches it, with the lake bucket it copies from."""
+
+    found: WarehouseDeployment
+    api: DataApi
+    s3: S3Client
+    lake: FileSystemLake
+    target: Target
+
+    def shown(self) -> str:  # never the secret's ARN, which holds the account id
+        return f"workgroup {self.found.workgroup}, database {self.found.database}"
+
+
+def _warehouse(command: str) -> _Warehouse:
+    """Sign in and find HirestreamWarehouse; exits 1, in `command`'s name, without it."""
+    from hirestream.cloud import aws, redshift, redshift_load
+
+    try:
+        session = aws.session()
+        found = aws.resolve_warehouse(
+            session.client("cloudformation"), session.client("redshift-serverless")
+        )
+        lake = redshift_load.s3_lake(session, found.lake_bucket)
+    except aws.CloudError as exc:
+        _fail(f"{command}: {exc}")
+    api = redshift.DataApi(
+        session.client("redshift-data"),
+        redshift.Warehouse(found.workgroup, found.database, found.secret_arn),
+        echo=lambda line: typer.echo(line, err=True),
+    )
+    target = redshift_load.Target(found.lake_bucket, found.copy_role_arn)
+    return _Warehouse(found, api, session.client("s3"), lake, target)
 
 
 def _connect() -> tuple[boto3.Session, Deployment]:
