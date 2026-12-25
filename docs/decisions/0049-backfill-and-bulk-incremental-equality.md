@@ -124,7 +124,7 @@
   No transform needed a fix.
 - **The daily DAG on a backfilled lake now matches the live tail:** each daily run reads only the
   HRIS snapshots up to its day, as T3.4's live tail will deliver them.
-- **`equality-tiny` is not a required check yet:** Shubh's call, as `airflow` was (T3.2). It
+- **`equality-tiny` is not a required check yet:** a separate decision, as `airflow` was (T3.2). It
   always reports, so making it required later needs only `.github/rulesets/main.json`.
 - **PRs that change the transforms take longer in CI:** `equality-tiny` is the slowest job.
 

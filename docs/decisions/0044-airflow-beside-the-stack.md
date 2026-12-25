@@ -8,13 +8,13 @@
 - **SPEC §2.1 and §15:** Airflow is the latest stable 3.x on the official image with
   LocalExecutor, extended with Java 17, the pinned pyspark and the project's wheel. DAGs are thin
   wrappers over the CLI (`@task.bash` or BashOperator) with 2 retries, exponential backoff,
-  per-task timeouts and `max_active_runs=1`. CLAUDE.md: all logic lives in the package.
+  per-task timeouts and `max_active_runs=1`. The project's rule: all logic lives in the package.
 - **Airflow 3.4.0** (2026-11-06) is the latest stable 3.x. Its `apache/airflow:3.4.0-python3.11`
   image is Debian 13 ("Docker Hardened Images"), Python 3.11.18, with the FAB, standard and
   postgres providers. It has no Java and no `ps`.
 - **Airflow and hirestream disagree on versions:** Airflow 3.4.0's constraints pin pyarrow
   25.0.1, and hirestream's lock needs pyarrow 26.0.1 or later.
-- **Shubh's calls (2026-12-03):** the 3.4.0 image and the Temurin 17 JRE, pinned to an exact
+- **Decided (2026-12-03):** the 3.4.0 image and the Temurin 17 JRE, pinned to an exact
   patch tag or digest rather than `17-jre`; hirestream in its own virtualenv in the image; a CI
   job that builds the image and tests the DAGs, which, if it becomes a required check, always
   runs and exits early when `airflow/` and `docker/` are unchanged.
@@ -81,7 +81,7 @@
    step compares with the PR's base, or the push's previous commit, and the job ends there when
    nothing in `airflow/`, `docker/`, `.dockerignore`, `pyproject.toml`, `uv.lock` or the
    workflow changed. The last three are included because they decide what the image holds.
-   Making it a required check is Shubh's call (RUNBOOK "Branch protection").
+   Making it a required check is a separate decision (RUNBOOK "Branch protection").
 
 ## Measured
 On the laptop (Docker Desktop, 7.75 GiB and 10 CPUs) beside the running stack, 2026-12-03:

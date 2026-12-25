@@ -5,7 +5,7 @@
 - **Task:** T2.17
 
 ## Context
-- **Pace rule 5 and ADR-0037:** the smoke runs at full once, at the end of Phase 2. Every Spark
+- **The smoke rule (ADR-0037):** the smoke runs at full once, at the end of Phase 2. Every Spark
   job runs on Spark's default 1 GB driver heap, and a job near its limit gets a plan change,
   never more memory.
 - **What had never run at full:** `dim_employee` (a window over every snapshot, ADR-0026),
@@ -53,7 +53,7 @@
    collection. The numbers are under Consequences.
 
 ## Alternatives considered
-- **More driver memory:** ruled out by CLAUDE.md as a fix. It would also hide the next size up:
+- **More driver memory:** ruled out as a fix by a project rule. It would also hide the next size up:
   the plan held every key of a scan task at once.
 - **`count(*) - count(DISTINCT keys)`:** Spark plans a distinct count as the same partial
   aggregate on the keys, in the same scan tasks.

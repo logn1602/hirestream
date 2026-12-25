@@ -33,7 +33,7 @@ measurement against.
 - **T1.10a (this ADR):** ground truth, calibration and the report. No simulated number moves:
   every existing pin stays as it was.
 - **T1.10b:** tune parameters to the targets at dev, checked over five seeds, with an ADR for every
-  parameter change (CLAUDE.md).
+  parameter change.
 
 ### 2. Files
 Both go in `<lake>/_runs/<run_id>/`, beside `manifest.json`.
@@ -58,7 +58,7 @@ Both go in `<lake>/_runs/<run_id>/`, beside `manifest.json`.
 - **Rule:** an ATS fact's month is the UTC month of its stored timestamp. Offers extended use
   `extended_ms`; accepted, declined and rescinded use `decided_ms`; hires use the offer's
   `start_date`.
-- **Why:** the warehouse stores UTC (CLAUDE.md: "All timestamps are UTC after bronze"), so it can
+- **Why:** the warehouse stores UTC (all timestamps are UTC after bronze), so it can
   reproduce these counts exactly.
 
 ### 5. The ATS section

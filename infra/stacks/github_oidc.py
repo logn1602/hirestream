@@ -74,7 +74,7 @@ class GithubOidcStack(cdk.Stack):
                 conditions={
                     "StringEquals": {
                         f"{GITHUB_OIDC_HOST}:aud": "sts.amazonaws.com",
-                        # Only jobs in the Environment that needs Shubh's approval; not any
+                        # Only jobs in the Environment that needs the owner's approval; not any
                         # branch, pull request or fork. In GitHub's immutable form, with the
                         # ids: the form without them never matches this repository's tokens.
                         f"{GITHUB_OIDC_HOST}:sub": (

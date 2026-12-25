@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-02
 - **Task:** T2.16
-- **Deviates from:** SPEC §10.2's `dim_employee` columns: adds `role_start_date` (Shubh's call,
+- **Deviates from:** SPEC §10.2's `dim_employee` columns: adds `role_start_date` (decided
   in T2.15's review).
 
 ## Context

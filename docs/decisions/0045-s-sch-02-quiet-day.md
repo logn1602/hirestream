@@ -26,7 +26,7 @@
 - **Why it matters now:** T3.2 runs the gates daily, and Phase 3's exit wants 14 days with no
   manual step. Under SPEC's line, a stray line would stop the daily DAG about once every six
   weeks at dev.
-- **Shubh's call (2026-12-03):** at least 3 quarantined lines, ADR-0031's recommendation.
+- **Decided (2026-12-03):** at least 3 quarantined lines, ADR-0031's recommendation.
 
 ## Decision
 1. **S-SCH-02 fails above 1% only when the run quarantined at least 3 lines.** Past 1% with one

@@ -7,9 +7,9 @@
 ## Context
 HireStream makes decisions that are not obvious from the code: which EMR release to use, how
 local and cloud differ, and why one tool was picked over another. The spec (`docs/SPEC.md`) holds
-defaults, and some of those defaults will turn out wrong or out of date. `CLAUDE.md` says to stop
+defaults, and some of those defaults will turn out wrong or out of date. The rule is to stop
 and write an ADR instead of drifting from the spec without a trace. Every decision also has to be
-defensible in an interview, so the reasoning must survive after the conversation that produced it.
+explained months later, so the reasoning is written down when the decision is made.
 
 ## Decision
 Record each significant decision as an Architecture Decision Record in `docs/decisions/`.

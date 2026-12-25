@@ -19,8 +19,8 @@ What the spec leaves open, or makes awkward:
   without `timezone`, against §7.2's "with offset". ADR-0011 left T1.9 to decide whether contracts
   describe the bug or validation leaves it out.
 - **Who can read the files.** Silver (§9.1) must parse against the contracts in Spark, which can't
-  import jsonschema (CLAUDE.md: stdlib, pyspark and `requirements-spark.txt` only; jsonschema needs
-  the compiled `rpds-py`).
+  import jsonschema (Spark code uses only the stdlib, pyspark and `requirements-spark.txt`;
+  jsonschema needs the compiled `rpds-py`).
 - **COE-001 (§19)** needs Phase 2 silver to accept the job board's renamed `requisition_id` as a
   valid event with `req_id = null`. A strict contract rejects it.
 - **Dialect:** which JSON Schema features, and how strict.
@@ -77,7 +77,7 @@ version.
   `additionalProperties` point at the missing or unexpected key.
 
 ### 4. The timezone-bug build fails on purpose
-The contracts don't describe the bug, and tests don't skip it (decided with Shubh).
+The contracts don't describe the bug, and tests don't skip it.
 - **Correct builds** (scheduling 1.2.4, 1.3.1, 2.0.0; job board 3.2.0, 3.3.0) must have no
   violations.
 - **The 1.3.0 build's start events** must have exactly:

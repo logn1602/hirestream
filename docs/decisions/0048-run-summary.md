@@ -132,5 +132,5 @@
   would show none. A run publishes at its end, so this doesn't happen in practice.
 - **A bulk run reads every line of bronze,** so its quarantine rate is the history's, not a day's.
 - **Phase 4 writes the same rows into Redshift.** These tables use nothing Redshift lacks.
-- **Shubh's Metabase gets the new cards at the next `make dashboards`.** The Pipeline Health
+- **The local Metabase gets the new cards at the next `make dashboards`.** The Pipeline Health
   screenshot predates them.

@@ -16,7 +16,7 @@
 - **CI never ran them.** Both take 9 minutes at tiny on the laptop (557 s on 2026-12-06), and
   `e2e-tiny`'s budget is 10 minutes (SPEC §17). A change could break a drill and merge, and
   nobody would hear until someone ran `make drills`.
-- **Shubh's call (2026-12-06):** nightly and after the merge, never on a pull request, beside
+- **Decided (2026-12-06):** nightly and after the merge, never on a pull request, beside
   `equality.yml` and not a required check.
 - **What the drills depend on isn't what the equality test depends on.** `equality.yml`'s filter
   leaves out the gates and the warehouse, since they write no table it compares. The drills
@@ -43,9 +43,9 @@
    runs `make drills` under `timeout` for 45 minutes and fails with an error line; the job's
    `timeout-minutes` (55) is a backstop, since GitHub reports a job past it as cancelled.
 5. **Not a required check:** it never reports on a pull request.
-6. **A failed run on main is the next task,** as ADR-0050 decided for `equality`: `/next-task`
-   and the session protocol in `CLAUDE.md` check both workflows, and the fix's PROGRESS row
-   names every run it answers.
+6. **A failed run on main is the next task,** as ADR-0050 decided for `equality`: both
+   workflows are checked before a task is taken, and the fix's PROGRESS row names every run it
+   answers.
 7. **`equality.yml`'s filter takes `sql/ats_source/**` too.** The generator creates the ATS
    source with `sql/ats_source/001_schema.sql`, and the equality test extracts from it, but
    ADR-0050's list missed it (found while writing this filter).
@@ -54,7 +54,7 @@
 - **A second job in `equality.yml`:** a workflow has one `paths` filter, so either a change to a
   gate would start the 43-minute equality run, or a change to the warehouse would skip the
   drills.
-- **In `ci.yml`, on every pull request:** not Shubh's call, and every PR that touches the
+- **In `ci.yml`, on every pull request:** ruled out above, and every PR that touches the
   pipeline would wait for the slowest job.
 - **At dev as well:** the drills take several times as long at dev, likely over an hour on a
   runner. S-SCH-06 was measured at both presets (ADR-0056), and `make drills PRESET=dev` stays

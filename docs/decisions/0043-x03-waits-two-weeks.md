@@ -16,7 +16,7 @@
   days after it happens (`chaos.hris.retro_effective_days`, ADR-0005 §6). The row then carries
   its true `job_effective_date`, so gold still matches it to the hire (within 7 days, ADR-0026),
   but only once the file that shows it has arrived.
-- **Shubh's call (2026-12-03):** the same change as X-02, 14 days, with the same test, in its own
+- **Decided (2026-12-03):** the same change as X-02, 14 days, with the same test, in its own
   PR.
 
 ## Decision
@@ -34,7 +34,7 @@
 ## Alternatives considered
 - **Keep X-03 at 7 days:** it would warn on correct data, as X-02 did, and also on any move
   exported 8 to 14 days late.
-- **More than 14, for margin over late exports too:** Shubh chose the same 14 as X-02. A late
+- **More than 14, for margin over late exports too:** we chose the same 14 as X-02. A late
   export of 14 days whose file is also the missing snapshot day is the one case left at the edge.
 
 ## Consequences

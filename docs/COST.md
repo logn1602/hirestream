@@ -1,7 +1,8 @@
 # COST: HireStream
 
 Cloud cost: a written estimate before the first deploy (T4.2), then the actual cost of every cloud
-session, logged once AWS has settled the day. Rules: `CLAUDE.md` → Cloud and cost guardrails.
+session, logged once AWS has settled the day. Rules: SPEC §16, "Cost rules", and the guardrails
+below.
 
 Actuals come from the daily tripwire's own history, which is free: `aws budgets
 describe-budget-performance-history --budget-name hirestream-daily-tripwire --account-id <id>`
@@ -37,7 +38,7 @@ data lags by hours. The brakes that act at once are the Redshift limit and the E
 
 | Guardrail | Setting | What it stops | Where |
 |---|---|---|---|
-| Total budget `hirestream-total` | $15 from 2026-12-01 to 2027-05-31 (custom period; AWS deletes it after), actual spend, credits and refunds excluded; alerts at 50, 80 and 100% ($7.50, $12, $15) to the topic and the address | Phases 4 and 5 drifting past Shubh's ceiling; T5.3 counts against it too | `infra/stacks/monitoring.py` |
+| Total budget `hirestream-total` | $15 from 2026-12-01 to 2027-05-31 (custom period; AWS deletes it after), actual spend, credits and refunds excluded; alerts at 50, 80 and 100% ($7.50, $12, $15) to the topic and the address | Phases 4 and 5 drifting past the ceiling; T5.3 counts against it too | `infra/stacks/monitoring.py` |
 | Daily tripwire `hirestream-daily-tripwire` | $1 a day, actual spend, credits excluded; AWS judges the previous full day | Something left running: expected on a session day, a leak on any other | `infra/stacks/monitoring.py` |
 | Redshift Serverless usage limit | 5 RPU-hours a day, breach action `deactivate` (no user queries until the next UTC day); 4 RPU base, 8 at most | Redshift past $1.88 a day | `infra/stacks/warehouse.py` |
 | EMR Serverless maximum capacity | 16 vCPU, 64 GB, 200 GB of disk: the account's vCPU quota (L-D05C8A75); auto-stop after 15 idle minutes; no pre-initialized capacity; each job stopped by EMR after 60 minutes and cancelled by `cloud submit` when it stops waiting (ADR-0060) | Spark past about $0.97 an hour; billing while idle | `infra/stacks/compute.py` |
@@ -45,7 +46,7 @@ data lags by hours. The brakes that act at once are the Redshift limit and the E
 | Tags | `project=hirestream`, `owner=logn1602`, `env=demo` on every resource that takes tags, budgets included; a stack test fails on a billable type without them. Activate `project` as a cost allocation tag in the Billing console once (free; it counts from that day) | Spend no one can attribute | `infra/app.py`, `test_app.py` |
 | No NAT gateway, internet gateway, Elastic IP, interface endpoint or customer-managed KMS key | A stack test fails on any of them | Hourly charges that never stop | `test_app.py` |
 | Teardown | `make cloud-destroy` stops the EMR application, removes a session's stacks (Lake, Streaming, Compute, Warehouse), deletes the log groups their Lambdas made (`infra/sweep-logs.sh`) and the warehouse's admin secret if Redshift left it (`infra/sweep-secrets.sh`), and then runs `make aws-status`, which exits 1 if anything of a session is left in any Region. HirestreamMonitoring, HirestreamGithubOidc and `CDKToolkit` stay, free while idle | A forgotten deployment: about $0.75 a day, $0.72 of it Kinesis | `Makefile`, `infra/status.sh` |
-| Approval and the stop rule | Every `make cloud-*` target asks Shubh first, with what it creates or removes, the cost and the teardown. A session that reaches 1.5 times its estimate stops and is re-planned with him | Surprises | `CLAUDE.md` |
+| Approval and the stop rule | Every `make cloud-*` target is approved before it runs, against what it creates or removes, the cost and the teardown. A session that reaches 1.5 times its estimate stops and is re-planned | Surprises | RUNBOOK "Cloud" |
 
 The worst a guardrail lets through: an hour of EMR at the cap ($0.97) plus a day of Redshift at the
 limit ($1.88) plus a forgotten stream for a day ($0.72) is $3.57, below the $15 total.
@@ -86,9 +87,9 @@ per billed minute, and a run of the daily chain is 7 Spark jobs. The dev lake is
 
 T4.6d: the bulk EMR run $0.21; the Redshift load, checks and metrics $0.48; three live-tail days
 $0.72; Kinesis and Firehose $0.16; S3 and the rest $0.40: $1.97. It was $3.65 with seven drain-day
-runs, one for each later day that late lines arrive on, which Shubh had kept on 2026-12-17. With
-Kinesis the late lines all arrive with the last day, so those runs would find nothing new, and Shubh
-dropped them on 2026-12-24 (ADR-0065). T4.6c then added two things to each of its four runs: a small
+runs, one for each later day that late lines arrive on, which were kept on 2026-12-17. With
+Kinesis the late lines all arrive with the last day, so those runs would find nothing new, and they
+were dropped on 2026-12-24 (ADR-0065). T4.6c then added two things to each of its four runs: a small
 EMR job for the warehouse gate ($0.006 to $0.03), and a second wake of the Redshift workgroup after
 that job, to copy the gate's results, replace the views and publish the summary (a minute at least,
 $0.025). That is about $0.05 a run: $2.20 for the session. The $3.00 stop stays.

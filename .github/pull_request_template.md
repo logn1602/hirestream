@@ -19,6 +19,3 @@ Refs: T
 ## Docs updated
 - [ ] docs/PROGRESS.md
 - [ ] Other (list):
-
-## What to understand
-<!-- Key concept · the alternative rejected and why · one likely interview question with a strong answer. -->

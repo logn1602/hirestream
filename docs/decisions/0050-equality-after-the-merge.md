@@ -23,7 +23,7 @@
   the comparison, so main has no verdict on #63 yet. GitHub reported the job, and the run, as
   `cancelled` ("The job has exceeded the maximum execution time of 1h0m0s"): the same
   conclusion as a run cancelled by hand or replaced while waiting.
-- **Shubh's call (2026-12-04):** off pull requests; on a push to main, nightly and on
+- **Decided (2026-12-04):** off pull requests; on a push to main, nightly and on
   `workflow_dispatch`; not a required check; when a run on main or the nightly fails, fixing it
   becomes the next task.
 - **GitHub's rules this rests on** (docs read 2026-12-04):
@@ -66,8 +66,8 @@
    job's `timeout-minutes` (100) is only a backstop, since GitHub would report it as cancelled.
 5. **Not a required check.** It never reports on a pull request, so a required `equality-tiny`
    would leave every PR waiting. `.github/rulesets/main.json` doesn't change.
-6. **A failed run on main is the next task.** Before a task is taken from PROGRESS
-   (`/next-task`, the session protocol in `CLAUDE.md`), the `equality` runs on main are checked:
+6. **A failed run on main is the next task.** Before a task is taken from PROGRESS,
+   the `equality` runs on main are checked:
    a run that failed (`failure`, `timed_out` or `startup_failure`) and that PROGRESS doesn't name
    by its run id makes fixing it the next task, ahead of the next unchecked one. The fix's PROGRESS
    row names every run it answers, so each failure is answered once. A run that was cancelled
@@ -76,7 +76,7 @@
 
 ## Alternatives considered
 - **Keep it on pull requests:** every PR that touches the transforms waits 43 minutes, and more
-  as the replay grows. This is what Shubh asked to change.
+  as the replay grows. This is what the change is for.
 - **Keep the job in `ci.yml`, skipped on pull requests by an `if:`:** a nightly trigger in
   `ci.yml` would run every job each night unless each were skipped too, every PR would list
   `equality-tiny` as skipped, and `ci.yml`'s concurrency group cancels the run on main when the

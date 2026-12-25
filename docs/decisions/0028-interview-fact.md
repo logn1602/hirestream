@@ -103,7 +103,7 @@
   - T2.11 runs G-INT-03 as a warning.
   - T2.13's M04 to M06 read this table.
   - `dim_interviewer` (the role-playing view) joins `interviewer_employee_sk`.
-- **Not run at full:** pace rule 5 leaves that to the Phase 2 smoke run.
+- **Not run at full:** that is left to the Phase 2 smoke run.
 
 ## References
 - SPEC §6.7, §7.2, §10.1, §10.4, §10.5, §12.2, §13.1, §13.2.

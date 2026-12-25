@@ -122,7 +122,7 @@
   nothing measurable at this size. Revisit if `dim_candidate` at full takes more than about a
   minute.
 - **`days_open` to today:** the same silver would give a different table every day, and
-  re-running a job on the same inputs must give identical output (CLAUDE.md). Age as of today is
+  re-running a job on the same inputs must give identical output. Age as of today is
   `current_date - opened_date`, one expression in a view.
 - **`days_open` to the run's `--as-of`:** deterministic, but it ties the dimension to a run
   argument instead of to the data, and `--as-of` can be ahead of what silver holds.

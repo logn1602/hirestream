@@ -32,7 +32,7 @@
   simulated day at a time, so the extract sees each day's version of a row, and silver keeps the
   version with the latest `updated_at` (ADR-0022). A version that moved back in time would lose
   to the stale one before it.
-- **Shubh's call (2026-12-05):** fix it in its own PR before the live tail, with a test that
+- **Decided (2026-12-05):** fix it in its own PR before the live tail, with a test that
   fails on the old generator.
 
 ## Decision
@@ -70,7 +70,7 @@
   still loads and runs; it just keeps the reversed rows.
 - **Decisions can share an instant with the change before them,** mostly closures on a fill day.
   Silver breaks an `updated_at` tie by the later extract, which is the newer version.
-- **Full is checked at Phase 3's close-out run,** not here (Shubh, 2026-12-05).
+- **Full is checked at Phase 3's close-out run,** not here (decided 2026-12-05).
 - **Not fixed here:** a candidate's `created_at` is 09:00 local on the day of its first
   application, which can be after the application itself (a Bengaluru submission just after
   midnight). It moves no `updated_at` backwards, so the live tail doesn't need it.

@@ -19,7 +19,7 @@
 - **`hirestream_daily` takes its day from the logical date's UTC date,** whatever its time of
   day (`simulated_day`), and its run id from the DAG run's id (ADR-0046).
 - **The run register admits a new run for the latest day** (ADR-0054).
-- **Shubh's call (2026-12-06):** yes to rerunning a day from Airflow under a new run id, a small
+- **Decided (2026-12-06):** a day can run again from Airflow under a new run id, through a small
   param or DAG.
 
 ## Decision

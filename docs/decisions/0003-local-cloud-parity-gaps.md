@@ -25,7 +25,7 @@ Accept the gaps below. Each gap is **contained** (by a design rule) and **covere
 | G6 | Load path | pyarrow → psycopg `COPY FROM STDIN` | Redshift `COPY FROM 's3://…' FORMAT AS PARQUET` | Type coercion differs (timestamps, decimals) | Gold types are chosen to map cleanly to both. The X-04 checksum catches coercion drift |
 | G7 | Alerts | Console (+ optional Slack webhook) | SNS email | Alert delivery itself is untested locally | Alert sinks sit behind one interface (T2.11). Local tests assert the payload. SNS delivery is checked once in T4.6 |
 | G8 | Dashboards | Metabase on `warehouse-db` | Metabase stays local; Redshift is shown through Query Editor v2 screenshots | Dashboards never read Redshift | Accepted. Dashboards prove the metrics layer, and Redshift proves tuning (T5.3). Saves running a public Redshift endpoint |
-| G9 | Compute capacity | `local[*]` on a laptop / CI runner | EMR Serverless, default account quota **16 concurrent vCPUs** in a new account | The spec's planned cap (32 vCPU / 128 GB, §16) exceeds the default quota, so jobs above it queue or fail | T4.2 sets the application's maximum capacity at or below the account quota. It does not request a quota increase unless Shubh approves |
+| G9 | Compute capacity | `local[*]` on a laptop / CI runner | EMR Serverless, default account quota **16 concurrent vCPUs** in a new account | The spec's planned cap (32 vCPU / 128 GB, §16) exceeds the default quota, so jobs above it queue or fail | T4.2 sets the application's maximum capacity at or below the account quota. It does not request a quota increase without approval |
 | G10 | Retention | Local bronze kept until deleted | S3 lifecycle expires `bronze/` and `quarantine/` after 30 days | A cloud backfill older than 30 days can't be replayed from bronze | Cloud sessions regenerate from the seeded generator instead of relying on retained bronze |
 | G11 | Identity and secrets | `.env` credentials for local containers | IAM roles (EMR execution role, Redshift COPY role), SSO profile, GitHub OIDC | IAM permission bugs are invisible locally | `cdk synth` in CI (T4.1). Least-privilege roles are reviewed in T4.1 and exercised in T4.6; a test requires the GitHub deploy role to be granted every AWS call the cloud targets make, and T4.5b runs them from GitHub (ADR-0063) |
 | G12 | Orchestration target | Airflow tasks run the CLI with local Spark | `hirestream cloud pipeline` runs the same chain from the laptop (ADR-0064, amended in T4.6: it was the same Airflow); each step polls EMR / the Data API | Async job polling, timeouts, and retries only exist in the cloud | `hirestream cloud` wraps polling with timeouts and cancels a run it stops waiting for. moto/stubbed unit tests cover state transitions (T4.3, ADR-0060; T4.4) |
@@ -45,7 +45,7 @@ events, 1,759,181 rows in all), and the ground-truth check passed 10 of 10 on Re
 | G4 | The extract ran on the laptop each day. The first upload sent 17,250 files, each later one 12 or 13 |
 | G5 | The 15 metrics views were created from the SQL Postgres runs, and the ground-truth check read them |
 | G6 | Every table of every load matched its Parquet, and X-04 passed on all four runs |
-| G7 | One job made to fail: EventBridge matched it once, SNS delivered once, and Shubh got the email |
+| G7 | One job made to fail: EventBridge matched it once, SNS delivered once, and the email arrived |
 | G8 | Four Query Editor v2 screenshots, in `docs/img/aws/` |
 | G9 | The cap stayed at 16 vCPU. No job waited out its capacity, the bulk run's on Flex included |
 | G10 | The rules are on the bucket (30 days for `bronze/` and `quarantine/`, 1 for `loads/`). A session is too short to see one expire |
@@ -57,7 +57,7 @@ The gold gate's one warning on each run, X-03, is the local dev lake's too.
 
 ## Alternatives considered
 - **Run everything in the cloud.** Rejected. It costs money on every PR and slows the feedback loop
-  from seconds to minutes. The guardrails in `CLAUDE.md` require bounded, approved cloud sessions.
+  from seconds to minutes. The project's cost rules require bounded, approved cloud sessions.
 - **LocalStack for Kinesis, Firehose, S3, and Redshift.** Rejected. It is another moving part whose
   Firehose and Redshift emulation is partial, so it would add gaps of its own. moto covers the
   client-side contracts we own (`PutRecords` batching and retries). Real service behaviour is

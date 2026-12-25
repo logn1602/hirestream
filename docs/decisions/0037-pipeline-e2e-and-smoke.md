@@ -153,7 +153,7 @@
   collections never left more than 586 MiB.
 - **Spark's own executor metrics (`JVMHeapMemory`):** heap in use, garbage included, sampled.
   What survives a collection is what tells whether a job fits.
-- **Raising the driver's memory where a job comes close:** CLAUDE.md rules it out as a fix. The
+- **Raising the driver's memory where a job comes close:** the project rules it out as a fix. The
   smoke reports, and a job near its limit becomes a task of its own.
 - **The e2e test against the stack's databases:** it would replace a developer's data. Throwaway
   databases can't.
@@ -196,7 +196,7 @@
   - the ground truth matched the smoke's, and the warehouse gate copied its own result.
 - **The screenshots** in `docs/img/` were retaken after that run. Every gate's latest result
   passes. The T2.12b drill's X-04 failure (`dev-wh-2`) stays in the list of failures, as history.
-- **The full smoke** runs once at the end of Phase 2 (pace rule 5), after T2.16 adds HT3.
+- **The full smoke** runs once at the end of Phase 2, after T2.16 adds HT3.
 - **T3.2's DAG** runs the commands `steps()` lists, with Airflow's retries. `ingest_hris` and
   `publish_run_summary` join the chain then. (Amended by ADR-0046: a task per step through
   `run pipeline --step`; the two join in T3.2c.)

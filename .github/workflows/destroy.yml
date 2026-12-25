@@ -1,7 +1,7 @@
 name: destroy
 
 # Removes a cloud session's stacks from GitHub (SPEC §17, ADR-0063): the same `make cloud-destroy`
-# the laptop runs, signed in through GitHub's OIDC, once Shubh approves the job in the aws-demo
+# the laptop runs, signed in through GitHub's OIDC, once the job is approved in the aws-demo
 # environment. It stops the EMR application, destroys the four session stacks, deletes the log
 # groups and the secret they leave, and ends with `aws-status`, which fails the job if anything of
 # a session is left in any Region. Monitoring, GithubOidc and CDKToolkit stay.

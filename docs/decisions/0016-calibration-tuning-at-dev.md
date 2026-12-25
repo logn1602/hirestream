@@ -203,7 +203,7 @@ Job-board events per req, counted from bronze (dev, seed 1602):
   days. Late fills take longer.
 - **A noise-aware HT4 check.** A rise counts only beyond 2 standard errors, and the ≤ 30 bucket
   must beat the last one. It passes at dev, but at dev it can barely tell a decline from no
-  effect at all, and it changes ADR-0015 §6 and SPEC §13.2. Shubh chose the explained miss.
+  effect at all, and it changes ADR-0015 §6 and SPEC §13.2. We chose the explained miss.
 - **HT4 as a slope with a band,** like HT1–HT3. At dev the slope's standard error is about half
   the effect, so a band check would miss as often.
 - **Widen the bands.** Rejected: it hides the problem.

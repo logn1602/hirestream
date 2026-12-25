@@ -39,9 +39,8 @@ node_modules/
 airflow/logs/
 docker/volumes/
 
-# --- Claude Code personal files ---
-.claude/settings.local.json
-CLAUDE.local.md
+# --- Personal notes, kept outside the repository ---
+docs/TALKING_POINTS.md
 
 # --- OS / editors ---
 .DS_Store

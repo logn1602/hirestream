@@ -63,7 +63,7 @@ must not bundle a second copy.
 - 8.1.0 was two weeks old when this ADR was written. If a blocking issue appears, fall back to
   8.0.0 by writing a new ADR that supersedes this one.
 - Spark 4.1 rules to follow: ANSI mode is on, so untrusted input is parsed with `try_*` functions
-  (already in `CLAUDE.md`).
+  (already a project rule).
 - The `spark` group adds about 400 MB to every `uv sync`, including CI.
 
 ## References

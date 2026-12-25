@@ -14,7 +14,7 @@ Facts checked on 2026-12-17:
 - **Versions:** `aws-cdk-lib` 2.279.0 and `constructs` 10.8.1 on PyPI; the CDK CLI (`aws-cdk` on
   npm) 2.1151.0. `aws-cdk-lib` runs its constructs in Node through jsii, so synth needs Node even
   from Python.
-- **The account** (Shubh): a classic account on the Paid plan, in us-east-1. The laptop signs in
+- **The account:** a classic account on the Paid plan, in us-east-1. The laptop signs in
   as an IAM user with MFA through `aws login`, under the profile `hirestream`. GitHub OIDC is
   allowed. A read-only check of all 17 Regions found no HireStream resource and no budget.
 - **Availability zones:** a stack without an account resolves only two AZs at synth
@@ -41,13 +41,13 @@ Facts checked on 2026-12-17:
 
 T4.1 builds everything in SPEC §16's table except three items whose numbers depend on the
 account, which T4.2 adds:
-- **The budgets:** Shubh's $15 budget over a custom period and a $1/day tripwire, replacing SPEC's
+- **The budgets:** a $15 budget over a custom period and a $1/day tripwire, replacing SPEC's
   $20/month. They get their own ADR.
 - **The Redshift usage limit.**
 - **EMR's maximum capacity,** at or below the account's vCPU quota (ADR-0003 G9).
 
-Redshift's 4 RPU base and 8 RPU maximum (Shubh, 2026-12-07) and EMR's 15-minute auto-stop come
-from SPEC and Shubh, so they are in T4.1.
+Redshift's 4 RPU base and 8 RPU maximum (decided 2026-12-07) and EMR's 15-minute auto-stop (SPEC)
+were settled before this task, so they are in T4.1.
 
 ## Alternatives considered
 - **The CDK libraries in the default groups.** Rejected. Every `uv sync` and CI job would install
@@ -75,7 +75,7 @@ from SPEC and Shubh, so they are in T4.1.
 
 ## Consequences
 - **Nothing is deployed.** T4.2 comes next: the budgets, the usage limit, EMR's cap and COST.md.
-  After that, with Shubh's approval, the first deploy: the CDK bootstrap and `HirestreamMonitoring`.
+  After that, once approved, the first deploy: the CDK bootstrap and `HirestreamMonitoring`.
 - **Laptop steps that read bronze in the cloud must assume a `hirestream-pipeline-*` role.**
   These are the HRIS landing check and the live tail's replay. T4.3 decides how.
 - **Only a deploy can check these:**
@@ -89,8 +89,8 @@ from SPEC and Shubh, so they are in T4.1.
   small Lambda that runs only at deploy.
 - **`cdk destroy --all` doesn't remove `cdk bootstrap`'s `CDKToolkit` stack,** or its bucket and
   ECR repository. T4.5's destroy and T4.6's final check must cover them.
-- **ADR-0003 G11's "SSO profile" now means the `hirestream` profile of `aws login`,** and
-  CLAUDE.md says so.
+- **ADR-0003 G11's "SSO profile" now means the `hirestream` profile of `aws login`,** as
+  SPEC §3 says.
 
 ## References
 - [AWS CDK v2 Python reference](https://docs.aws.amazon.com/cdk/api/v2/python/)
