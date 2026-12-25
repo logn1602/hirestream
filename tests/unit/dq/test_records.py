@@ -22,6 +22,14 @@ def stream_counts(lines: int, written: int, duplicates: int, quarantined: int) -
     }
 
 
+def test_what_firehose_couldnt_deliver_is_listed_by_source(lake: Lake) -> None:
+    assert tables.is_live(lake, "state.firehose_errors")
+    assert rows(lake, "state.firehose_errors") == []  # a local lake has no such folder
+    key = "bronze/_firehose_errors/jobboard/processing-failed/yyyy=2026/mm=12/dd=27/hh=15/x"
+    lake.write_new_text(key, "{}\n")
+    assert rows(lake, "state.firehose_errors") == [{"source": "jobboard", "key": key, "bytes": 3}]
+
+
 def rows(lake: Lake, name: str) -> list[dict[str, Any]]:
     return sorted((r.asDict() for r in tables.read(lake, name).collect()), key=repr)
 

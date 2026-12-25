@@ -32,6 +32,16 @@ WAREHOUSE_OUTPUTS: Final[Mapping[str, tuple[str, ...]]] = {
     "HirestreamWarehouse": ("WorkgroupName", "NamespaceName", "DatabaseName", "CopyRoleArn"),
 }
 
+STREAMING_OUTPUTS: Final[Mapping[str, tuple[str, ...]]] = {
+    "HirestreamLake": ("LakeBucketName",),
+    "HirestreamStreaming": (
+        "SchedulingStreamName",
+        "SchedulingDeliveryStreamName",
+        "JobboardStreamName",
+        "JobboardDeliveryStreamName",
+    ),
+}
+
 
 class CloudError(RuntimeError):
     """A cloud command can't go on; the message says why and what to do."""
@@ -65,6 +75,16 @@ class WarehouseDeployment:
     database: str
     copy_role_arn: str
     secret_arn: str
+
+
+@dataclass(frozen=True)
+class StreamingDeployment:
+    """What `cloud live-tail` needs: the bucket the streams end in, and per bronze source its
+    Kinesis stream and the Firehose that delivers it."""
+
+    lake_bucket: str
+    streams: Mapping[str, str]
+    firehoses: Mapping[str, str]
 
 
 def session(environ: Mapping[str, str] | None = None) -> boto3.Session:
@@ -124,6 +144,17 @@ def resolve_warehouse(cloudformation: CloudFormationClient, serverless: Any) -> 
         database=found["DatabaseName"],
         copy_role_arn=found["CopyRoleArn"],
         secret_arn=str(secret),
+    )
+
+
+def resolve_streaming(cloudformation: CloudFormationClient) -> StreamingDeployment:
+    """The streams the stacks describe; refuses when HirestreamStreaming isn't deployed."""
+    found = _outputs(cloudformation, STREAMING_OUTPUTS)
+    sources = ("scheduling", "jobboard")
+    return StreamingDeployment(
+        lake_bucket=found["LakeBucketName"],
+        streams={s: found[f"{s.capitalize()}StreamName"] for s in sources},
+        firehoses={s: found[f"{s.capitalize()}DeliveryStreamName"] for s in sources},
     )
 
 

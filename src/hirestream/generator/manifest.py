@@ -67,6 +67,10 @@ class RunManifest(BaseModel):
     # backfill holding days back stops earlier and the live tail moves it on. Manifests from
     # before the live tail don't have it; they are complete.
     landed_through: date | None = None
+    # The landed days whose stream lines went through Kinesis, each with the time by which Firehose
+    # had delivered them all (ADR-0065). Their parts in this lake are the reference copy; in the
+    # lake bucket the lines are under the hours they arrived in. Empty but for a cloud live tail.
+    arrived_by: dict[date, datetime] = Field(default_factory=dict)
 
     @property
     def last_landed(self) -> date:
@@ -76,8 +80,19 @@ class RunManifest(BaseModel):
     def complete(self) -> bool:
         return self.last_landed == self.window.sim_end
 
+    def landed_with(self, path: str) -> date:
+        """The day whose landing wrote this stream part: the day its lines arrived on, or the
+        window's last day for the lag tail, which arrives over the days after it (ADR-0053)."""
+        return min(arrival_day(path), self.window.sim_end)
+
     def deterministic_view(self) -> dict[str, Any]:
         return self.model_dump(mode="json", exclude=_IDENTITY_FIELDS)
+
+
+def arrival_day(path: str) -> date:
+    """The UTC day a stream part's lines arrived on, from its folder (`yyyy=/mm=/dd=`)."""
+    found = dict(part.split("=", 1) for part in Path(path).parts if "=" in part)
+    return date(int(found["yyyy"]), int(found["mm"]), int(found["dd"]))
 
 
 def file_entry(path: Path, lake_root: Path, records: int | None = None) -> FileEntry:

@@ -5,14 +5,16 @@ recorded, and the last day names the days its late lines arrive on. The ats-db s
 tests/integration/test_live_tail.py."""
 
 import filecmp
+import gzip
 import os
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -31,6 +33,7 @@ from hirestream.generator.ats_sink import (
     table_rows,
 )
 from hirestream.generator.calendar import build_calendar
+from hirestream.generator.chaos import Delivery
 from hirestream.generator.config import GeneratorConfig, load_config
 from hirestream.generator.errors import LiveTailError, OverlapError, ReplayMismatchError
 from hirestream.generator.live_tail import (
@@ -40,7 +43,12 @@ from hirestream.generator.live_tail import (
     run_live_tail,
     the_run,
 )
-from hirestream.generator.manifest import TableEntry, read_manifest, write_manifest
+from hirestream.generator.manifest import (
+    TableEntry,
+    arrival_day,
+    read_manifest,
+    write_manifest,
+)
 from hirestream.generator.run import (
     RUNS_DIR,
     hold_back_backfill,
@@ -49,7 +57,6 @@ from hirestream.generator.run import (
 )
 from hirestream.generator.seeds import SeedPlan
 from hirestream.generator.simulation import Simulation
-from hirestream.generator.sinks import arrival_day
 from hirestream.generator.world import build_world
 from hirestream.transforms.common.ats import OVERLAP_HOURS
 
@@ -362,6 +369,61 @@ def test_a_day_is_heard_before_it_is_recorded_and_again_after_a_stop(
     assert [d.day for d in _through(tiny, lake, date(2025, 3, 31), heard)] == [date(2025, 3, 31)]
     a, b = read_manifest(_manifest_path(full)), read_manifest(path)
     assert b.complete and a.deterministic_view() == b.deterministic_view()
+
+
+class Wire:
+    """A transport (ADR-0065): keeps the lines it gets, and says they arrived at `ARRIVED`,
+    unless it is `down`."""
+
+    ARRIVED = datetime(2026, 12, 27, 15, 42, tzinfo=UTC)
+
+    def __init__(self, down: bool = False) -> None:
+        self.down = down
+        self.lines: list[bytes] = []
+
+    def write(self, deliveries: Sequence[Delivery]) -> None:
+        self.lines += [d.line for d in deliveries]
+
+    def close(self) -> None:
+        pass
+
+    def settle(self) -> datetime:
+        if self.down:
+            raise RuntimeError("nothing arrived")
+        return self.ARRIVED
+
+
+def test_a_transport_gets_each_landed_line_and_the_day_waits_for_it(
+    tiny: GeneratorConfig, tmp_path: Path
+) -> None:
+    full, lake = tmp_path / "full", tmp_path / "held"
+    run_backfill(tiny, full, run_id="r")
+    hold_back_backfill(tiny, lake, 2, run_id="r")
+    path, before = _manifest_path(lake), set(_files(lake))
+
+    def land(wire: Wire) -> list[LandedDay]:
+        found = run_live_tail(tiny, lake, 1, ats_dsn=None, seconds_per_day=0, transport=wire)
+        return found.landed
+
+    stopped = Wire(down=True)
+    with pytest.raises(RuntimeError, match="nothing arrived"):
+        land(stopped)
+    assert read_manifest(path).last_landed == date(2025, 3, 29)  # not landed, so sent again:
+
+    wires = Wire(), Wire()
+    days = [day for wire in wires for day in land(wire)]
+    assert wires[0].lines == stopped.lines
+    assert [len(w.lines) for w in wires] == [d.stream_lines for d in days]
+    assert [d.arrived_by for d in days] == [Wire.ARRIVED] * 2
+    files = _files(lake)
+    written = [files[k] for k in files if "/hh=" in k and k not in before]
+    in_files = [line for f in written for line in gzip.decompress(f.read_bytes()).splitlines()]
+    assert sorted(in_files) == sorted([*wires[0].lines, *wires[1].lines])
+
+    # The lake is still the one a full backfill writes; the manifest says how the days arrived.
+    a, b = read_manifest(_manifest_path(full)), read_manifest(path)
+    assert b.arrived_by == {date(2025, 3, 30): Wire.ARRIVED, date(2025, 3, 31): Wire.ARRIVED}
+    assert a.deterministic_view() == b.model_copy(update={"arrived_by": {}}).deterministic_view()
 
 
 def test_the_last_day_names_every_day_its_late_lines_arrive_on(

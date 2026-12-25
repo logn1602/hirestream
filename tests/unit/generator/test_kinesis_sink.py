@@ -119,6 +119,12 @@ def test_batches_respect_the_record_and_byte_limits(kinesis: "KinesisClient") ->
     assert [len(c) for c in capped.calls] == [100, 100, 50]
 
 
+def test_a_paced_sink_stays_below_what_a_shard_takes(kinesis: "KinesisClient") -> None:
+    sink, slept = _sink(Flaky(kinesis, lambda attempt, data: False), records_per_s=800)
+    sink.write(_deliveries(1_200))
+    assert slept == [500 / 800, 500 / 800, 200 / 800]  # after each batch, its share of a second
+
+
 def test_only_failed_records_are_retried_with_backoff(kinesis: "KinesisClient") -> None:
     rng = random.Random(3)
     unlucky = {d.line for d in _deliveries(1_000) if rng.random() < 0.3}

@@ -17,6 +17,9 @@ Then it calls `on_landed`, which in Airflow triggers the day's `hirestream_daily
 and records the landed day in the run's manifest. Once the window's last day has landed it writes
 the ground truth and the report, and the lake is the one a full backfill writes: the same files,
 byte for byte, and the same ats-db rows.
+
+With a `Transport`, Kinesis for the cloud lake (ADR-0065), a landed day's stream lines go there as
+well as into this lake's files, and the day is recorded once they have arrived.
 """
 
 from __future__ import annotations
@@ -25,11 +28,12 @@ import os
 import signal
 import socket
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Protocol
 
 from hirestream.generator.ats_sink import (
     CHANGES,
@@ -40,18 +44,19 @@ from hirestream.generator.ats_sink import (
     payload_digests,
 )
 from hirestream.generator.calendar import build_calendar
+from hirestream.generator.chaos import Delivery
 from hirestream.generator.config import GeneratorConfig, config_hash
 from hirestream.generator.errors import LiveTailError, ReplayMismatchError
 from hirestream.generator.manifest import (
     MANIFEST_NAME,
     RunManifest,
+    arrival_day,
     read_manifest,
     write_manifest,
 )
 from hirestream.generator.run import RUNS_DIR, complete_run, requisition_clock
 from hirestream.generator.seeds import SeedPlan
 from hirestream.generator.simulation import Simulation
-from hirestream.generator.sinks import arrival_day
 from hirestream.generator.world import build_world
 
 LOCK_NAME = "live-tail.lock"
@@ -72,6 +77,17 @@ class LandedDay:
     # later day the lag tail's lines arrive on, which have no simulated day of their own. A daily
     # run for each sees every line (ADR-0053).
     arrival_days: tuple[date, ...]
+    arrived_by: datetime | None = None  # with a transport: when its lines had all arrived (UTC)
+
+
+class Transport(Protocol):
+    """Where the stream lines go besides this lake's files: a sink that says when they arrived."""
+
+    def write(self, deliveries: Sequence[Delivery]) -> None: ...
+    def close(self) -> None: ...
+    def settle(self) -> datetime:
+        """Wait until everything written since the last call has arrived in bronze; the time by
+        which it had. Raises if it doesn't."""
 
 
 @dataclass(frozen=True)
@@ -107,6 +123,7 @@ def run_live_tail(
     ats_dsn: str | None,
     seconds_per_day: float,
     on_landed: Callable[[LandedDay], None] | None = None,
+    transport: Transport | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> LiveTailResult:
@@ -116,7 +133,9 @@ def run_live_tail(
 
     `on_landed` hears of each day once its files and ATS changes are written, before the manifest
     records it. A tail that stops in between lands the day again when it runs again, and calls
-    `on_landed` for it again, so what `on_landed` does must take a second call for a day.
+    `on_landed` for it again, so what `on_landed` does must take a second call for a day. The
+    same goes for `transport`, which then gets the day's lines a second time: silver keeps one
+    of each event (SPEC §9.1).
     """
     if (days is None) == (through is None):
         raise ValueError("give the days to land or the day to land through, not both")
@@ -135,6 +154,7 @@ def run_live_tail(
             return _nothing_left(manifest)
         _check_continuable(config, manifest, count, ats_dsn)
         sim, tracker = _replay(config, manifest, lake_root)
+        sim.go_live(transport)
         replay_s = clock() - started
         landed: list[LandedDay] = []
         caught_up = False  # the ats-db checked against the replayed ATS
@@ -152,6 +172,7 @@ def run_live_tail(
             else:
                 sim.finish()  # the lag tail: lines arriving after the window's end
                 ats = None
+            arrived = None if transport is None else transport.settle()
             parts = sim.stream_files.files[files_before:]
             new_hris = sim.hris.files[hris_before:]
             day = LandedDay(
@@ -162,11 +183,15 @@ def run_live_tail(
                 ats_rows=ats.total if ats is not None else 0,
                 seconds=clock() - day_started,
                 arrival_days=_arrival_days(target, [arrival_day(p.path) for p in parts]),
+                arrived_by=arrived,
             )
             if on_landed is not None:  # before the record: a day is never recorded unheard
                 on_landed(day)
             files = [*sim.hris.files, *sim.stream_files.files]
             manifest = manifest.model_copy(update={"files": files, "landed_through": target})
+            if arrived is not None:
+                times = {**manifest.arrived_by, target: arrived}
+                manifest = manifest.model_copy(update={"arrived_by": times})
             if manifest.complete:
                 result = sim.result()
                 if sink is not None:  # what a full backfill would have loaded, as it now holds
@@ -273,7 +298,6 @@ def _replay(
             f"replaying run {manifest.run_id} to {last} reproduced {len(replayed)} of its "
             f"{len(manifest.files)} files (not reproduced: {sorted(missing)[:3]})"
         )
-    sim.go_live()
     clock = requisition_clock(config, manifest.seed)
     return sim, AtsTracker(sim.ats, sim.candidates, sim.requisitions, clock)
 

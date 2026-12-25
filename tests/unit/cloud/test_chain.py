@@ -1,6 +1,6 @@
 """The daily chain's steps on AWS (ADR-0064): the local chain's, each with its cloud command."""
 
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
@@ -42,6 +42,22 @@ def test_the_cloud_chain_is_the_local_one_with_an_upload(mode: pipeline.Mode) ->
 def test_flex_goes_to_every_emr_job_and_nothing_else() -> None:
     for step in chain.steps(DAY, "incremental", "r1", LAKE, flex=True):
         assert ("--flex" in step.args) == (step.args[:2] == ("cloud", "submit")), step.shown()
+
+
+def test_only_an_incremental_stream_silver_lists_by_arrival() -> None:
+    arrived = datetime(2026, 12, 27, 15, 42, 10, tzinfo=UTC)
+    found = chain.steps(DAY, "incremental", "r1", LAKE, arrived_by=arrived)
+    plain = chain.steps(DAY, "incremental", "r1", LAKE)
+    extra = {
+        new.name: new.args[len(old.args) :]
+        for new, old in zip(found, plain, strict=True)
+        if new != old
+    }
+    listing = ("--arrived-by", "2026-12-27T15:42:10Z")
+    assert extra == {"silver-scheduling": listing, "silver-jobboard": listing}
+    assert chain.steps(DAY, "bulk", "r1", LAKE, arrived_by=arrived) == chain.steps(
+        DAY, "bulk", "r1", LAKE
+    )
 
 
 def test_only_the_extract_starts_spark_here() -> None:

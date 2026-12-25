@@ -5,6 +5,11 @@ Spark jobs on EMR read them from S3. What is copied: `bronze/`, the generator's 
 `_runs/` (gold reads the window from them), and the ATS extract's commit records in
 `state/ats_watermarks/`, last, since a record commits the bronze files it names (ADR-0021).
 
+A day the live tail landed through Kinesis is already in the bucket's bronze, put there by
+Firehose, so its stream parts stay here (ADR-0065); so does a part the run's manifest doesn't
+list, which a tail that stopped before recording its day left behind. The run records are the one
+thing a lake rewrites, as the tail lands days: a changed one replaces the bucket's.
+
 With `--gold`, what is copied instead is each gold table's live version, then the pointers that
 make them live, last, so a pointer never names a version whose files aren't all there: what
 `cloud load` reads to load Redshift from gold built on the laptop (ADR-0062).
@@ -29,11 +34,15 @@ from typing import TYPE_CHECKING, Final
 from botocore.exceptions import BotoCoreError, ClientError
 
 from hirestream.cloud.aws import CloudError
+from hirestream.generator.manifest import MANIFEST_NAME, read_manifest
+from hirestream.generator.sinks import STREAM_PREFIXES
 
 if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
 
-PREFIXES: Final = ("bronze/", "_runs/", "state/ats_watermarks/")  # in upload order
+RUN_RECORDS: Final = "_runs/"
+PREFIXES: Final = ("bronze/", RUN_RECORDS, "state/ats_watermarks/")  # in upload order
+_STREAMS: Final = tuple(f"{prefix.as_posix()}/" for prefix in STREAM_PREFIXES)
 GOLD_POINTERS: Final = "state/current/gold/"
 Group = tuple[str, list[tuple[str, Path]]]  # a prefix, and the files under it: (key, path)
 THREADS: Final = 8  # a dev lake's bronze is about 17,500 small files; boto3 clients are threadsafe
@@ -43,18 +52,40 @@ MAX_PUT_BYTES: Final = 5 * 2**30  # one PUT's limit; past it S3's ETag is no lon
 @dataclass
 class Plan:
     new: list[tuple[str, Path]] = field(default_factory=list)
+    updated: list[tuple[str, Path]] = field(default_factory=list)  # run records that moved on
     different: list[tuple[str, Path]] = field(default_factory=list)
     same: int = 0
     prefixes: list[str] = field(default_factory=list)  # in upload order, none inside another
 
     @property
     def bytes_to_send(self) -> int:
-        return sum(path.stat().st_size for _, path in [*self.new, *self.different])
+        return sum(path.stat().st_size for _, path in self.to_send)
+
+    @property
+    def to_send(self) -> list[tuple[str, Path]]:
+        return [*self.new, *self.updated, *self.different]
 
 
 def landed(lake: Path) -> list[Group]:
-    """What the lake landed, by prefix, in upload order."""
-    return [(prefix, _files(lake, prefix)) for prefix in PREFIXES]
+    """What the lake landed, by prefix, in upload order, without the stream parts that stay."""
+    stay = staying(lake)
+    return [(p, [(k, f) for k, f in _files(lake, p) if k not in stay]) for p in PREFIXES]
+
+
+def staying(lake: Path) -> set[str]:
+    """The stream parts that aren't uploaded: those of days that went through Kinesis, and those
+    no run's manifest lists. A lake without a generator run keeps nothing back."""
+    runs = [read_manifest(p) for p in sorted((lake / RUN_RECORDS).glob(f"*/{MANIFEST_NAME}"))]
+    if not runs:
+        return set()
+    parts = {key for prefix in _STREAMS for key, _ in _files(lake, prefix)}
+    go = {
+        entry.path
+        for run in runs
+        for entry in run.files
+        if entry.path.startswith(_STREAMS) and run.landed_with(entry.path) not in run.arrived_by
+    }
+    return parts - go
 
 
 def live_gold(lake: Path) -> list[Group]:
@@ -98,6 +129,8 @@ def plan(s3: S3Client, bucket: str, lake: Path, groups: Sequence[Group] | None =
                 found.new.append((key, path))
             elif remote[key] == _md5(path):
                 found.same += 1
+            elif key.startswith(RUN_RECORDS):
+                found.updated.append((key, path))
             else:
                 found.different.append((key, path))
         found.prefixes.append(prefix)
@@ -119,9 +152,8 @@ def upload(
             "overwrites them"
         )
     sent = 0
-    files = [*found.new, *found.different]
     for prefix in found.prefixes:  # each prefix finishes before the next starts
-        batch = [(key, path) for key, path in files if key.startswith(prefix)]
+        batch = [(key, path) for key, path in found.to_send if key.startswith(prefix)]
         with ThreadPoolExecutor(max_workers=THREADS) as pool:
             futures = {pool.submit(_put, s3, bucket, key, path): key for key, path in batch}
             for future in as_completed(futures):

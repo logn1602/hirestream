@@ -8,6 +8,10 @@ under `state/`:
 - `state.hris_headers`: a row per file an HRIS silver run read, with the columns its header
   lacked after the alias map and the ones silver doesn't know.
 - `state.ats_extracts`: a row per ATS extract and table, with its rows and watermarks.
+
+`state.firehose_errors` is made from a listing instead: a row per object under
+`bronze/_firehose_errors/`, where Firehose puts records it couldn't deliver. A local lake has none
+(ADR-0003 G3, ADR-0065).
 """
 
 from __future__ import annotations
@@ -75,6 +79,14 @@ ATS_EXTRACTS: Final = StructType(
         StructField("watermark_from_id", LongType()),
     ]
 )
+FIREHOSE_ERRORS: Final = StructType(
+    [
+        StructField("source", StringType(), False),  # scheduling, jobboard
+        StructField("key", StringType(), False),
+        StructField("bytes", LongType(), False),
+    ]
+)
+_FIREHOSE_ERRORS: Final = "_firehose_errors"  # the error prefix in infra/stacks/streaming.py
 
 # source -> (the silver table its rows go to, its quarantine), as tables.py names them. ATS
 # writes five tables and quarantines nothing; its record counts each table.
@@ -154,10 +166,20 @@ def ats_extracts(lake: Lake, read: Reader) -> DataFrame:
     return lake.spark.createDataFrame(rows, ATS_EXTRACTS)
 
 
+def firehose_errors(lake: Lake, read: Reader) -> DataFrame:
+    root = lake.paths.bronze(_FIREHOSE_ERRORS)
+    rows = [
+        (f.key.removeprefix(f"{root}/").split("/", 1)[0], f.key, f.size)
+        for f in lake.list_files(root)
+    ]
+    return lake.spark.createDataFrame(rows, FIREHOSE_ERRORS)
+
+
 VIEWS: Final[Mapping[str, tuple[Callable[[Lake, Reader], DataFrame], StructType]]] = {
     "state.silver_runs": (silver_runs, SILVER_RUNS),
     "state.hris_headers": (hris_headers, HRIS_HEADERS),
     "state.ats_extracts": (ats_extracts, ATS_EXTRACTS),
+    "state.firehose_errors": (firehose_errors, FIREHOSE_ERRORS),
 }
 
 

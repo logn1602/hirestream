@@ -204,6 +204,8 @@ Probing Spark 4.1.1 on 2026-11-02 found the following:
   silver rows and manifest entries describe objects that no longer exist.
 
 ## Consequences
+- **Amended by ADR-0065 (2026-12-24):** an incremental run's listing window can end at the time a
+  day's lines arrived instead of its as-of, for a simulated day that went through Kinesis.
 - **T2.3:** the job board reuses `SourceRules`, `stream.py` and the quarantine shape, adding its
   `context` fields and epoch-millisecond `event_ts`.
 - **T2.2b:** adds the manifest, the writes, the CLI, crash-retry and incremental-vs-bulk tests, and

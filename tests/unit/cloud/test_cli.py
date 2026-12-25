@@ -2,7 +2,7 @@
 calls themselves are tested beside their modules."""
 
 import re
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +17,7 @@ from hirestream.warehouse.load import LoadError, Run, TableLoad
 from tests.cli import cli_runner, plain
 from tests.pii import TEST_KEY, TEST_SALT
 from tests.unit.cloud.conftest import DEPLOYMENT
+from tests.unit.cloud.runs import write_run
 from tests.unit.warehouse.gold_lake import write_gold
 
 runner = cli_runner()
@@ -115,6 +116,23 @@ def test_a_stream_source_needs_no_salt(submitted: list[dict[str, Any]]) -> None:
     assert submitted[0]["spec"].pii_salt_parameter is None
 
 
+def test_a_stream_source_can_list_by_arrival(submitted: list[dict[str, Any]]) -> None:
+    args = ["cloud", "submit", "silver", "--as-of", "2025-12-30T00:00:00Z", "--arrived-by"]
+    result = runner.invoke(app, [*args, "2026-12-27T15:42:10Z", "--source", "jobboard"])
+    assert result.exit_code == 0, result.output
+    spec: JobSpec = submitted[0]["spec"]
+    assert spec.as_of == "2025-12-30T00:00:00Z"
+    assert spec.args["arrived_by"] == "2026-12-27T15:42:10Z"
+    for bad, message in [
+        (["2026-12-27T15:42:10Z", "--source", "ats"], "only an incremental scheduling or jobboard"),
+        (["2026-12-27T15:42:10Z", "--source", "jobboard", "--mode", "bulk"], "only an incremental"),
+        (["yesterday", "--source", "jobboard"], "not an ISO-8601 time"),
+    ]:
+        refused = runner.invoke(app, [*args, *bad])
+        assert refused.exit_code == 2 and message in plain(refused.output)
+    assert len(submitted) == 1
+
+
 def test_a_failed_run_exits_1(submitted: list[dict[str, Any]]) -> None:
     args = ["cloud", "submit", "gold", "--tables", "dim_date", "--run-id", "fails"]
     result = runner.invoke(app, args)
@@ -186,6 +204,18 @@ def test_upload_says_what_it_would_send_then_sends_it(moto_session: None, tmp_pa
     assert "cloud upload: sent 1 file" in plain(result.output)
     again = plain(runner.invoke(app, args).output)
     assert "0 new, 0 different, 1 already there" in again
+
+
+def test_upload_says_which_stream_parts_stay(moto_session: None, tmp_path: Path) -> None:
+    part = tmp_path / "bronze/jobboard/yyyy=2025/mm=12/dd=29/hh=03/a.jsonl.gz"
+    part.parent.mkdir(parents=True)
+    part.write_bytes(b"lines")
+    write_run(tmp_path, "g1")  # doesn't list it: its day hasn't landed
+    out = plain(runner.invoke(app, ["cloud", "upload", "--lake", str(tmp_path)]).output)
+    assert "1 stream part(s) stay here" in out and "sent 1 file" in out
+    write_run(tmp_path, "g1", landed_through=date(2025, 12, 29))
+    out = plain(runner.invoke(app, ["cloud", "upload", "--lake", str(tmp_path)]).output)
+    assert "0 new, 1 updated run record(s), 0 different" in out and "sent 1 file" in out
 
 
 def test_upload_gold_sends_the_live_versions_then_their_pointers(

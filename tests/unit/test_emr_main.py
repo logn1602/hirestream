@@ -69,6 +69,7 @@ def reader(spark: SparkSession, name: str, region: str) -> str:
     return TEST_SALT
 
 
+DAY_2 = datetime(2025, 3, 2, 10, tzinfo=UTC)
 SCHEDULING = {"source": "scheduling", "mode": "bulk", "window_hours": 48}
 
 
@@ -89,6 +90,24 @@ def test_silver_runs_from_a_spec_as_it_does_from_the_cli(
     assert "version: emr-1 (published)" in out
     record = emr_lake.read_json("state/touched_partitions/emr-1/scheduling.json")
     assert record["run_id"] == "emr-1"
+
+
+def test_stream_silver_lists_by_arrival_when_the_spec_says_when(
+    spark: SparkSession, emr_lake: Lake, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A simulated day that arrived months later, as through Kinesis (ADR-0065)."""
+    assert run(spark, emr_lake, "silver", SCHEDULING, run_id="emr-b") == 0
+    put_object(emr_lake, datetime(2026, 12, 27, 15, tzinfo=UTC), [event_at(DAY_2)])
+    day = {"source": "scheduling", "mode": "incremental", "window_hours": 48}
+    as_of = "2025-03-03T00:00:00Z"
+    assert run(spark, emr_lake, "silver", day, run_id="emr-n", as_of=as_of) == 0
+    assert "objects: 0" in capsys.readouterr().out  # by the as-of alone, nothing is found
+    arrival = {**day, "arrived_by": "2026-12-27T15:42:10Z"}
+    assert run(spark, emr_lake, "silver", arrival, run_id="emr-a", as_of=as_of) == 0
+    out = capsys.readouterr().out
+    assert f"mode=incremental as_of={as_of} arrived_by=2026-12-27T15:42:10Z" in out
+    assert "objects: 1 · lines: 1 · written: 1" in out
+    assert "touched: 1 event_date partition (2025-03-02 .. 2025-03-02)" in out
 
 
 def test_ats_silver_hashes_with_the_salt_from_ssm(

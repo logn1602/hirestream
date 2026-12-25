@@ -85,6 +85,7 @@ def _run(spec: JobSpec, lake: Any, context: Any, read_parameter: ParameterReader
     if spec.job == "silver":
         source = str(args["source"])
         key = _pii_key(spec, lake.spark, read_parameter) if source in jobs.HASHED_SOURCES else None
+        arrived_by = args.get("arrived_by")
         jobs.silver(
             lake,
             source,
@@ -94,6 +95,7 @@ def _run(spec: JobSpec, lake: Any, context: Any, read_parameter: ParameterReader
             window_hours=int(args["window_hours"]),
             key=key,
             echo=print,
+            arrived_by=None if arrived_by is None else datetime.fromisoformat(arrived_by),
         )
         return 0
     if spec.job == "check":

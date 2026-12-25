@@ -1189,6 +1189,37 @@ uv run --env-file .env hirestream cloud pipeline --mode bulk [--flex]
   Destroy HirestreamLake and deploy it again, or point `HIRESTREAM_LAKE_ROOT` at A's lake.
 - **"HirestreamWarehouse is not deployed":** all three stacks are checked before the first step.
 
+### The live tail into Kinesis (T4.6b; ADR-0065)
+`hirestream cloud live-tail` lands the local lake's next held-back day in the cloud lake: its stream
+lines go through Kinesis and Firehose into the bucket's bronze, and `cloud pipeline` then runs that
+day. It bills by what it sends, a fraction of a cent a dev day, and the two streams bill $0.03 an
+hour while HirestreamStreaming is up (COST.md). Approve it with the session, as its chain runs.
+
+It needs HirestreamStreaming besides the chain's three stacks, the ats-db the lake was generated
+into, and a lake generated with `--hold-back-days` whose first `cloud pipeline --mode bulk` has run.
+
+```bash
+export AWS_PROFILE=hirestream HIRESTREAM_LAKE_ROOT=data/cloud-dev
+for day in 2025-12-29 2025-12-30 2025-12-31; do
+  uv run --env-file .env hirestream cloud live-tail --date $day &&
+    uv run --env-file .env hirestream cloud pipeline --date $day || break
+done
+```
+
+- **What a day takes:** the replay (about 10 s at dev), a few seconds to send, then Firehose's
+  buffer of five minutes and CloudWatch's minute or two. The command returns once every line is in
+  bronze, and the run's manifest says when (`arrived_by`). `cloud pipeline` passes that time to
+  silver by itself (`--arrived-by` in its printed steps), and `cloud upload` leaves the day's stream
+  parts at home.
+- **"Firehose delivered … of … in 20 minutes":** the day isn't recorded, so the same command sends
+  it again. Silver drops the copies, and S-JB-07 alerts on them. Nothing delivered at all, right after a deploy, usually
+  means the lines went out before the Firehose was reading: a new one starts at the newest record.
+  Nothing a second time: read the Firehose's log group, and S-FH-01 below.
+- **"has no run of … yet":** run `cloud pipeline --mode bulk` first.
+- **"the next day to land is …":** days land in order, one at a time.
+- **S-SCH-05, S-SCH-06 and S-JB-05 say nothing here** (ADR-0003 G13): they compare real arrival times
+  with simulated days, and always pass.
+
 ### Jobs on EMR Serverless (T4.3; ADR-0060)
 Keep the laptop on power with the lid open for the whole session. `cloud submit` waits for each
 job, and a laptop on battery with its lid closed sleeps whatever `caffeinate` says: the jobs still
@@ -1526,6 +1557,19 @@ At most 5% of the run's job board lines were copies of an event (alerts above 5%
   would show here too, and as a low day in S-JB-06.
 - **Do:** compare the day's events with the same weekday; look for a burst of copies of the same
   `event_id`s in bronze.
+
+### S-FH-01
+Firehose left nothing under `bronze/_firehose_errors/` (alerts, doesn't block). Only the lake in S3
+has that prefix, so it always passes locally.
+- **Means:** each object holds records that Firehose read from Kinesis and couldn't process, so they
+  are in no table. The sample names the source, the object and its size. Each line gives an error
+  code and the record, base64, in `rawData`. Records that S3 itself refused aren't here: Firehose
+  keeps retrying those, and `cloud live-tail` times out waiting for them.
+- **Usual causes:** a change to the Firehose's processing in `infra/stacks/streaming.py`.
+- **Do:** read the error in the Firehose's log group first (it is kept a week); the bucket lets only
+  the pipeline's roles read bronze. Fix the stack, then land the lake again, or accept the loss: the
+  ground-truth check says how much it was. The alert repeats every run while the object is there; it
+  goes with the lake, or after 30 days.
 
 ### S-ATS-01
 One row per primary key in each ATS silver table (blocking): `req_id`, `candidate_id`,

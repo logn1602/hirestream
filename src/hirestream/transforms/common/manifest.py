@@ -95,14 +95,14 @@ def processed(lake: Lake, manifest: str) -> dict[str, FileInfo]:
     return {f.key: f for record in records(lake, manifest) for f in record.objects}
 
 
-def window_hours(as_of: datetime, hours: int) -> list[datetime]:
+def window_hours(until: datetime, hours: int) -> list[datetime]:
     """The hour prefixes an incremental run lists: every whole hour h with
-    as_of - hours <= h < as_of."""
-    if as_of.tzinfo is None or as_of.utcoffset() is None:
-        raise ValueError(f"as_of must be timezone-aware, got {as_of!r}")
+    until - hours <= h < until."""
+    if until.tzinfo is None or until.utcoffset() is None:
+        raise ValueError(f"the listing's end must be timezone-aware, got {until!r}")
     if hours < 1:
         raise ValueError(f"the listing window must be at least one hour, got {hours}")
-    end = as_of.astimezone(UTC)
+    end = until.astimezone(UTC)
     start = end - timedelta(hours=hours)
     first = start.replace(minute=0, second=0, microsecond=0)
     if first < start:
@@ -123,14 +123,15 @@ def hour_of(key: str, source: str) -> datetime:
 
 
 def discover(
-    lake: Lake, source: str, *, mode: Mode, as_of: datetime, window: int, manifest: str
+    lake: Lake, source: str, *, mode: Mode, until: datetime, window: int, manifest: str
 ) -> list[FileInfo]:
     """The objects a run should process, sorted by key.
 
     Bulk lists all of the source's bronze and ignores the manifest, because a bulk run rebuilds
-    everything. Incremental lists the day folders around the trailing `window` hours, keeps the
-    objects whose hour prefix falls inside it, and drops those a record in `manifest` (the live
-    version's manifest folder) already lists.
+    everything. Incremental lists the day folders around the `window` hours before `until`, keeps
+    the objects whose hour prefix falls inside it, and drops those a record in `manifest` (the
+    live version's manifest folder) already lists. A prefix is an arrival hour, so `until` is an
+    arrival time: the run's as-of, unless what it reads arrived at another time (ADR-0065).
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
@@ -139,7 +140,7 @@ def discover(
         for f in listed:
             hour_of(f.key, source)
         return listed
-    hours = set(window_hours(as_of, window))
+    hours = set(window_hours(until, window))
     days = sorted({f"{lake.paths.bronze(source)}/{h:yyyy=%Y/mm=%m/dd=%d}" for h in hours})
     listed = [f for f in lake.list_files(days) if hour_of(f.key, source) in hours]
     seen = processed(lake, manifest)

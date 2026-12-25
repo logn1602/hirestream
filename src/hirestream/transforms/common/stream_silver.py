@@ -111,7 +111,11 @@ def run(
     mode: Mode,
     as_of: datetime,
     window: int,
+    arrived_by: datetime | None = None,
 ) -> SilverRun:
+    """Build one source's silver from its bronze. An incremental run lists the `window` hours
+    before `arrived_by`, by default its `as_of`. The two differ when simulated days arrive in
+    real time, as Firehose files them (ADR-0065)."""
     silver, quarantine, manifests = all_roots = roots(lake, source)
     live = versions.live(lake, source.name)
     if live is not None:
@@ -125,7 +129,12 @@ def run(
     version = versions.target(lake, all_roots, run_context.run_id, live, new=mode == "bulk")
     keys = (version.key(silver), version.key(quarantine))
     objects = manifest.discover(
-        lake, source.name, mode=mode, as_of=as_of, window=window, manifest=version.key(manifests)
+        lake,
+        source.name,
+        mode=mode,
+        until=arrived_by or as_of,
+        window=window,
+        manifest=version.key(manifests),
     )
     partitions = dedup_partitions(objects, lake.spark.sparkContext.defaultParallelism)
     counts: dict[str, Any] = {"lines": 0, "written": 0, "duplicates": 0, "quarantined": {}}

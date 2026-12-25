@@ -19,7 +19,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -37,12 +37,6 @@ BRONZE = Path("bronze")
 SOURCE_DIRS = {"scheduling-service": "scheduling", "jobboard-web": "jobboard"}
 STREAM_PREFIXES: tuple[Path, ...] = tuple(BRONZE / name for name in SOURCE_DIRS.values())
 GZIP_LEVEL = 1  # 2.5x faster than level 6 for files ~20% larger; streams are most bytes (ADR-0012)
-
-
-def arrival_day(path: str) -> date:
-    """The UTC day a stream part's lines arrived on, from its folder (`yyyy=/mm=/dd=`)."""
-    found = dict(part.split("=", 1) for part in Path(path).parts if "=" in part)
-    return date(int(found["yyyy"]), int(found["mm"]), int(found["dd"]))
 
 
 class FileSink:
@@ -127,6 +121,7 @@ def _write_atomic(path: Path, data: bytes) -> None:
 PUT_RECORDS_MAX_RECORDS = 500
 PUT_RECORDS_MAX_BYTES = 5 * 1024 * 1024
 RECORD_MAX_BYTES = 1024 * 1024
+SHARD_RECORDS_PER_S = 1000  # what one shard takes, or 1 MiB a second if that comes first
 
 
 class PutRecordsClient(Protocol):
@@ -145,6 +140,10 @@ class KinesisSink:
     exponential backoff with full jitter, up to `max_retries` times; then the sink gives up with a
     `StreamDeliveryError`. The partition key keeps an entity's records on one shard, in order,
     except that a retried record lands after any later record of the same entity that succeeded.
+
+    `records_per_s` paces the batches: a simulated day's lines all go at once, far faster than a
+    shard takes them, and backing off from one refusal after another could use up the retries
+    (ADR-0065). None sends as fast as the calls return.
     """
 
     def __init__(
@@ -156,6 +155,7 @@ class KinesisSink:
         max_retries: int = 5,
         base_delay_s: float = 0.1,
         max_delay_s: float = 5.0,
+        records_per_s: float | None = None,
         sleep: Callable[[float], None] = time.sleep,
         jitter: random.Random | None = None,
     ) -> None:
@@ -168,6 +168,7 @@ class KinesisSink:
         self._batch_max = batch_max
         self._max_retries = max_retries
         self._base, self._cap = base_delay_s, max_delay_s
+        self._rate = records_per_s
         self._sleep = sleep
         self._jitter = jitter or random.Random()  # timing only: never touches data
 
@@ -188,6 +189,8 @@ class KinesisSink:
         for stream, records in by_stream.items():
             for batch in self._batches(records):
                 self._put(stream, batch)
+                if self._rate is not None:
+                    self._sleep(len(batch) / self._rate)
 
     def close(self) -> None:
         pass  # every batch is acknowledged when `write` returns

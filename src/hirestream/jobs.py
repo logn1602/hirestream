@@ -47,8 +47,10 @@ def silver(
     window_hours: int,
     key: PiiKey | None,
     echo: Echo,
+    arrived_by: datetime | None = None,
 ) -> None:
-    """Build one source's silver tables (SPEC §9); `key` for the sources that hash emails."""
+    """Build one source's silver tables (SPEC §9); `key` for the sources that hash emails.
+    `arrived_by` ends a stream source's listing window at another time than `as_of` (ADR-0065)."""
     if source in HASHED_SOURCES:
         if key is None:
             raise JobError(f"run silver --source {source}: the PII salt is required")
@@ -74,13 +76,15 @@ def silver(
             mode=mode,
             as_of=as_of,
             window=window_hours,
+            arrived_by=arrived_by,
         )
     except (BronzeChangedError, VersionConflictError, ValueError) as exc:
         raise JobError(f"run silver --source {source}: {exc}") from exc
     record = result.record
     note = " (already finished: nothing to do)" if result.skipped else ""
     head = f"run_id={record.run_id} source={source} mode={record.mode}"
-    echo(f"{head} as_of={iso(record.as_of)}{note}")
+    listed = "" if arrived_by is None else f" arrived_by={iso(arrived_by)}"
+    echo(f"{head} as_of={iso(record.as_of)}{listed}{note}")
     echo(counts_line(record.counts))
     if result.partitions is not None:
         bronze = sum(f.size for f in record.objects) / 2**20

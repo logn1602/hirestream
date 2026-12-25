@@ -169,7 +169,7 @@ Local database passwords live in `.env` (gitignored). `.env.example` documents e
 ```
 hirestream generate backfill --preset {tiny,dev,full} [--seed N] [--incident NAME ...] [--hold-back-days N]   # ADR-0052: land through sim_end - N
 hirestream generate calibrate --preset {tiny,dev,full} [--seed N ...]   # ADR-0016: calibration over seeds
-hirestream generate live-tail {--days N | --through YYYY-MM-DD} [--seconds-per-day S] [--trigger-dag DAG]   # ADR-0052, ADR-0053: land a held-back run's next days, each triggering DAG's run; --sink kinesis in Phase 4
+hirestream generate live-tail {--days N | --through YYYY-MM-DD} [--seconds-per-day S] [--trigger-dag DAG]   # ADR-0052, ADR-0053: land a held-back run's next days, each triggering DAG's run
 hirestream ingest ats
 hirestream ingest hris --date YYYY-MM-DD
 hirestream run silver --source {scheduling,jobboard,ats,hris} [--mode {incremental,bulk}]
@@ -182,6 +182,7 @@ hirestream metrics check-ground-truth --run-id ...
 hirestream bench --target postgres --suite sql/tuning/suite.yaml --runs 5
 hirestream doctor [--databases]   # ADR-0044: Java, pins, shipped files, lake, Spark, databases
 hirestream cloud pipeline [--date YYYY-MM-DD] [--mode {incremental,bulk}] [--from STEP] [--flex] [--dry-run]   # the daily chain on AWS, billable; ADR-0064
+hirestream cloud live-tail [--date YYYY-MM-DD]   # the next held-back day's stream lines through Kinesis and Firehose, billable; ADR-0065
 hirestream cloud {submit,upload,put-salt,load,bench}   # every billable action; deploy, destroy and the status check are make cloud-* and make aws-status (ADR-0059, ADR-0060)
 ```
 Every command logs a `run_id` and writes `ops` records. `hirestream cloud …` refuses to run unless `AWS_PROFILE` is set, and prints what it is about to do before doing it.
@@ -341,10 +342,10 @@ bronze/
   jobboard/yyyy=…/mm=…/dd=…/hh=…/*.jsonl.gz
   ats/<table>/extract_ts=YYYYMMDDTHHMMSSZ/*.parquet
   hris/snapshot_date=YYYY-MM-DD/employees_YYYYMMDD.csv.gz
-  _firehose_errors/…                                 # cloud only
+  _firehose_errors/…                                 # cloud only; S-FH-01 counts it
 ```
 - Bronze is append-only; nothing in it is ever rewritten. In S3 it expires after 30 days.
-- **Don't trust hour prefixes to be complete.** Firehose can deliver an object into an hour prefix after that hour has passed. Silver tracks processed objects in `state/bronze_manifest/<source>/` (key, size, mtime/etag, run_id); each run processes unseen objects from a trailing listing window (default 48 h of prefixes; full listing in bulk mode).
+- **Don't trust hour prefixes to be complete.** Firehose can deliver an object into an hour prefix after that hour has passed. Silver tracks processed objects in `state/bronze_manifest/<source>/` (key, size, mtime/etag, run_id); each run processes unseen objects from a trailing listing window (default 48 h of prefixes; full listing in bulk mode). The window ends at the run's as-of, or, for a simulated day that went through Kinesis, at the real time its lines had all arrived (**ADR-0065**).
 - ATS extract (`hirestream ingest ats`): mutable tables are pulled incrementally with `updated_at > watermark − 24 h overlap` (catches in-flight transactions, and the live tail's simulated days, whose ATS rows span about 37 hours of UTC: **ADR-0052**; the resulting duplicates are resolved in silver). `application_stage_changes` is pulled with `change_id > last_max_change_id`. Watermarks advance only after the extract is durably written: one write-once record per extract under `state/ats_watermarks/` (ADR-0021 replaced the single `state/ats_watermarks.json`). Known limitation: hard deletes are invisible to watermark extraction (CDC is a stretch goal, §23). One snapshot for all tables, COPY → Parquet, the watermark records, reloaded sources, and the `change_id` limitation: **ADR-0021**.
 - HRIS landing checks that the file exists, is non-empty, and has a header, then copies it unchanged. The file is already in bronze in both environments, so nothing is copied; a day with no file passes for S-HR-01 to warn about, and the check reads the latest revision as silver does (`hirestream ingest hris --date D`; **ADR-0047**).
 
@@ -466,6 +467,7 @@ Checks are declared in `config/dq/checks.yaml`:
 | S-SCH-06 | Late burst: of the lines that arrived on the logical date over 24 h after they were sent, at most half of any 6-hour window of sends, counted from 5 such lines (ADR-0056) | warn / no |
 | S-JB-06 | Daily volume anomaly: warn at z > 3, fail at z > 4 | error / no |
 | S-JB-07 | Observed duplicate rate: warn > 3%, fail > 5% | error / no |
+| S-FH-01 | Nothing under `bronze/_firehose_errors/` (cloud only; ADR-0003 G3, ADR-0065) | error / no |
 | S-ATS-01 | Primary key unique per table | error / yes |
 | S-ATS-02 | FK integrity (applications → candidates and requisitions; offers → applications) | error / yes |
 | S-ATS-03 | Stage transitions allowed by the state machine | error / yes |
