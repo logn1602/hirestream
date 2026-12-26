@@ -1040,7 +1040,7 @@ Metabase's HireStream WBR and Pipeline Health dashboards, built over the `metric
        --screenshot=docs/img/metabase_wbr.png "<WBR public link>"
      ```
 
-     Pipeline Health fits in `--window-size=1600,1400`. Google Chrome takes the same flags.
+     Pipeline Health fits in `--window-size=1600,2070`. Google Chrome takes the same flags.
   3. Look at each image before committing it.
   4. Turn public sharing off again, in Metabase's admin settings (Public sharing): the bootstrap
      turns it on and never off. The links then answer HTTP 400.

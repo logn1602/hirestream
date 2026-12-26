@@ -691,7 +691,7 @@ def pipeline_health() -> Dashboard:
                     "newest arrival to the end of the run's logical date, below zero when data "
                     "arrived after it (a backfilled lake). Each run's summary, and the "
                     "quarantine rate by reason of each day's latest run.",
-                    height=3,
+                    height=4,
                 ),
             ),
             (c["status"], c["failures"]),
