@@ -365,7 +365,7 @@ WBR_SERIES: Final = (
         month="v.month",
         percent=True,
         labels={"within_48h": "within 48 h", "within_24h": "within 24 h"},
-        note="Share of expected feedback (completed interview x interviewer) in within the "
+        note="Share of expected feedback (completed interview x interviewer) given within the "
         "SLA; missing feedback counts against it. The tile is 48 h.",
         extra=(
             M05_HT1,
