@@ -77,7 +77,7 @@ Two incident drills run in CI every night and after merges that affect them: a b
 
 Six CDK stacks: Lake (S3), Streaming (Kinesis and Firehose), Compute (EMR Serverless), Warehouse (Redshift Serverless in an isolated VPC with no NAT), Monitoring (budgets and failure alerts) and GitHub OIDC (keyless deploys with manual approval).
 
-A dev-scale demo ran one bulk build on EMR and Redshift, then three days streamed live through Kinesis and Firehose. All four runs completed all 13 steps, all ten Redshift tables matched the local build's row counts (1,759,181 rows in total), and the ground-truth check passed 10 of 10 on Redshift. The session cost about $1.70.
+A dev-scale demo ran one bulk build on EMR and Redshift, then three days streamed live through Kinesis and Firehose. All four runs completed all 13 steps, all ten Redshift tables matched the local build's row counts (1,759,181 rows in total), and the ground-truth check passed 10 of 10 on Redshift. The session cost about $1.70 at list prices; AWS billed $0.89, because Redshift was on its free trial.
 
 Cost controls are built in: a total budget, a daily spend alert, a Redshift usage limit, an EMR capacity cap, auto-stop on idle compute, and a teardown that ends with a check that nothing is left behind. The pipeline stacks are deployed on demand and destroyed after each session. Only the budget, deploy-role and CDK bootstrap stacks stay up, so there is no live environment to visit.
 

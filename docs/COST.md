@@ -11,30 +11,42 @@ or so later). A day with two sessions is split by what each one measured: EMR's 
 run, the PUTs of its uploads, Redshift's RPU-seconds. Print only the dates and the rounded
 amounts: the account id must not reach a log.
 
+**The history leaves Redshift out while its free trial runs.** An account's first Redshift
+Serverless workgroup starts a trial of $300 or 90 days, here from T4.4b on 2026-12-18, so until
+about 2027-03-18, and AWS shows no trial usage in billing ([Billing for Amazon Redshift
+Serverless](https://docs.aws.amazon.com/redshift/latest/mgmt/serverless-billing.html)). The
+budgets can't see it either. So a session's cost here is two numbers: what AWS billed, and
+Redshift at list price from `sys_serverless_usage` (RUNBOOK), which is what it would cost
+without the trial.
+
 The tripwire's current figure can lag by days. On 2026-12-19 at 00:27 UTC, its current period
 still started on 2026-12-17 and read $1.11, over its $1 limit, so its 100% alert should have gone
 out. That $1.11 equaled the total budget's $1.111 for the whole month. Nothing was running:
 `aws-status` was clean.
 
-The history, read on 2026-12-24 at 21:42 UTC, with every day through 2026-12-22 settled:
+The history, read on 2026-12-29 at 00:29 UTC, with every day through 2026-12-27 settled:
 
 | UTC day | Actual (USD) | Sessions that day |
 |---|---|---|
 | 2026-12-17 | 0.001 | T4.2b |
 | 2026-12-18 | 1.12 | T4.3b (from 00:12), T4.3d |
-| 2026-12-19 | 0.008 | T4.4b (its Redshift, about 00:00 to 00:30) |
+| 2026-12-19 | 0.008 | T4.4b, without its Redshift |
 | 2026-12-20 | 0 | |
 | 2026-12-21 | 0.001 | T4.5b |
-| 2026-12-22 | 0 | |
+| 2026-12-22 to 2026-12-24 | 0 | |
+| 2026-12-25 | 0.888 | T4.6d, without its Redshift |
+| 2026-12-26 and 2026-12-27 | 0 | |
 
-They add up to $1.13, as the total budget does ($1.132). 2026-12-19 reads the same as it did on
-2026-12-21, before 2026-12-20 had settled, so it has settled too: AWS booked T4.4b's Redshift to
-2026-12-18, though it ran after midnight UTC. So the history can't split T4.3b, T4.3d and T4.4b by
-day. Together they cost $1.13, against $1.05 measured during the sessions and $2.50 estimated.
+They add up to $2.02, as the total budget does. Redshift's $0.25 in T4.4b and $0.85 in T4.6d are
+in neither: the total budget already read $1.111 while T4.4b was still running, and ended at
+$1.13. At list prices Phase 4 cost about $3.12, against about $4.70 estimated. 2026-12-18's $1.12
+is T4.3b and T4.3d together, against $0.79 measured during them; the S3 requests in those figures
+were estimates.
 
 ## Guardrails
 All of them are in place before anything billable is deployed (ADR-0059). Budgets are alarms: billing
-data lags by hours. The brakes that act at once are the Redshift limit and the EMR cap.
+data lags by hours, and leaves out Redshift during its free trial (above). The brakes that act at
+once are the Redshift limit and the EMR cap.
 
 | Guardrail | Setting | What it stops | Where |
 |---|---|---|---|
@@ -119,8 +131,8 @@ minute, so a day on AWS costs about $0.25, more than two thirds of it Redshift. 
 | Date | Session | Duration | Services | Actual (USD) | Estimate (USD) | Notes |
 |---|---|---|---|---|---|---|
 | 2026-12-17 | T4.2b: `cdk bootstrap` and HirestreamMonitoring, which stay deployed | 3 min | CloudFormation, S3 (one 7.7 KB template), SNS, Budgets, EventBridge | 0.001: 2026-12-17's whole day | 0 | Both budgets read $0.001 of actual spend right after the deploy: the console's own usage from before |
-| 2026-12-17 | T4.3b: the first EMR session: HirestreamLake and HirestreamCompute, the salt, the chain's seven jobs on a tiny lake and on the dev lake, destroyed | 2 h 15 min | EMR Serverless, S3, CloudFormation, SSM, CloudWatch Logs | EMR $0.26 as billed per run; with T4.3d and T4.4b, $1.13 by the history (above), which can't split them; about $0.48 at its measured share | 1.00 | 15 job runs, one refused before it started a worker: tiny $0.08, dev $0.18. 21,183 files uploaded ($0.11 in PUTs), plus the jobs' own requests: about $0.45 in all, under the $1.50 stop |
-| 2026-12-18 | T4.3d: HirestreamLake and HirestreamCompute, the storage check twice, the dev lake uploaded, the dev chain's seven jobs on Flex, ATS silver rebuilt, destroyed | 13 h 30 min, about 1.5 h of it awake (NOTES 2026-12-18) | EMR Serverless, S3, CloudFormation, SSM, CloudWatch Logs | EMR $0.20 at the standard rate, an upper bound for Flex; with T4.3b and T4.4b, $1.13 by the history; about $0.37 at its measured share | 0.40 | 10 job runs, all succeeded: the checks $0.012, the chain $0.180, the rebuild $0.006. 17,494 files uploaded ($0.09 in PUTs) plus the jobs' requests: about $0.34 in all, under the $0.60 stop. Flex's real saving shows on the bill, about $0.08 if the 60% applies to everything but the driver |
-| 2026-12-19 | T4.4b: HirestreamLake and HirestreamWarehouse, the dev gold uploaded, four loads and a probe through the Data API, destroyed | 32 min deployed (23:58 to 00:30 UTC), the workgroup charged for 10 of them | Redshift Serverless, S3, Secrets Manager, CloudFormation, CloudWatch Logs | Redshift $0.25 by `sys_serverless_usage` (2,400 RPU-seconds); with T4.3b and T4.3d, $1.13 by the history; about $0.28 at its measured share | 1.10 | 396 files uploaded (84 MiB, under $0.01 in PUTs), the secret for half an hour (under $0.01): about $0.26 in all, under the $1.65 stop. One publish failed and was fixed in #84 while the workgroup idled (NOTES 2026-12-19) |
+| 2026-12-17 | T4.3b: the first EMR session: HirestreamLake and HirestreamCompute, the salt, the chain's seven jobs on a tiny lake and on the dev lake, destroyed | 2 h 15 min | EMR Serverless, S3, CloudFormation, SSM, CloudWatch Logs | EMR $0.26 as billed per run; with T4.3d, $1.12 by the history (above), which can't split them; about $0.64 at its measured share | 1.00 | 15 job runs, one refused before it started a worker: tiny $0.08, dev $0.18. 21,183 files uploaded ($0.11 in PUTs), plus the jobs' own requests: about $0.45 in all, under the $1.50 stop |
+| 2026-12-18 | T4.3d: HirestreamLake and HirestreamCompute, the storage check twice, the dev lake uploaded, the dev chain's seven jobs on Flex, ATS silver rebuilt, destroyed | 13 h 30 min, about 1.5 h of it awake (NOTES 2026-12-18) | EMR Serverless, S3, CloudFormation, SSM, CloudWatch Logs | EMR $0.20 at the standard rate, an upper bound for Flex; with T4.3b, $1.12 by the history; about $0.48 at its measured share | 0.40 | 10 job runs, all succeeded: the checks $0.012, the chain $0.180, the rebuild $0.006. 17,494 files uploaded ($0.09 in PUTs) plus the jobs' requests: about $0.34 in all, under the $0.60 stop. Flex's real saving shows on the bill, about $0.08 if the 60% applies to everything but the driver |
+| 2026-12-19 | T4.4b: HirestreamLake and HirestreamWarehouse, the dev gold uploaded, four loads and a probe through the Data API, destroyed | 32 min deployed (23:58 to 00:30 UTC), the workgroup charged for 10 of them | Redshift Serverless, S3, Secrets Manager, CloudFormation, CloudWatch Logs | 0.008: 2026-12-19's whole day, without Redshift; about $0.26 with Redshift's $0.25 at list price (2,400 RPU-seconds by `sys_serverless_usage`), which its free trial covered | 1.10 | 396 files uploaded (84 MiB, under $0.01 in PUTs), the secret for half an hour (under $0.01): about $0.26 in all, under the $1.65 stop. One publish failed and was fixed in #84 while the workgroup idled (NOTES 2026-12-19) |
 | 2026-12-21 | T4.5b: HirestreamGithubOidc from the laptop, which stays; HirestreamLake and HirestreamCompute deployed and destroyed from GitHub, the EMR application started with no workers | 10 min deployed (19:09 to 19:19 UTC) | CloudFormation, S3, IAM, EMR Serverless (idle), Lambda, CloudWatch Logs | 0.001: 2026-12-21's whole day | 0.01 | Six workflow runs or attempts, three of them failed and fixed in #87 and #88 (PROGRESS T4.5b); no worker ran, so EMR billed nothing |
-| 2026-12-25 | T4.6d: the cloud demo. All four session stacks, one job made to fail, the dev bulk run on Flex, three live days through Kinesis on standard, the ground-truth check, Query Editor, destroyed | 3 h 26 min (03:32 to 06:58 UTC) | EMR Serverless, Redshift Serverless, Kinesis, Firehose, S3, Secrets Manager, CloudFormation, SSM, CloudWatch Logs | To log once AWS settles 2026-12-25; about $1.67 by the session's own figures | 2.20 | EMR $0.41 at the standard rate, an upper bound for the bulk run's Flex (33 job runs); Redshift $0.85 (34 charged minutes by `sys_serverless_usage`, plus the minute or two of that last query); Kinesis $0.12 (two shards, four hours begun); S3 requests about $0.29, an estimate. Under the $3.00 stop |
+| 2026-12-25 | T4.6d: the cloud demo. All four session stacks, one job made to fail, the dev bulk run on Flex, three live days through Kinesis on standard, the ground-truth check, Query Editor, destroyed | 3 h 26 min (03:32 to 06:58 UTC) | EMR Serverless, Redshift Serverless, Kinesis, Firehose, S3, Secrets Manager, CloudFormation, SSM, CloudWatch Logs | 0.888: 2026-12-25's whole day, without Redshift; about $1.74 with Redshift's $0.85 at list price, which its free trial covered | 2.20 | EMR $0.41 at the standard rate, an upper bound for the bulk run's Flex (33 job runs); Redshift $0.85 (34 charged minutes by `sys_serverless_usage`, plus the minute or two of that last query); Kinesis $0.12 (two shards, four hours begun); S3 requests about $0.29, an estimate: $1.67 in all by these figures, $0.82 of it outside Redshift, where AWS billed $0.888. Under the $3.00 stop |

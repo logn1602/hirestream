@@ -1406,7 +1406,8 @@ charged_seconds FROM sys_serverless_usage ORDER BY start_time`. Each active minu
 least 240 RPU-seconds (60 s at 4 RPU), at $0.375 an RPU-hour (COST.md); T4.4b's four loads came to
 2,400. Read it before `make cloud-destroy`, which takes the view with the workgroup. Don't price a
 session from CloudWatch's `ComputeSeconds`: that is compute used, without the minimum charge, and
-in T4.6d it read less than a third of what was charged (NOTES 2026-12-25).
+in T4.6d it read less than a third of what was charged (NOTES 2026-12-25). During Redshift's free
+trial this view is the only record: billing and the budgets show nothing of it (COST.md).
 
 Teardown: `make cloud-destroy`. Redshift deletes the namespace's admin secret with the namespace,
 without a recovery window; `infra/sweep-secrets.sh` deletes it if one is still listed.
