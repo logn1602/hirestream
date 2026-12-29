@@ -1112,3 +1112,20 @@ Entry template:
   view away, and not from `ComputeSeconds`.
 - **Lesson:** a number that guards a spending limit has to be the billed one, or err high. A usage
   metric that leaves out minimum charges errs low, and most of all on short, bursty work like this.
+
+## 2026-12-28: the budgets can't see Redshift during its free trial (T4.6d)
+- **Symptom:** AWS settled the cloud demo's day at $0.888, against $1.67 by the session's own figures.
+  EMR and Kinesis alone had measured at least $0.42, which left too little for Redshift's $0.85.
+- **Root cause:** an account's first Redshift Serverless workgroup starts a free trial of $300 or 90
+  days, and AWS shows no trial usage in billing. The budgets leave credits out so that they count
+  real spend, but this usage never reaches billing as a cost with a credit against it. The figures
+  outside Redshift, $0.82, match the bill.
+- **It was visible earlier:** on 2026-12-19 the total budget read $1.111 while T4.4b was still
+  running, and it ended at $1.13. COST.md explained the missing $0.25 as booked to the day before.
+- **Effect:** none on what was spent. But both budgets were blind to the largest cost of a session,
+  and will be until about 2027-03-18. The usage limit on the workgroup, which counts RPU-hours and
+  not dollars, was the only guardrail on Redshift; neither session reached it.
+- **Fix:** COST.md gives each Redshift session two numbers, billed and at list price, and says what
+  the budgets leave out.
+- **Lesson:** a budget only sees what billing shows. When a bill comes in under the measurement,
+  find the missing part before calling the measurement wrong.

@@ -68,6 +68,7 @@ Facts checked on 2026-12-17:
 ## Consequences
 - Budgets are alarms, not brakes: billing data lags by hours, and the tripwire reports a day the next day. It is expected to fire on the days of T4.3, T4.4 and T4.6. On any other day it means something was left running.
 - Kinesis has no brake: two shards cost $0.72 a day whether or not anything is sent. HirestreamStreaming is deployed only for T4.6's session, and `aws-status` fails while it exists.
+- The budgets don't count Redshift Serverless during its free trial ($300 or 90 days, from 2026-12-18), because AWS shows no trial usage in billing. Until it ends, only the usage limit guards Redshift (NOTES 2026-12-28).
 - T4.6's Redshift use may pass 5 RPU-hours in a day. Raising the limit for that session is a change to `REDSHIFT_DAILY_RPU_HOURS` and a redeploy, approved first.
 - If the workgroup were ever replaced (a new name), the custom resource would update the old workgroup's limit and leave the new one without a limit. Nothing renames it, and sessions deploy it fresh.
 - The usage limit's Lambda and the buckets' auto-delete Lambda leave log groups behind after a destroy: Lambda makes them at run time, so CloudFormation never deletes them. Amended in T4.3c (2026-12-17), after T4.3b left two: `make cloud-destroy` runs `infra/sweep-logs.sh` after `cdk destroy`, which deletes the `/aws/lambda/<stack>-` log groups of each session stack that no longer exists, and `aws-status` counts a session stack's log groups as left behind. A retention period was the other way: it would only empty them.
